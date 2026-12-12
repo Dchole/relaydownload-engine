@@ -7,6 +7,8 @@ pub enum Error {
     Io(#[from] std::io::Error),
     #[error("server answered HTTP {0}")]
     Status(u16),
+    #[error("server is busy or limits connections (HTTP {0})")]
+    Busy(u16),
     #[error("server ignored the Range request (HTTP {0})")]
     RangeIgnored(u16),
     #[error("server returned the wrong byte range")]
@@ -19,10 +21,14 @@ pub enum Error {
     Incomplete { done: u64, total: u64 },
     #[error("{0} does not match its expected checksum")]
     ChecksumMismatch(String),
-    #[error("piece {index} still failed its hash check after {attempts} downloads; the server may be sending a different file")]
+    #[error("piece {index} still failed its hash check after {attempts} downloads; no source sends it intact")]
     PieceKeepsFailing { index: usize, attempts: u32 },
     #[error("the piece hashes do not fit a file of {0} bytes")]
     PiecesDontFit(u64),
+    #[error("{0}")]
+    NoSources(String),
+    #[error("bad metalink {0}")]
+    Metalink(String),
     #[error("internal error: {0}")]
     Internal(String),
 }

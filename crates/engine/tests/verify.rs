@@ -6,7 +6,7 @@ mod common;
 use common::{serve, test_data, ServerOptions};
 use dm_engine::{
     build_client, download, probe, Algorithm, Checksum, Checksums, Error, Options, Outcome, Pieces,
-    Progress,
+    Progress, Target,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -47,13 +47,13 @@ fn whole_of(data: &[u8]) -> Checksum {
     }
 }
 
-fn options(connections: usize, checksums: Checksums) -> Options {
+fn options(connections: usize) -> Options {
     Options {
         connections,
+        auto_connections: false,
         min_split: 64 * 1024,
         read_timeout: Duration::from_secs(5),
         checkpoint_every: Duration::from_millis(100),
-        checksums,
         ..Options::default()
     }
 }
@@ -61,13 +61,14 @@ fn options(connections: usize, checksums: Checksums) -> Options {
 async fn fetch(
     url: &str,
     out: &Path,
-    opts: &Options,
+    checksums: Checksums,
     cancel: CancellationToken,
 ) -> dm_engine::Result<Outcome> {
     let client = build_client(Duration::from_secs(5)).unwrap();
-    let remote = probe(&client, url).await.unwrap();
+    let mut target = Target::new(probe(&client, url).await.unwrap());
+    target.checksums = checksums;
     let (tx, _rx) = watch::channel(Progress::default());
-    download(&client, &remote, out, opts, cancel, tx).await
+    download(&client, &target, out, &options(4), cancel, tx).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -89,14 +90,9 @@ async fn damaged_pieces_are_fetched_again() {
         pieces: Some(pieces_of(&data)),
     };
 
-    let outcome = fetch(
-        &srv.url,
-        &out,
-        &options(4, checksums),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    let outcome = fetch(&srv.url, &out, checksums, CancellationToken::new())
+        .await
+        .unwrap();
     let Outcome::Completed(summary) = outcome else {
         panic!("expected completion, got {outcome:?}")
     };
@@ -131,14 +127,9 @@ async fn gives_up_on_a_piece_that_keeps_failing() {
         whole: None,
         pieces: Some(pieces_of(&data)),
     };
-    let err = fetch(
-        &srv.url,
-        &out,
-        &options(4, checksums),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap_err();
+    let err = fetch(&srv.url, &out, checksums, CancellationToken::new())
+        .await
+        .unwrap_err();
     assert!(
         matches!(
             err,
@@ -164,14 +155,9 @@ async fn wrong_whole_file_checksum_fails_the_download() {
         whole: Some(wrong),
         pieces: None,
     };
-    let err = fetch(
-        &srv.url,
-        &out,
-        &options(4, checksums),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap_err();
+    let err = fetch(&srv.url, &out, checksums, CancellationToken::new())
+        .await
+        .unwrap_err();
     assert!(matches!(err, Error::ChecksumMismatch(_)), "got {err:?}");
     assert!(!out.exists());
     assert!(!dir.join("out.bin.part").exists(), "bad data left behind");
@@ -193,7 +179,7 @@ async fn single_stream_checks_hashes_too() {
     let outcome = fetch(
         &srv.url,
         &dir.join("good.bin"),
-        &options(4, good.clone()),
+        good.clone(),
         CancellationToken::new(),
     )
     .await
@@ -211,7 +197,7 @@ async fn single_stream_checks_hashes_too() {
     let err = fetch(
         &bad.url,
         &dir.join("bad.bin"),
-        &options(4, good),
+        good,
         CancellationToken::new(),
     )
     .await
@@ -242,7 +228,7 @@ async fn resume_checks_pieces_already_on_disk() {
         tokio::time::sleep(Duration::from_millis(600)).await;
         stopper.cancel();
     });
-    let first = fetch(&srv.url, &out, &options(4, Checksums::default()), cancel)
+    let first = fetch(&srv.url, &out, Checksums::default(), cancel)
         .await
         .unwrap();
     assert!(
@@ -268,14 +254,9 @@ async fn resume_checks_pieces_already_on_disk() {
         whole: Some(whole_of(&data)),
         pieces: Some(pieces_of(&data)),
     };
-    let second = fetch(
-        &srv.url,
-        &out,
-        &options(4, checksums),
-        CancellationToken::new(),
-    )
-    .await
-    .unwrap();
+    let second = fetch(&srv.url, &out, checksums, CancellationToken::new())
+        .await
+        .unwrap();
     let Outcome::Completed(summary) = second else {
         panic!("expected completion, got {second:?}")
     };

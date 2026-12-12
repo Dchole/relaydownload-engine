@@ -25,6 +25,29 @@ pub fn looks_like_metalink(path: &str) -> bool {
     lower.ends_with(".meta4") || lower.ends_with(".metalink")
 }
 
+/// Read a Metalink from a file or, for an http(s) address, from the web.
+pub async fn load(client: &reqwest::Client, src: &str) -> crate::Result<Metalink> {
+    const MAX: usize = 16 << 20;
+    let bad = |e: String| crate::Error::Metalink(format!("{src}: {e}"));
+    let xml = if src.starts_with("http://") || src.starts_with("https://") {
+        let mut resp = client.get(src).send().await?;
+        if !resp.status().is_success() {
+            return Err(crate::Error::Status(resp.status().as_u16()));
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            bytes.extend_from_slice(&chunk);
+            if bytes.len() > MAX {
+                return Err(bad("too large".into()));
+            }
+        }
+        String::from_utf8(bytes).map_err(|_| bad("not UTF-8 text".into()))?
+    } else {
+        std::fs::read_to_string(src).map_err(|e| bad(e.to_string()))?
+    };
+    parse(&xml).map_err(bad)
+}
+
 pub fn parse(xml: &str) -> Result<Metalink, String> {
     let doc = roxmltree::Document::parse(xml).map_err(|e| format!("not valid XML: {e}"))?;
     let file = doc

@@ -1,7 +1,7 @@
 mod common;
 
 use common::{serve, test_data, ServerOptions};
-use dm_engine::{build_client, download, probe, Options, Outcome, Progress};
+use dm_engine::{build_client, download, probe, Options, Outcome, Progress, Target};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -19,6 +19,7 @@ fn temp_dir(name: &str) -> PathBuf {
 fn options(connections: usize) -> Options {
     Options {
         connections,
+        auto_connections: false,
         min_split: 64 * 1024,
         read_timeout: Duration::from_secs(5),
         checkpoint_every: Duration::from_millis(100),
@@ -35,7 +36,7 @@ async fn fetch(
     let client = build_client(Duration::from_secs(5)).unwrap();
     let remote = probe(&client, url).await.unwrap();
     let (tx, _rx) = watch::channel(Progress::default());
-    download(&client, &remote, out, opts, cancel, tx)
+    download(&client, &Target::new(remote), out, opts, cancel, tx)
         .await
         .unwrap()
 }

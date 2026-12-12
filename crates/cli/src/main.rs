@@ -1,40 +1,74 @@
 //! `dm`: command-line front end for the download engine.
 
-use anyhow::Context;
 use clap::Parser;
-use dm_engine::metalink::{self, Metalink};
-use dm_engine::{build_client, download, probe, Checksum, Options, Outcome, Progress};
+use dm_engine::{
+    build_client, download, plan, Checksum, Event, Options, Outcome, Progress, Request,
+    SourceStatus,
+};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-/// Download a file over many connections at once.
+/// Download a file over many connections, from one server or several mirrors.
 #[derive(Parser)]
-#[command(version)]
+#[command(
+    version,
+    after_help = "Several URLs are mirrors of the same file. A .meta4 or .metalink path or URL \
+                  is read as a Metalink."
+)]
 struct Args {
-    /// URL to download, or a Metalink (.meta4 / .metalink) file or URL.
-    url: String,
-    /// Treat URL as a Metalink even without a .meta4 or .metalink extension.
-    #[arg(short, long)]
-    metalink: bool,
+    /// URLs of the file, or a Metalink file or URL.
+    #[arg(required_unless_present = "metalink")]
+    urls: Vec<String>,
+    /// A Metalink file or URL listing mirrors and checksums.
+    #[arg(short, long, value_name = "FILE|URL")]
+    metalink: Option<String>,
     /// Expected hash of the file, e.g. sha-256=9f86d08… (also sha-1, md5).
     #[arg(long, value_name = "ALGO=HEX")]
     checksum: Option<Checksum>,
-    /// Output file (default: the name the server gives, in the current folder).
+    /// Output file (default: the name from the Metalink or the server).
     #[arg(short, long)]
     output: Option<PathBuf>,
-    /// Parallel connections.
-    #[arg(short = 'c', long, default_value_t = 8)]
-    connections: usize,
+    /// Connections per server, or "auto" to tune them while downloading.
+    #[arg(short = 'c', long, default_value = "auto", value_parser = parse_connections, value_name = "N|auto")]
+    connections: Connections,
+    /// Most connections to one server when tuning automatically.
+    #[arg(long, default_value_t = 16, value_name = "N")]
+    max_per_server: usize,
+    /// Most connections in total, over all servers.
+    #[arg(long, default_value_t = 32, value_name = "N")]
+    max_connections: usize,
+    /// Don't use mirrors or Metalinks that the server advertises.
+    #[arg(long)]
+    no_discover: bool,
     /// Seconds without data before a connection is retried.
     #[arg(short, long, default_value_t = 30)]
     timeout: u64,
     /// No progress output.
     #[arg(short, long)]
     quiet: bool,
+    /// Also show connection-tuning decisions.
+    #[arg(short, long)]
+    verbose: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Connections {
+    Auto,
+    Fixed(usize),
+}
+
+fn parse_connections(s: &str) -> Result<Connections, String> {
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(Connections::Auto);
+    }
+    match s.parse::<usize>() {
+        Ok(n) if n >= 1 => Ok(Connections::Fixed(n)),
+        _ => Err("use a number of connections (1 or more), or auto".into()),
+    }
 }
 
 #[tokio::main]
@@ -48,63 +82,64 @@ async fn main() -> ExitCode {
     }
 }
 
+/// Print a line above the progress bar.
+fn note(msg: &str) {
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err, "\r\x1b[K{msg}");
+}
+
 async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let timeout = Duration::from_secs(args.timeout);
     let client = build_client(timeout)?;
+    let quiet = args.quiet;
 
-    let meta = if args.metalink || metalink::looks_like_metalink(&args.url) {
-        Some(load_metalink(&client, &args.url).await?)
-    } else {
-        None
-    };
-    let url = match &meta {
-        // Mirrors come later; for now the best-ranked URL is used.
-        Some(ml) => ml
-            .urls
-            .first()
-            .context("the metalink lists no HTTP or HTTPS URL")?
-            .clone(),
-        None => args.url.clone(),
-    };
-    let mut checksums = meta
-        .as_ref()
-        .map(|ml| ml.checksums.clone())
-        .unwrap_or_default();
-    if let Some(c) = args.checksum {
-        checksums.whole = Some(c);
+    let plan = plan(
+        &client,
+        &Request {
+            urls: args.urls.clone(),
+            metalink: args.metalink.clone(),
+            checksum: args.checksum.clone(),
+            discover: !args.no_discover,
+            timeout,
+        },
+    )
+    .await?;
+    let target = &plan.target;
+    if !quiet {
+        for n in &plan.notes {
+            note(n);
+        }
+        if plan.candidates.len() > 1 {
+            note(&format!("Checking {} sources:", plan.candidates.len()));
+            for s in &target.sources {
+                note(&format!("  ok    {s}"));
+            }
+            for r in &plan.rejected {
+                note(&format!("  no    {}  ({})", r.url, r.reason));
+            }
+        }
     }
-
-    let remote = probe(&client, &url)
-        .await
-        .context("could not reach the server")?;
-    if let (Some(ml_size), Some(size)) = (meta.as_ref().and_then(|m| m.size), remote.size) {
-        anyhow::ensure!(
-            ml_size == size,
-            "the server's file is {size} bytes, but the metalink says {ml_size}"
-        );
-    }
-    let out = args.output.unwrap_or_else(|| {
-        PathBuf::from(
-            meta.as_ref()
-                .and_then(|m| m.name.clone())
-                .unwrap_or_else(|| remote.filename.clone()),
-        )
-    });
-    if !args.quiet {
+    let out = args
+        .output
+        .clone()
+        .unwrap_or_else(|| PathBuf::from(&plan.name));
+    if !quiet {
         println!(
-            "File: {}  size: {}  ranges: {}",
+            "File: {}  size: {}  ranges: {}  sources: {}",
             out.display(),
-            remote
+            target
+                .file
                 .size
                 .map(|s| human(s as f64))
                 .unwrap_or_else(|| "unknown".into()),
-            if remote.ranges { "yes" } else { "no" },
+            if target.file.ranges { "yes" } else { "no" },
+            target.sources.len(),
         );
         let mut checks = Vec::new();
-        if let Some(w) = &checksums.whole {
+        if let Some(w) = &target.checksums.whole {
             checks.push(format!("{} of the whole file", w.algorithm));
         }
-        if let Some(p) = &checksums.pieces {
+        if let Some(p) = &target.checksums.pieces {
             checks.push(format!(
                 "{} {} piece hashes ({} each)",
                 p.count(),
@@ -117,15 +152,55 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
         }
     }
 
+    let (events_tx, mut events) = mpsc::unbounded_channel();
     let opts = Options {
-        connections: args.connections.max(1),
+        connections: match args.connections {
+            Connections::Fixed(n) => n,
+            Connections::Auto => Options::default().connections,
+        },
+        auto_connections: matches!(args.connections, Connections::Auto),
+        max_per_source: args.max_per_server.max(1),
+        max_connections: args.max_connections.max(1),
         read_timeout: timeout,
-        checksums,
+        events: Some(events_tx),
         ..Options::default()
     };
+    let verbose = args.verbose;
+    let printer = tokio::spawn(async move {
+        while let Some(e) = events.recv().await {
+            if quiet {
+                continue;
+            }
+            match e {
+                Event::PieceFailed { index, sources } => note(&format!(
+                    "Piece {index} failed its hash check (data from {}); fetching it again",
+                    if sources.is_empty() {
+                        "an earlier session".to_owned()
+                    } else {
+                        sources.join(", ")
+                    }
+                )),
+                Event::SourceDropped { url, reason } => note(&format!("Dropping {url}: {reason}")),
+                Event::ConnectionLimit { url, limit } => note(&format!(
+                    "{url} refused a connection; using at most {limit}"
+                )),
+                Event::Tuned {
+                    url,
+                    from,
+                    to,
+                    speed,
+                    reason,
+                } if verbose => note(&format!(
+                    "Tuning {url}: {from} -> {to} connections ({}/s at {from}; {reason})",
+                    human(speed)
+                )),
+                Event::Tuned { .. } => {}
+            }
+        }
+    });
+
     let cancel = CancellationToken::new();
     let (tx, rx) = watch::channel(Progress::default());
-
     let on_ctrl_c = cancel.clone();
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -134,17 +209,12 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     });
 
     let job = {
-        let (client, remote, out, opts, cancel) = (
-            client.clone(),
-            remote.clone(),
-            out.clone(),
-            opts.clone(),
-            cancel.clone(),
-        );
-        tokio::spawn(async move { download(&client, &remote, &out, &opts, cancel, tx).await })
+        let (client, target, out, cancel) =
+            (client.clone(), target.clone(), out.clone(), cancel.clone());
+        tokio::spawn(async move { download(&client, &target, &out, &opts, cancel, tx).await })
     };
     let started = Instant::now();
-    if !args.quiet {
+    if !quiet {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         while !job.is_finished() {
             tick.tick().await;
@@ -153,10 +223,12 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
         print_progress(&rx.borrow(), started.elapsed());
         eprintln!();
     }
+    let result = job.await?;
+    let _ = printer.await; // the job's end closes the events channel
 
-    match job.await?? {
+    match result? {
         Outcome::Completed(s) => {
-            if !args.quiet {
+            if !quiet {
                 let secs = s.elapsed.as_secs_f64().max(1e-9);
                 println!(
                     "Done: {} in {:.2}s ({}/s){}",
@@ -179,6 +251,14 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
                     }
                     println!();
                 }
+                if s.sources.len() > 1 || verbose {
+                    for src in &s.sources {
+                        println!(
+                            "  {}",
+                            describe_source(src, matches!(args.connections, Connections::Auto))
+                        );
+                    }
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -193,31 +273,34 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     }
 }
 
-/// Read a Metalink from a file or, for an http(s) address, from the web.
-async fn load_metalink(client: &dm_engine::reqwest::Client, src: &str) -> anyhow::Result<Metalink> {
-    const MAX: usize = 16 << 20;
-    let xml = if src.starts_with("http://") || src.starts_with("https://") {
-        let mut resp = client.get(src).send().await?.error_for_status()?;
-        let mut bytes = Vec::new();
-        while let Some(chunk) = resp.chunk().await? {
-            bytes.extend_from_slice(&chunk);
-            anyhow::ensure!(bytes.len() <= MAX, "the metalink is too large");
-        }
-        String::from_utf8(bytes).context("the metalink is not UTF-8 text")?
-    } else {
-        std::fs::read_to_string(src).with_context(|| format!("could not read {src}"))?
-    };
-    metalink::parse(&xml).map_err(|e| anyhow::anyhow!("bad metalink {src}: {e}"))
+fn describe_source(s: &SourceStatus, auto: bool) -> String {
+    let mut line = format!("{:>10}  {}", human(s.downloaded as f64), s.url);
+    if auto {
+        line.push_str(&format!("  peak {} connection(s)", s.peak_connections));
+    }
+    if let Some(limit) = s.limit {
+        line.push_str(&format!(", server limit {limit}"));
+    }
+    if s.bad_pieces > 0 {
+        line.push_str(&format!("  {} bad piece(s)", s.bad_pieces));
+    }
+    if let Some(reason) = &s.dropped {
+        line.push_str(&format!("  (dropped: {reason})"));
+    }
+    line
 }
 
 fn print_progress(p: &Progress, elapsed: Duration) {
+    if p.total.is_none() && p.downloaded == 0 {
+        return; // nothing published yet
+    }
     let session = p.downloaded.saturating_sub(p.resumed_from) as f64;
     let speed = session / elapsed.as_secs_f64().max(1e-9);
-    let line = match p.total {
+    let mut line = match p.total {
         Some(total) if total > 0 => {
             let frac = p.downloaded as f64 / total as f64;
             let eta = if speed > 0.0 {
-                (total - p.downloaded) as f64 / speed
+                total.saturating_sub(p.downloaded) as f64 / speed
             } else {
                 0.0
             };
@@ -234,6 +317,16 @@ fn print_progress(p: &Progress, elapsed: Duration) {
         }
         _ => format!("{} {}/s", human(p.downloaded as f64), human(speed)),
     };
+    let live = p.sources.iter().filter(|s| s.dropped.is_none()).count();
+    if p.sources.len() > 1 {
+        line.push_str(&format!(" sources {live}"));
+    }
+    if p.pieces_total > 0 {
+        line.push_str(&format!(
+            " verified {}/{}",
+            p.pieces_verified, p.pieces_total
+        ));
+    }
     let mut err = std::io::stderr().lock();
     let _ = write!(err, "\r\x1b[K{line}");
     let _ = err.flush();

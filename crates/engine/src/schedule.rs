@@ -9,6 +9,8 @@ pub struct Segment {
     pub pos: u64,
     pub end: u64,
     pub owner: Option<usize>,
+    /// Sources that already sent damaged data for this range.
+    pub avoid: Vec<usize>,
 }
 
 impl Segment {
@@ -35,6 +37,7 @@ impl Schedule {
                 pos: start,
                 end: (start + step).min(size),
                 owner: None,
+                avoid: Vec::new(),
             })
             .collect();
         Schedule {
@@ -52,6 +55,7 @@ impl Schedule {
                 pos,
                 end,
                 owner: None,
+                avoid: Vec::new(),
             })
             .collect();
         Schedule {
@@ -60,12 +64,20 @@ impl Schedule {
         }
     }
 
-    /// Give `worker` something to download: the largest unclaimed segment or,
-    /// if every segment is taken, the second half of the largest one.
-    pub fn claim(&mut self, worker: usize) -> Option<usize> {
-        let free = (0..self.segments.len())
-            .filter(|&i| self.segments[i].owner.is_none() && self.segments[i].remaining() > 0)
-            .max_by_key(|&i| self.segments[i].remaining());
+    /// Give `worker`, which downloads from `source`, something to download:
+    /// the largest unclaimed segment (preferring ones `source` has not sent
+    /// damaged data for) or, if every segment is taken, the second half of the
+    /// largest one.
+    pub fn claim(&mut self, worker: usize, source: usize) -> Option<usize> {
+        let free = |clean: bool| {
+            (0..self.segments.len())
+                .filter(|&i| {
+                    let s = &self.segments[i];
+                    s.owner.is_none() && s.remaining() > 0 && !(clean && s.avoid.contains(&source))
+                })
+                .max_by_key(|&i| self.segments[i].remaining())
+        };
+        let free = free(true).or_else(|| free(false));
         if let Some(i) = free {
             self.segments[i].owner = Some(worker);
             return Some(i);
@@ -80,6 +92,7 @@ impl Schedule {
             pos: mid,
             end: v.end,
             owner: Some(worker),
+            avoid: v.avoid.clone(),
         };
         v.end = mid; // the victim's connection stops here
         self.segments.push(tail);
@@ -87,15 +100,28 @@ impl Schedule {
     }
 
     /// Queue `[pos, end)` to be downloaded (again), e.g. a piece that failed
-    /// its hash check. The range must not overlap any unfinished segment.
-    pub fn add(&mut self, pos: u64, end: u64) {
+    /// its hash check; `avoid` lists the sources that sent the bad data. The
+    /// range must not overlap any unfinished segment.
+    pub fn add(&mut self, pos: u64, end: u64, avoid: Vec<usize>) {
         if end > pos {
             self.segments.push(Segment {
                 pos,
                 end,
                 owner: None,
+                avoid,
             });
         }
+    }
+
+    /// Roughly how many new connections could get work right now: free
+    /// segments, plus segments big enough to give half away.
+    pub fn claimable(&self) -> usize {
+        self.segments
+            .iter()
+            .filter(|s| {
+                s.remaining() > 0 && (s.owner.is_none() || s.remaining() >= 2 * self.min_split)
+            })
+            .count()
     }
 
     pub fn release(&mut self, id: usize) {
@@ -152,8 +178,8 @@ mod tests {
     #[test]
     fn claims_free_segments_before_stealing() {
         let mut s = Schedule::split(1000, 2, 10);
-        let a = s.claim(0).unwrap();
-        let b = s.claim(1).unwrap();
+        let a = s.claim(0, 0).unwrap();
+        let b = s.claim(1, 0).unwrap();
         assert_ne!(a, b);
         assert_eq!(s.segments.len(), 2, "no split while free segments exist");
     }
@@ -161,16 +187,17 @@ mod tests {
     #[test]
     fn steals_half_of_the_largest_segment() {
         let mut s = Schedule::split(1000, 2, 10);
-        s.claim(0);
-        s.claim(1);
+        s.claim(0, 0);
+        s.claim(1, 0);
         s.get_mut(0).pos = 100; // worker 0 has 400 left, worker 1 has 500
-        let c = s.claim(2).unwrap();
+        let c = s.claim(2, 0).unwrap();
         assert_eq!(
             s.get(c),
             &Segment {
                 pos: 750,
                 end: 1000,
-                owner: Some(2)
+                owner: Some(2),
+                avoid: vec![],
             }
         );
         assert_eq!(s.get(1).end, 750);
@@ -182,12 +209,12 @@ mod tests {
     fn stops_splitting_small_segments() {
         // 30 bytes left is less than two halves of min_split 20: not worth a new connection.
         let mut s = Schedule::split(30, 1, 20);
-        s.claim(0);
-        assert_eq!(s.claim(1), None);
+        s.claim(0, 0);
+        assert_eq!(s.claim(1, 0), None);
         // 40 bytes is exactly two halves of 20: split.
         let mut s = Schedule::split(40, 1, 20);
-        s.claim(0);
-        assert_eq!(s.claim(1).map(|i| s.get(i).pos), Some(20));
+        s.claim(0, 0);
+        assert_eq!(s.claim(1, 0).map(|i| s.get(i).pos), Some(20));
     }
 
     #[test]
@@ -200,13 +227,32 @@ mod tests {
     #[test]
     fn requeued_ranges_are_claimed_again() {
         let mut s = Schedule::split(100, 1, 10);
-        let id = s.claim(0).unwrap();
+        let id = s.claim(0, 0).unwrap();
         s.get_mut(id).pos = 100; // all downloaded
         s.release(id);
-        assert_eq!(s.claim(0), None);
-        s.add(40, 60); // a piece failed its hash check
+        assert_eq!(s.claim(0, 0), None);
+        s.add(40, 60, vec![]); // a piece failed its hash check
         assert_eq!(s.remaining_ranges(), vec![(40, 60)]);
-        let id = s.claim(1).unwrap();
+        let id = s.claim(1, 0).unwrap();
         assert_eq!((s.get(id).pos, s.get(id).end), (40, 60));
+    }
+
+    #[test]
+    fn sources_avoid_ranges_they_damaged() {
+        let mut s = Schedule::from_ranges([(0, 100)], 10);
+        s.add(100, 300, vec![1]); // source 1 sent a bad copy of this range
+                                  // Source 1 gets the smaller clean segment, source 0 the larger one.
+        let a = s.claim(0, 1).unwrap();
+        assert_eq!(s.get(a).pos, 0);
+        let b = s.claim(1, 0).unwrap();
+        assert_eq!(s.get(b).pos, 100);
+        // A stolen half keeps the list.
+        let c = s.claim(2, 2).unwrap();
+        assert_eq!(s.get(c).avoid, vec![1]);
+        assert_eq!(
+            s.claimable(),
+            3,
+            "two halves big enough to split, plus the 0..100 tail"
+        );
     }
 }

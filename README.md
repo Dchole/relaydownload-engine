@@ -21,8 +21,11 @@ and is used to try ideas quickly; features are ported to Rust one at a time, eac
 | Metalink files (v3 and v4): URL, size, whole-file and piece hashes | ✓ | ✓ |
 | Per-piece checksum verification and repair | ✓ | ✓ |
 | Whole-file checksum (from a Metalink or `--checksum`) | ✓ | ✓ |
-| Multiple mirrors, mirror discovery and verification | ✓ | planned |
-| Automatic connection tuning, learned server limits | ✓ | planned |
+| Several mirrors at once, each with its own connections | ✓ | ✓ |
+| Mirror discovery (`Link: rel=duplicate`, linked Metalink, `Digest` header) | ✓ | ✓ |
+| Mirror checks before use (size, spot checks of the content) | ✓ | ✓ |
+| Failover: dropping mirrors that keep failing or send damaged pieces | ✓ | ✓ |
+| Automatic connection tuning per mirror, learned server limits (429/503) | ✓ | ✓ |
 
 ## Building and using the Rust engine
 
@@ -52,38 +55,56 @@ just written; excluding the `target` folder from real-time scanning avoids it.
 The `dm` program is then in `target/release/` (`dm.exe` on Windows):
 
 ```bash
-# 8 connections (the default)
+# connections tuned automatically (the default)
 target/release/dm https://example.com/file.iso
 
-# 16 connections, chosen output name
+# exactly 16 connections, chosen output name
 target/release/dm -c 16 -o file.iso https://example.com/file.iso
-```
 
-With a Metalink file, `dm` checks the download against its hashes. When the Metalink has
-piece hashes, every piece is checked as soon as it is on disk, and a damaged piece is fetched
-again on its own instead of the whole file. Mirrors listed in the Metalink are not used yet:
-`dm` downloads from the best-ranked URL.
+# several mirrors of the same file: pieces come from all of them at once
+target/release/dm https://a.example/file.iso https://b.example/file.iso
 
-```bash
 # a Metalink file or URL (recognised by .meta4 or .metalink; -m for other names)
 target/release/dm file.iso.meta4
-target/release/dm https://example.com/file.iso.meta4
 
 # check the whole file against a known hash
 target/release/dm --checksum sha-256=9f86d081884c7d65... https://example.com/file.iso
 ```
+
+**Mirrors.** Sources come from the URLs given, from a Metalink, and from the server itself:
+mirrors it lists in `Link: <…>; rel=duplicate` headers (RFC 6249), a Metalink it links with
+`rel=describedby`, and the file's hash from a `Digest` or `Repr-Digest` header. Before any is
+used, every source is probed; the first one that supports ranges (and has the Metalink's size,
+if there is one) becomes the reference, and the others must have the same size and the same
+bytes at the start, middle and end of the file. During the download, a source that fails three
+times in a row, or is blamed for three damaged pieces, is dropped and its connections move to
+the others. A damaged piece is fetched again from a different source.
+
+**Checksums.** With piece hashes (from a Metalink), every piece is checked as soon as it is on
+disk and a damaged one is fetched again on its own, not the whole file. A whole-file hash is
+checked at the end.
+
+**Connections.** By default each source starts with 4 connections and the count is tuned
+while downloading: it doubles while that adds at least 15% speed, is trimmed while fewer
+connections keep the same speed, and is probed upwards every 10 seconds. A server that refuses
+connections with HTTP 429 or 503 gets no more than it has accepted at once. `-c N` turns tuning
+off and uses N connections per source.
 
 Press Ctrl+C to pause; run the same command again to resume. Progress is kept in
 `<file>.part` and `<file>.dmstate` until the download completes.
 
 | Flag | Meaning |
 |---|---|
-| `-c N` | parallel connections (default 8; 1 = single stream) |
-| `-o PATH` | output file (default: the name the server gives, made safe for every OS) |
+| `-c N\|auto` | connections per source, or `auto` to tune them (default `auto`; `-c 1` with one source = single stream) |
+| `--max-per-server N` | most connections to one source when tuning (default 16) |
+| `--max-connections N` | most connections in total (default 32) |
+| `-o PATH` | output file (default: the name from the Metalink or the server, made safe for every OS) |
+| `-m FILE\|URL` | a Metalink to read mirrors and checksums from |
+| `--checksum ALGO=HEX` | expected hash of the whole file: `sha-256`, `sha-1` or `md5` |
+| `--no-discover` | ignore mirrors and Metalinks the server advertises |
 | `-t SECONDS` | retry a connection that sends nothing for this long (default 30) |
 | `-q` | no progress output |
-| `-m` | the argument is a Metalink file or URL, whatever its name |
-| `--checksum ALGO=HEX` | expected hash of the whole file: `sha-256`, `sha-1` or `md5` |
+| `-v` | also show connection-tuning decisions |
 
 ### Tests
 
@@ -96,7 +117,10 @@ many connections produce an identical file, that kept-alive connections carry se
 pause and resume, the single-stream fallback, retries when connections drop mid-transfer,
 and checksums: damaged pieces are fetched again, a piece that is always damaged ends the download,
 a wrong whole-file hash fails it, and pieces left on disk by a paused download are checked on
-resume.
+resume. With several servers they check that pieces come from every mirror, that mirrors with
+different content or size are rejected, that a failing mirror and one sending damaged pieces
+are dropped, that mirrors, Metalinks and hashes the server advertises are found, that a
+server's connection limit is learned, and that tuning adds connections while that helps.
 `scripts/check.sh` runs everything CI checks (formatting, Clippy, tests, release build; add
 `--windows` to also cross-compile for Windows). The GitHub Actions workflow, which runs the
 same checks on Linux, Windows and macOS, is currently started by hand only.
@@ -125,8 +149,6 @@ prototype/       Python prototype, its test server and Metalink tool (see protot
 
 ## Roadmap
 
-1. Port the rest of the prototype to Rust: mirrors (several sources at once, discovery,
-   dropping mirrors that send damaged pieces), automatic connection tuning.
+1. A user interface.
 2. A background service with a local control API, so other programs can add and control downloads.
 3. A browser extension that hands downloads to it.
-4. A desktop app.

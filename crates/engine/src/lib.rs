@@ -1,4 +1,5 @@
-//! Download engine: fetches one file over many HTTP connections at once.
+//! Download engine: fetches one file over many HTTP connections at once, from
+//! one server or several mirrors.
 //!
 //! - **Probe** the server with a one-byte `Range` request to learn the size,
 //!   whether ranges work, and a safe file name ([`probe`]).
@@ -13,6 +14,12 @@
 //! - **Verification**: with piece hashes (e.g. from a Metalink), every piece
 //!   is hashed as soon as it is on disk and fetched again if it is damaged;
 //!   a whole-file hash is checked at the end ([`Checksums`]).
+//! - **Mirrors**: [`plan`] gathers sources (given URLs, Metalinks, mirrors and
+//!   hashes the server advertises) and [`select_sources`] keeps those serving
+//!   the same file. Pieces come from all of them at once; a source that keeps
+//!   failing or sending damaged pieces is dropped.
+//! - **Connection tuning**: each source's connection count is tuned while
+//!   downloading, and kept under any limit it signals with HTTP 429/503.
 //! - **Fallback** to a single stream when the server has no `Range` support.
 
 mod download;
@@ -21,14 +28,17 @@ mod fileio;
 pub mod metalink;
 mod probe;
 mod schedule;
+mod sources;
 mod state;
+mod tuning;
 mod verify;
 
-pub use download::{download, Options, Outcome, Progress, Summary};
+pub use download::{download, Event, Options, Outcome, Progress, SourceStatus, Summary};
 pub use error::{Error, Result};
 pub use probe::{probe, RemoteFile};
 /// The HTTP client library the engine uses, for callers that need its types.
 pub use reqwest;
+pub use sources::{plan, select_sources, Plan, Rejected, Request, Selection, Target};
 pub use verify::{Algorithm, Checksum, Checksums, Hasher, Pieces};
 
 use std::time::Duration;

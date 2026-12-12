@@ -1,11 +1,21 @@
-//! Running a download: segmented over many connections, or a single stream.
+//! Running a download: segmented over many connections and sources, or a
+//! single stream.
+//!
+//! In a segmented download every source (mirror) has its own connections.
+//! A controller ticks a few times a second: it tunes each source's
+//! connection count (optional), starts connections where some are missing,
+//! publishes progress and checkpoints the resume file. Connections claim
+//! segments from a shared [`Schedule`]; a source that keeps failing, or keeps
+//! sending damaged pieces, is dropped and its connections move to the others.
 
 use crate::error::{Error, Result};
 use crate::fileio::write_at;
-use crate::probe::{parse_content_range, RemoteFile};
+use crate::probe::parse_content_range;
 use crate::schedule::Schedule;
+use crate::sources::Target;
 use crate::state;
-use crate::verify::{hash_range, Checksums, Pieces};
+use crate::tuning::Tuner;
+use crate::verify::{hash_range, Pieces};
 use futures_util::StreamExt;
 use reqwest::{header, Client, StatusCode};
 use std::ffi::OsString;
@@ -15,14 +25,33 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
+/// A piece that fails its hash check this many times ends the download.
+const MAX_PIECE_FAILURES: u32 = 5;
+/// Failures in a row before a source is dropped (if others are left).
+const SOURCE_MAX_FAILURES: u32 = 3;
+/// Damaged pieces blamed on a source before it is dropped. A piece made of
+/// data from several sources spreads the blame over all of them, so a good
+/// source that shares pieces with a bad one is not dropped with it.
+const SOURCE_MAX_BAD_PIECES: f64 = 3.0;
+/// How often the controller runs.
+const TICK: Duration = Duration::from_millis(200);
+
 #[derive(Debug, Clone)]
 pub struct Options {
-    /// Parallel connections (1 = single stream).
+    /// Connections per source. With `auto_connections`, the number each
+    /// source starts with.
     pub connections: usize,
+    /// Tune each source's connection count while downloading: more while
+    /// that adds speed, fewer while fewer keep the same speed.
+    pub auto_connections: bool,
+    /// Most connections to one source when tuning automatically.
+    pub max_per_source: usize,
+    /// Most connections in total, over all sources.
+    pub max_connections: usize,
     /// Give up on a connection that delivers nothing for this long.
     pub read_timeout: Duration,
     /// Don't split a segment into halves smaller than this.
@@ -35,22 +64,61 @@ pub struct Options {
     /// instant can overflow a small server's accept queue, which drops the
     /// excess and makes them retry a whole second later.
     pub connect_stagger: Duration,
-    /// Expected hashes of the file and its pieces, if known.
-    pub checksums: Checksums,
+    /// Where to report [`Event`]s, if anywhere.
+    pub events: Option<mpsc::UnboundedSender<Event>>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Options {
-            connections: 8,
+            connections: 4,
+            auto_connections: true,
+            max_per_source: 16,
+            max_connections: 32,
             read_timeout: Duration::from_secs(30),
             min_split: 512 * 1024,
             max_retries: 5,
             checkpoint_every: Duration::from_secs(1),
             connect_stagger: Duration::from_millis(20),
-            checksums: Checksums::default(),
+            events: None,
         }
     }
+}
+
+/// Something worth telling the user about while downloading.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Event {
+    /// A piece failed its hash check and will be fetched again.
+    PieceFailed { index: usize, sources: Vec<String> },
+    /// A source is no longer used; its connections moved to the others.
+    SourceDropped { url: String, reason: String },
+    /// A source refused connections (HTTP 429/503); it gets at most `limit`.
+    ConnectionLimit { url: String, limit: usize },
+    /// Automatic tuning changed a source's connection count.
+    Tuned {
+        url: String,
+        from: usize,
+        to: usize,
+        /// Bytes/s from this source at `from` connections.
+        speed: f64,
+        reason: &'static str,
+    },
+}
+
+/// How one source is doing.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceStatus {
+    pub url: String,
+    /// Bytes received from it in this session.
+    pub downloaded: u64,
+    pub connections: usize,
+    pub peak_connections: usize,
+    /// The connection limit it signalled with HTTP 429/503, if any.
+    pub limit: Option<usize>,
+    /// Damaged pieces it contributed to.
+    pub bad_pieces: u32,
+    /// Why it is no longer used, if it was dropped.
+    pub dropped: Option<String>,
 }
 
 /// A snapshot published a few times a second while downloading.
@@ -64,6 +132,10 @@ pub struct Progress {
     pub resumed_from: u64,
     /// Pieces that failed their hash check and were fetched again.
     pub pieces_repaired: usize,
+    pub pieces_verified: usize,
+    /// 0 without piece hashes.
+    pub pieces_total: usize,
+    pub sources: Vec<SourceStatus>,
 }
 
 #[derive(Debug)]
@@ -74,9 +146,10 @@ pub struct Summary {
     pub elapsed: Duration,
     pub resumed_from: u64,
     pub segmented: bool,
-    /// The file was checked against the checksums in [`Options::checksums`].
+    /// The file was checked against the target's checksums.
     pub verified: bool,
     pub pieces_repaired: usize,
+    pub sources: Vec<SourceStatus>,
 }
 
 #[derive(Debug)]
@@ -89,21 +162,23 @@ pub enum Outcome {
     },
 }
 
-/// Download `remote` to `out`. Cancel `cancel` to pause; progress snapshots
+/// Download `target` to `out`. Cancel `cancel` to pause; progress snapshots
 /// go to `progress`. Calling again after a pause resumes.
 pub async fn download(
     client: &Client,
-    remote: &RemoteFile,
+    target: &Target,
     out: &Path,
     opts: &Options,
     cancel: CancellationToken,
     progress: watch::Sender<Progress>,
 ) -> Result<Outcome> {
-    match remote.size {
-        Some(size) if size > 0 && remote.ranges && opts.connections > 1 => {
-            segmented(client, remote, size, out, opts, cancel, progress).await
+    let file = &target.file;
+    let many = opts.auto_connections || opts.connections > 1 || target.sources.len() > 1;
+    match file.size {
+        Some(size) if size > 0 && file.ranges && many => {
+            segmented(client, target, size, out, opts, cancel, progress).await
         }
-        _ => single_stream(client, remote, out, opts, cancel, progress).await,
+        _ => single_stream(client, target, out, opts, cancel, progress).await,
     }
 }
 
@@ -113,15 +188,15 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// A piece that fails its hash check this many times ends the download.
-const MAX_PIECE_FAILURES: u32 = 5;
-
-/// What is left to fetch and, with piece hashes, what has been checked.
-/// One lock for both, so a piece's byte count and the segments never disagree.
-struct Book {
-    schedule: Schedule,
-    pieces: Option<PieceBook>,
+fn emit(opts: &Options, event: Event) {
+    if let Some(tx) = &opts.events {
+        let _ = tx.send(event);
+    }
 }
+
+// --------------------------------------------------------------------------
+// Bookkeeping, all behind one lock
+// --------------------------------------------------------------------------
 
 struct PieceBook {
     pieces: Pieces,
@@ -129,11 +204,14 @@ struct PieceBook {
     written: Vec<u64>,
     verified: Vec<bool>,
     failures: Vec<u32>,
+    /// Sources whose data is in each piece (since it was last checked).
+    from: Vec<Vec<usize>>,
 }
 
 impl PieceBook {
     fn new(pieces: Pieces, size: u64, missing: &[(u64, u64)], verified: Vec<bool>) -> Self {
-        let mut written: Vec<u64> = (0..pieces.count())
+        let count = pieces.count();
+        let mut written: Vec<u64> = (0..count)
             .map(|i| {
                 let (s, e) = pieces.bounds(i, size);
                 e - s
@@ -145,21 +223,25 @@ impl PieceBook {
                 written[i] -= pe.min(e) - s.max(p);
             }
         }
-        let count = pieces.count();
         PieceBook {
             pieces,
             written,
             verified,
             failures: vec![0; count],
+            from: vec![Vec::new(); count],
         }
     }
 
-    /// Record bytes `[start, end)` as written; returns the pieces this completed.
-    fn wrote(&mut self, start: u64, end: u64, size: u64) -> Vec<usize> {
+    /// Record bytes `[start, end)` from `source` as written; returns the
+    /// pieces this completed.
+    fn wrote(&mut self, start: u64, end: u64, size: u64, source: usize) -> Vec<usize> {
         let mut complete = Vec::new();
         for i in self.pieces.overlapping(start, end) {
             let (s, e) = self.pieces.bounds(i, size);
             self.written[i] += e.min(end) - s.max(start);
+            if !self.from[i].contains(&source) {
+                self.from[i].push(source);
+            }
             if self.written[i] == e - s {
                 complete.push(i);
             }
@@ -178,12 +260,189 @@ impl PieceBook {
     }
 }
 
+/// One source (mirror) of the file.
+struct Src {
+    url: String,
+    bytes: u64,
+    /// Failed requests in a row.
+    failures: u32,
+    dropped: Option<String>,
+    /// Live connections using this source.
+    workers: usize,
+    /// How many it should have.
+    want: usize,
+    peak: usize,
+    /// Fixed mode: the count asked for.
+    requested: usize,
+    /// Connection limit learned from 429/503 replies.
+    ceiling: Option<usize>,
+    /// Connections currently receiving data, and the most there have been.
+    streaming: usize,
+    max_streaming: usize,
+    tuner: Tuner,
+    bad_pieces: u32,
+    blame: f64,
+}
+
+impl Src {
+    fn new(url: String) -> Self {
+        Src {
+            url,
+            bytes: 0,
+            failures: 0,
+            dropped: None,
+            workers: 0,
+            want: 0,
+            peak: 0,
+            requested: 0,
+            ceiling: None,
+            streaming: 0,
+            max_streaming: 0,
+            tuner: Tuner::new(0.0),
+            bad_pieces: 0,
+            blame: 0.0,
+        }
+    }
+
+    fn status(&self) -> SourceStatus {
+        SourceStatus {
+            url: self.url.clone(),
+            downloaded: self.bytes,
+            connections: self.workers,
+            peak_connections: self.peak,
+            limit: self.ceiling,
+            bad_pieces: self.bad_pieces,
+            dropped: self.dropped.clone(),
+        }
+    }
+}
+
+struct Book {
+    schedule: Schedule,
+    pieces: Option<PieceBook>,
+    sources: Vec<Src>,
+    next_worker: usize,
+}
+
+impl Book {
+    fn alive(&self, i: usize) -> bool {
+        self.sources[i].dropped.is_none()
+    }
+
+    /// The live source with the fewest connections, not in `exclude`.
+    fn best_source(&self, exclude: &[usize]) -> Option<usize> {
+        (0..self.sources.len())
+            .filter(|&i| self.alive(i) && !exclude.contains(&i))
+            .min_by_key(|&i| self.sources[i].workers)
+    }
+
+    fn move_worker(&mut self, from: usize, to: usize) -> usize {
+        self.sources[from].workers -= 1;
+        let s = &mut self.sources[to];
+        s.workers += 1;
+        s.peak = s.peak.max(s.workers);
+        to
+    }
+
+    /// Stop using source `i`, unless it is the last one.
+    fn drop_source(&mut self, i: usize, reason: String, opts: &Options) {
+        let others = (0..self.sources.len()).any(|j| j != i && self.alive(j));
+        if self.alive(i) && others {
+            emit(
+                opts,
+                Event::SourceDropped {
+                    url: self.sources[i].url.clone(),
+                    reason: reason.clone(),
+                },
+            );
+            self.sources[i].dropped = Some(reason);
+        }
+    }
+
+    /// If source `i` has more connections than it should, count one out.
+    fn try_retire(&mut self, i: usize) -> bool {
+        let s = &mut self.sources[i];
+        if s.workers > s.want && s.dropped.is_none() {
+            s.workers -= 1;
+            return true;
+        }
+        false
+    }
+
+    /// Find `worker` something to do: a segment, and the source to fetch it
+    /// from. The worker moves to another source if its own was dropped or
+    /// already sent damaged data for the range.
+    fn claim(&mut self, worker: usize, mut src: usize) -> Option<(usize, usize)> {
+        if !self.alive(src) {
+            if let Some(alt) = self.best_source(&[]) {
+                src = self.move_worker(src, alt);
+            }
+        }
+        let seg = self.schedule.claim(worker, src)?;
+        if self.schedule.get(seg).avoid.contains(&src) {
+            let avoid = self.schedule.get(seg).avoid.clone();
+            // If every source is suspect, try this one again anyway.
+            if let Some(alt) = self.best_source(&avoid) {
+                src = self.move_worker(src, alt);
+            }
+        }
+        Some((seg, src))
+    }
+
+    /// Most connections source `i` may have right now.
+    fn cap(&self, i: usize, opts: &Options) -> usize {
+        let others: usize = (0..self.sources.len())
+            .filter(|&j| j != i && self.alive(j))
+            .map(|j| self.sources[j].want)
+            .sum();
+        let mut cap = opts
+            .max_per_source
+            .min(opts.max_connections.saturating_sub(others));
+        if let Some(c) = self.sources[i].ceiling {
+            cap = cap.min(c);
+        }
+        cap.max(1)
+    }
+
+    fn fit_to_ceiling(&mut self, i: usize, opts: &Options) {
+        let s = &mut self.sources[i];
+        if let Some(c) = s.ceiling {
+            s.want = if opts.auto_connections {
+                s.want.min(c)
+            } else {
+                s.requested.min(c)
+            };
+        }
+    }
+
+    /// A 429/503 reply from source `i`. Its limit is at least the number of
+    /// connections it has served at once; a refusal below that is a busy
+    /// moment, not a limit. Returns whether this connection should stand down.
+    fn on_busy(&mut self, i: usize, opts: &Options) -> bool {
+        let s = &mut self.sources[i];
+        let limit = s.max_streaming.max(1);
+        if s.ceiling != Some(limit) {
+            emit(
+                opts,
+                Event::ConnectionLimit {
+                    url: s.url.clone(),
+                    limit,
+                },
+            );
+        }
+        s.ceiling = Some(limit);
+        self.fit_to_ceiling(i, opts);
+        let s = &self.sources[i];
+        s.workers > s.want
+    }
+}
+
 /// State shared by the connections of one segmented download.
 struct Shared {
     book: Mutex<Book>,
     file: File,
-    url: String,
     size: u64,
+    client: Client,
     opts: Options,
     /// Bytes on disk (minus pieces that failed their check).
     done: AtomicU64,
@@ -194,23 +453,61 @@ struct Shared {
     /// Cancelled on pause or on a fatal error; every connection watches it.
     stop: CancellationToken,
     failure: Mutex<Option<Error>>,
+    started: Instant,
 }
+
+impl Shared {
+    fn now(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+}
+
+// --------------------------------------------------------------------------
+// The segmented download
+// --------------------------------------------------------------------------
 
 async fn segmented(
     client: &Client,
-    remote: &RemoteFile,
+    target: &Target,
     size: u64,
     out: &Path,
     opts: &Options,
     cancel: CancellationToken,
     progress: watch::Sender<Progress>,
 ) -> Result<Outcome> {
+    let remote = &target.file;
     let part = with_suffix(out, ".part");
     let state_path = with_suffix(out, ".dmstate");
-    let pieces = opts.checksums.pieces.as_ref();
+    let pieces = target.checksums.pieces.as_ref();
     if pieces.is_some_and(|p| !p.fits(size)) {
         return Err(Error::PiecesDontFit(size));
     }
+    let urls = if target.sources.is_empty() {
+        vec![remote.url.clone()]
+    } else {
+        target.sources.clone()
+    };
+
+    // Starting connections per source, shared out round-robin under the cap.
+    let mut sources: Vec<Src> = urls.into_iter().map(Src::new).collect();
+    let desired = if opts.auto_connections {
+        opts.connections.max(1).min(opts.max_per_source.max(1))
+    } else {
+        opts.connections.max(1)
+    };
+    let mut budget = opts.max_connections.max(1);
+    while budget > 0 && sources.iter().any(|s| s.want < desired) {
+        for s in sources.iter_mut() {
+            if budget > 0 && s.want < desired {
+                s.want += 1;
+                budget -= 1;
+            }
+        }
+    }
+    for s in sources.iter_mut() {
+        s.requested = s.want;
+    }
+    let initial: usize = sources.iter().map(|s| s.want).sum();
 
     let saved = if part.exists() {
         state::load(&state_path, size, &remote.validator, pieces)
@@ -228,22 +525,24 @@ async fn segmented(
         None => {
             file.set_len(0)?; // discard anything stale, then reserve the full size
             file.set_len(size)?;
-            let missing =
-                Schedule::split(size, opts.connections, opts.min_split).remaining_ranges();
+            let missing = Schedule::split(size, initial, opts.min_split).remaining_ranges();
             (missing, vec![false; pieces.map_or(0, Pieces::count)])
         }
     };
     let book = Book {
         pieces: pieces.map(|p| PieceBook::new(p.clone(), size, &missing, verified)),
         schedule: Schedule::from_ranges(missing, opts.min_split),
+        sources,
+        next_worker: 0,
     };
     let on_disk = size - book.schedule.remaining_bytes();
 
+    let started = Instant::now();
     let sh = Arc::new(Shared {
         book: Mutex::new(book),
         file,
-        url: remote.url.clone(),
         size,
+        client: client.clone(),
         opts: opts.clone(),
         done: AtomicU64::new(on_disk),
         fetched: AtomicU64::new(0),
@@ -251,6 +550,7 @@ async fn segmented(
         active: AtomicUsize::new(0),
         stop: cancel.child_token(),
         failure: Mutex::new(None),
+        started,
     });
     let save = |sh: &Shared| {
         let b = sh.book.lock().unwrap();
@@ -268,47 +568,64 @@ async fn segmented(
 
     // Pieces left on disk by an earlier session are checked before anything
     // else, so damaged ones are fetched again and don't count as resumed.
-    let started = Instant::now();
     check_finished_pieces(&sh).await;
     let resumed_from = sh.done.load(Ordering::Relaxed);
     let publish = |sh: &Shared| {
+        let b = sh.book.lock().unwrap();
+        let (verified, total) = b.pieces.as_ref().map_or((0, 0), |p| {
+            (p.verified.iter().filter(|&&v| v).count(), p.pieces.count())
+        });
         progress.send_replace(Progress {
             downloaded: sh.done.load(Ordering::Relaxed),
             total: Some(size),
             active_connections: sh.active.load(Ordering::Relaxed),
             resumed_from,
             pieces_repaired: sh.repaired.load(Ordering::Relaxed),
+            pieces_verified: verified,
+            pieces_total: total,
+            sources: b.sources.iter().map(Src::status).collect(),
         });
     };
 
-    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    let mut workers = JoinSet::new();
+    {
+        // The first connections, staggered.
+        let mut b = sh.book.lock().unwrap();
+        let mut k = 0;
+        for i in 0..b.sources.len() {
+            for _ in 0..b.sources[i].want {
+                spawn_worker(&sh, &mut b, &mut workers, i, opts.connect_stagger * k);
+                k += 1;
+            }
+        }
+    }
+    let mut tick = tokio::time::interval(TICK);
     let mut last_save = Instant::now();
-    // Normally one round. Another starts only if a piece failed its check
-    // after every connection had already run out of work.
+    let mut speed = Speed::default();
     loop {
-        check_finished_pieces(&sh).await;
-        if sh.stop.is_cancelled() || sh.book.lock().unwrap().schedule.remaining_bytes() == 0 {
-            break;
-        }
-        let mut workers = JoinSet::new();
-        for id in 0..opts.connections {
-            let (sh, client) = (sh.clone(), client.clone());
-            workers.spawn(async move { worker(id, sh, client).await });
-        }
-        loop {
-            tokio::select! {
-                joined = workers.join_next() => match joined {
-                    None => break,
-                    Some(Ok(())) => {}
-                    Some(Err(e)) => fail(&sh, Error::Internal(e.to_string())),
-                },
-                _ = tick.tick() => {
-                    publish(&sh);
-                    if last_save.elapsed() >= opts.checkpoint_every {
-                        save(&sh)?;
-                        last_save = Instant::now();
-                    }
+        tokio::select! {
+            Some(joined) = workers.join_next(), if !workers.is_empty() => {
+                if let Err(e) = joined {
+                    fail(&sh, Error::Internal(e.to_string()));
                 }
+            }
+            _ = tick.tick() => {
+                let rate = speed.update(&sh);
+                control(&sh, &mut workers, rate);
+                publish(&sh);
+                if last_save.elapsed() >= opts.checkpoint_every {
+                    save(&sh)?;
+                    last_save = Instant::now();
+                }
+            }
+        }
+        if workers.is_empty() {
+            // Normally the end. Pieces that failed their check after every
+            // connection ran out of work need new connections.
+            check_finished_pieces(&sh).await;
+            control(&sh, &mut workers, speed.rate);
+            if workers.is_empty() {
+                break;
             }
         }
     }
@@ -335,7 +652,7 @@ async fn segmented(
             return Err(Error::Internal(format!("piece {i} was never checked")));
         }
     }
-    if let Some(whole) = &opts.checksums.whole {
+    if let Some(whole) = &target.checksums.whole {
         let file = sh.file.try_clone()?;
         let algorithm = whole.algorithm;
         let digest = blocking(move || hash_range(&file, algorithm, 0, size)).await?;
@@ -349,6 +666,14 @@ async fn segmented(
     sh.file.sync_all()?;
     let transferred = sh.fetched.load(Ordering::Relaxed);
     let pieces_repaired = sh.repaired.load(Ordering::Relaxed);
+    let sources = sh
+        .book
+        .lock()
+        .unwrap()
+        .sources
+        .iter()
+        .map(Src::status)
+        .collect();
     drop(sh); // close the file before renaming it (required on Windows)
     fs::rename(&part, out)?;
     let _ = fs::remove_file(&state_path);
@@ -358,9 +683,88 @@ async fn segmented(
         elapsed: started.elapsed(),
         resumed_from,
         segmented: true,
-        verified: !opts.checksums.is_empty(),
+        verified: !target.checksums.is_empty(),
         pieces_repaired,
+        sources,
     }))
+}
+
+/// Overall speed, measured over windows of at least a second.
+#[derive(Default)]
+struct Speed {
+    mark: Option<(f64, u64)>,
+    rate: f64,
+}
+
+impl Speed {
+    fn update(&mut self, sh: &Shared) -> f64 {
+        let (now, done) = (sh.now(), sh.fetched.load(Ordering::Relaxed));
+        match self.mark {
+            None => self.mark = Some((now, done)),
+            Some((t0, b0)) if now - t0 >= 1.0 => {
+                self.rate = done.saturating_sub(b0) as f64 / (now - t0);
+                self.mark = Some((now, done));
+            }
+            Some(_) => {}
+        }
+        self.rate
+    }
+}
+
+/// The controller: tune connection counts, then start any that are missing.
+fn control(sh: &Arc<Shared>, workers: &mut JoinSet<()>, speed: f64) {
+    if sh.stop.is_cancelled() {
+        return;
+    }
+    let opts = &sh.opts;
+    let now = sh.now();
+    let remaining = sh.size - sh.done.load(Ordering::Relaxed).min(sh.size);
+    let mut b = sh.book.lock().unwrap();
+    for i in 0..b.sources.len() {
+        if !b.alive(i) || !opts.auto_connections {
+            continue;
+        }
+        let cap = b.cap(i, opts);
+        let s = &mut b.sources[i];
+        s.want = s.want.min(cap);
+        if let Some(c) = s.tuner.step(now, s.bytes, s.want, cap, remaining, speed) {
+            emit(
+                opts,
+                Event::Tuned {
+                    url: s.url.clone(),
+                    from: s.want,
+                    to: c.to,
+                    speed: c.rate,
+                    reason: c.reason,
+                },
+            );
+            s.want = c.to;
+        }
+    }
+    // Start no more connections than there is work to hand out.
+    let mut budget = b.schedule.claimable();
+    for i in 0..b.sources.len() {
+        while budget > 0 && b.alive(i) && b.sources[i].workers < b.sources[i].want {
+            spawn_worker(sh, &mut b, workers, i, Duration::ZERO);
+            budget -= 1;
+        }
+    }
+}
+
+fn spawn_worker(
+    sh: &Arc<Shared>,
+    b: &mut Book,
+    workers: &mut JoinSet<()>,
+    src: usize,
+    delay: Duration,
+) {
+    let s = &mut b.sources[src];
+    s.workers += 1;
+    s.peak = s.peak.max(s.workers);
+    let id = b.next_worker;
+    b.next_worker += 1;
+    let sh = sh.clone();
+    workers.spawn(async move { worker(id, src, delay, sh).await });
 }
 
 fn fail(sh: &Shared, err: Error) {
@@ -392,7 +796,8 @@ async fn check_finished_pieces(sh: &Shared) {
     }
 }
 
-/// Hash piece `i` from disk. If it is damaged, queue it to be fetched again.
+/// Hash piece `i` from disk. If it is damaged, blame the sources it came
+/// from and queue it to be fetched again, from other sources if possible.
 async fn check_piece(sh: &Shared, i: usize) -> Result<()> {
     let (algorithm, start, end, expected) = {
         let b = sh.book.lock().unwrap();
@@ -404,95 +809,212 @@ async fn check_piece(sh: &Shared, i: usize) -> Result<()> {
     let digest = blocking(move || hash_range(&file, algorithm, start, end)).await?;
 
     let mut b = sh.book.lock().unwrap();
-    let Book { schedule, pieces } = &mut *b;
-    let pb = pieces.as_mut().expect("piece hashes");
+    let pb = b.pieces.as_mut().expect("piece hashes");
+    let contributors = std::mem::take(&mut pb.from[i]);
     if digest == expected {
         pb.verified[i] = true;
         return Ok(());
     }
     pb.written[i] = 0;
     pb.failures[i] += 1;
-    if pb.failures[i] > MAX_PIECE_FAILURES {
-        return Err(Error::PieceKeepsFailing {
-            index: i,
-            attempts: pb.failures[i],
-        });
-    }
-    schedule.add(start, end);
+    let failures = pb.failures[i];
     sh.done.fetch_sub(end - start, Ordering::Relaxed);
     sh.repaired.fetch_add(1, Ordering::Relaxed);
+    emit(
+        &sh.opts,
+        Event::PieceFailed {
+            index: i,
+            sources: contributors
+                .iter()
+                .map(|&c| b.sources[c].url.clone())
+                .collect(),
+        },
+    );
+    for &c in &contributors {
+        let s = &mut b.sources[c];
+        s.bad_pieces += 1;
+        s.blame += 1.0 / contributors.len() as f64;
+        if s.blame >= SOURCE_MAX_BAD_PIECES {
+            let reason = format!("it sent {} damaged pieces", s.bad_pieces);
+            b.drop_source(c, reason, &sh.opts);
+        }
+    }
+    if failures > MAX_PIECE_FAILURES {
+        return Err(Error::PieceKeepsFailing {
+            index: i,
+            attempts: failures,
+        });
+    }
+    b.schedule.add(start, end, contributors);
     Ok(())
 }
 
-/// One connection: claim a segment, fetch it, repeat until nothing is left.
-async fn worker(id: usize, sh: Arc<Shared>, client: Client) {
-    let delay = sh.opts.connect_stagger * id as u32;
-    tokio::select! {
-        _ = tokio::time::sleep(delay) => {}
-        _ = sh.stop.cancelled() => return,
-    }
-    while !sh.stop.is_cancelled() {
-        let Some(seg) = sh.book.lock().unwrap().schedule.claim(id) else {
-            return;
-        };
-        sh.active.fetch_add(1, Ordering::Relaxed);
-        let result = fetch_with_retries(&sh, &client, seg).await;
-        sh.active.fetch_sub(1, Ordering::Relaxed);
-        sh.book.lock().unwrap().schedule.release(seg);
-        if let Err(e) = result {
-            fail(&sh, e);
-            return;
-        }
-    }
+/// How a fetch ended without an error.
+enum Fetched {
+    /// The segment is done, was taken over, or the source was dropped.
+    Done,
+    /// This connection was surplus for its source and stands down.
+    Retired,
 }
 
-async fn fetch_with_retries(sh: &Shared, client: &Client, seg: usize) -> Result<()> {
-    let mut attempt = 0;
-    loop {
-        match fetch(sh, client, seg).await {
-            Ok(()) => return Ok(()),
-            Err(e @ Error::PieceKeepsFailing { .. }) => return Err(e),
-            Err(_) if sh.stop.is_cancelled() => return Ok(()),
+/// One connection: claim a segment, fetch it, repeat until nothing is left.
+async fn worker(id: usize, mut src: usize, delay: Duration, sh: Arc<Shared>) {
+    tokio::select! {
+        _ = tokio::time::sleep(delay) => {}
+        _ = sh.stop.cancelled() => {}
+    }
+    let mut counted = true; // spawn_worker counted us in sources[src].workers
+    while !sh.stop.is_cancelled() {
+        let claimed = {
+            let mut b = sh.book.lock().unwrap();
+            if b.try_retire(src) {
+                counted = false;
+                break;
+            }
+            b.claim(id, src)
+        };
+        let Some((seg, s)) = claimed else {
+            break;
+        };
+        src = s;
+        sh.active.fetch_add(1, Ordering::Relaxed);
+        let result = fetch_with_retries(&sh, seg, &mut src).await;
+        sh.active.fetch_sub(1, Ordering::Relaxed);
+        sh.book.lock().unwrap().schedule.release(seg);
+        match result {
+            Ok(Fetched::Done) => {}
+            Ok(Fetched::Retired) => {
+                counted = false;
+                break;
+            }
             Err(e) => {
-                attempt += 1;
-                if attempt > sh.opts.max_retries {
-                    return Err(e);
-                }
-                // 0.2 s, then 2, 4, 8, 10, 10 ... seconds
-                let delay = if attempt == 1 {
-                    Duration::from_millis(200)
-                } else {
-                    Duration::from_secs((1u64 << (attempt - 1)).min(10))
-                };
-                tokio::select! {
-                    _ = tokio::time::sleep(delay) => {}
-                    _ = sh.stop.cancelled() => return Ok(()),
-                }
+                fail(&sh, e);
+                break;
             }
         }
     }
+    if counted {
+        sh.book.lock().unwrap().sources[src].workers -= 1;
+    }
 }
 
-/// Fetch what is left of segment `seg` and write it into place. Returns early
-/// (Ok) if another connection takes over the rest of it.
-async fn fetch(sh: &Shared, client: &Client, seg: usize) -> Result<()> {
-    let (start, end) = {
+async fn fetch_with_retries(sh: &Shared, seg: usize, src: &mut usize) -> Result<Fetched> {
+    let mut attempt = 0;
+    loop {
+        let err = match fetch(sh, seg, *src).await {
+            Ok(f) => {
+                // Healthy again only once a request ends cleanly: a source
+                // that sends a little and then cuts off every time is broken.
+                sh.book.lock().unwrap().sources[*src].failures = 0;
+                return Ok(f);
+            }
+            Err(_) if sh.stop.is_cancelled() => return Ok(Fetched::Done),
+            Err(e @ Error::PieceKeepsFailing { .. }) => return Err(e),
+            Err(e) => e,
+        };
+        attempt += 1;
+        let delay = if let Error::Busy(_) = err {
+            // Not the source's fault: it is full. Stand down if it has more
+            // connections than it allows, else wait and retry.
+            if sh.book.lock().unwrap().on_busy(*src, &sh.opts) {
+                return Ok(Fetched::Done); // the worker loop retires us
+            }
+            if attempt > sh.opts.max_retries {
+                return Err(err);
+            }
+            Duration::from_millis(500 * attempt as u64)
+        } else {
+            let moved = {
+                let mut b = sh.book.lock().unwrap();
+                b.sources[*src].failures += 1;
+                if b.sources[*src].failures >= SOURCE_MAX_FAILURES {
+                    b.drop_source(*src, err.to_string(), &sh.opts);
+                }
+                match b.best_source(&[]) {
+                    Some(alt) if !b.alive(*src) => {
+                        *src = b.move_worker(*src, alt);
+                        true
+                    }
+                    _ => false,
+                }
+            };
+            if moved {
+                attempt = 0; // a fresh start on another source
+                continue;
+            }
+            if attempt > sh.opts.max_retries {
+                return Err(err);
+            }
+            // 0.2 s, then 2, 4, 8, 10, 10 ... seconds
+            if attempt == 1 {
+                Duration::from_millis(200)
+            } else {
+                Duration::from_secs((1u64 << (attempt - 1)).min(10))
+            }
+        };
+        tokio::select! {
+            _ = tokio::time::sleep(delay) => {}
+            _ = sh.stop.cancelled() => return Ok(Fetched::Done),
+        }
+    }
+}
+
+/// Counts a connection as receiving data from a source while it lives.
+struct Streaming<'a> {
+    sh: &'a Shared,
+    src: usize,
+}
+
+impl<'a> Streaming<'a> {
+    fn start(sh: &'a Shared, src: usize) -> Self {
+        let mut b = sh.book.lock().unwrap();
+        let s = &mut b.sources[src];
+        s.streaming += 1;
+        s.max_streaming = s.max_streaming.max(s.streaming);
+        if s.ceiling.is_some_and(|c| s.max_streaming > c) {
+            // The limit was underestimated: it served more than that at once.
+            s.ceiling = Some(s.max_streaming);
+            b.fit_to_ceiling(src, &sh.opts);
+        }
+        Streaming { sh, src }
+    }
+}
+
+impl Drop for Streaming<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut b) = self.sh.book.lock() {
+            b.sources[self.src].streaming -= 1;
+        }
+    }
+}
+
+/// Fetch what is left of segment `seg` from source `src` and write it into
+/// place. Returns early (Ok) if another connection takes over the rest, the
+/// source is dropped, or this connection is surplus.
+async fn fetch(sh: &Shared, seg: usize, src: usize) -> Result<Fetched> {
+    let (start, end, url) = {
         let b = sh.book.lock().unwrap();
-        (b.schedule.get(seg).pos, b.schedule.get(seg).end)
+        let s = b.schedule.get(seg);
+        (s.pos, s.end, b.sources[src].url.clone())
     };
     if start >= end {
-        return Ok(());
+        return Ok(Fetched::Done);
     }
-    let request = client
-        .get(&sh.url)
+    let request = sh
+        .client
+        .get(&url)
         .header(header::RANGE, format!("bytes={}-{}", start, end - 1))
         .send();
     let resp = tokio::select! {
         r = tokio::time::timeout(sh.opts.read_timeout, request) => r.map_err(|_| Error::Timeout)??,
-        _ = sh.stop.cancelled() => return Ok(()),
+        _ = sh.stop.cancelled() => return Ok(Fetched::Done),
     };
-    if resp.status() != StatusCode::PARTIAL_CONTENT {
-        return Err(Error::RangeIgnored(resp.status().as_u16()));
+    let status = resp.status();
+    if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
+        return Err(Error::Busy(status.as_u16()));
+    }
+    if status != StatusCode::PARTIAL_CONTENT {
+        return Err(Error::RangeIgnored(status.as_u16()));
     }
     let got = resp
         .headers()
@@ -503,16 +1025,17 @@ async fn fetch(sh: &Shared, client: &Client, seg: usize) -> Result<()> {
         return Err(Error::WrongRange);
     }
 
+    let _streaming = Streaming::start(sh, src);
     let mut body = resp.bytes_stream();
     loop {
         let next = tokio::select! {
             n = tokio::time::timeout(sh.opts.read_timeout, body.next()) => n.map_err(|_| Error::Timeout)?,
-            _ = sh.stop.cancelled() => return Ok(()),
+            _ = sh.stop.cancelled() => return Ok(Fetched::Done),
         };
         let Some(chunk) = next else {
             let left = sh.book.lock().unwrap().schedule.get(seg).remaining();
             return if left == 0 {
-                Ok(())
+                Ok(Fetched::Done)
             } else {
                 Err(Error::ClosedEarly)
             };
@@ -520,7 +1043,18 @@ async fn fetch(sh: &Shared, client: &Client, seg: usize) -> Result<()> {
         let chunk = chunk?;
         let (finished, complete) = {
             let mut b = sh.book.lock().unwrap();
-            let Book { schedule, pieces } = &mut *b;
+            if !b.alive(src) {
+                return Ok(Fetched::Done);
+            }
+            if b.try_retire(src) {
+                return Ok(Fetched::Retired);
+            }
+            let Book {
+                schedule,
+                pieces,
+                sources,
+                ..
+            } = &mut *b;
             let sg = schedule.get_mut(seg);
             // The tail may have been handed to another connection meanwhile.
             let n = (chunk.len() as u64).min(sg.remaining());
@@ -531,8 +1065,9 @@ async fn fetch(sh: &Shared, client: &Client, seg: usize) -> Result<()> {
                 sg.pos += n;
                 sh.done.fetch_add(n, Ordering::Relaxed);
                 sh.fetched.fetch_add(n, Ordering::Relaxed);
+                sources[src].bytes += n;
                 if let Some(pb) = pieces {
-                    complete = pb.wrote(pos, pos + n, sh.size);
+                    complete = pb.wrote(pos, pos + n, sh.size, src);
                 }
             }
             (sg.remaining() == 0, complete)
@@ -541,20 +1076,25 @@ async fn fetch(sh: &Shared, client: &Client, seg: usize) -> Result<()> {
             check_piece(sh, i).await?;
         }
         if finished {
-            return Ok(());
+            return Ok(Fetched::Done);
         }
     }
 }
 
-/// For servers without Range support: one connection, front to back.
+// --------------------------------------------------------------------------
+// Single stream
+// --------------------------------------------------------------------------
+
 async fn single_stream(
     client: &Client,
-    remote: &RemoteFile,
+    target: &Target,
     out: &Path,
     opts: &Options,
     cancel: CancellationToken,
     progress: watch::Sender<Progress>,
 ) -> Result<Outcome> {
+    let remote = &target.file;
+    let checksums = &target.checksums;
     let part = with_suffix(out, ".part");
     let resp = tokio::select! {
         r = client.get(&remote.url).send() => r?,
@@ -574,7 +1114,7 @@ async fn single_stream(
         .create(true)
         .truncate(true)
         .open(&part)?;
-    let mut whole = opts.checksums.whole.as_ref().map(|c| c.algorithm.hasher());
+    let mut whole = checksums.whole.as_ref().map(|c| c.algorithm.hasher());
     let started = Instant::now();
     let mut done = 0u64;
     let mut last_publish = Instant::now();
@@ -602,6 +1142,7 @@ async fn single_stream(
                 active_connections: 1,
                 resumed_from: 0,
                 pieces_repaired: 0,
+                ..Progress::default()
             });
             last_publish = Instant::now();
         }
@@ -612,6 +1153,7 @@ async fn single_stream(
         active_connections: 0,
         resumed_from: 0,
         pieces_repaired: 0,
+        ..Progress::default()
     });
     if let Some(total) = expected {
         if done != total {
@@ -621,12 +1163,12 @@ async fn single_stream(
     // Without Range support a damaged piece can't be fetched on its own, so
     // any mismatch fails the download.
     let mut bad = None;
-    if let Some(expected) = &opts.checksums.whole {
+    if let Some(expected) = &checksums.whole {
         if whole.map(|h| h.finalize()).as_ref() != Some(&expected.digest) {
             bad = Some("the downloaded file".to_owned());
         }
     }
-    if let (None, Some(pieces)) = (&bad, &opts.checksums.pieces) {
+    if let (None, Some(pieces)) = (&bad, &checksums.pieces) {
         if !pieces.fits(done) {
             return Err(Error::PiecesDontFit(done));
         }
@@ -657,7 +1199,14 @@ async fn single_stream(
         elapsed: started.elapsed(),
         resumed_from: 0,
         segmented: false,
-        verified: !opts.checksums.is_empty(),
+        verified: !checksums.is_empty(),
         pieces_repaired: 0,
+        sources: vec![SourceStatus {
+            url: remote.url.clone(),
+            downloaded: done,
+            connections: 0,
+            peak_connections: 1,
+            ..SourceStatus::default()
+        }],
     }))
 }

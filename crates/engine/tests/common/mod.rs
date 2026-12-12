@@ -29,6 +29,15 @@ pub struct ServerOptions {
     /// Flip the byte at offset `.0` in the first `.1` responses that carry it
     /// (not counting the probe), like a faulty cache or proxy.
     pub corrupt: Option<(usize, usize)>,
+    /// Flip every byte at an offset divisible by this, except in one-byte
+    /// replies (the probe): a mirror that sends a subtly different file.
+    pub corrupt_every: Option<usize>,
+    /// Extra `Link` header values (mirrors, a Metalink).
+    pub links: Vec<String>,
+    /// Send a `Digest: SHA-256=…` header with the file's hash.
+    pub digest: bool,
+    /// Answer 503 while this many responses are already being sent.
+    pub max_conns: Option<usize>,
 }
 
 #[derive(Default)]
@@ -36,6 +45,9 @@ pub struct Stats {
     pub connections: AtomicUsize,
     pub requests: AtomicUsize,
     pub corrupted: AtomicUsize,
+    /// Requests refused with 503 because of `max_conns`.
+    pub refused: AtomicUsize,
+    sending: AtomicUsize,
     failed: AtomicUsize,
 }
 
@@ -110,6 +122,16 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
                 };
                 Some((a, b.min(size - 1)))
             });
+        if let Some(max) = opts.max_conns {
+            if stats.sending.load(Ordering::SeqCst) >= max {
+                stats.refused.fetch_add(1, Ordering::SeqCst);
+                let busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+                if sock.write_all(busy.as_bytes()).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        }
         let (start, end, status) = match range {
             Some((a, b)) if !opts.no_ranges && a <= b => (a, b, "206 Partial Content"),
             _ => (0, size - 1, "200 OK"),
@@ -121,6 +143,16 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
         );
         if !opts.no_ranges {
             resp.push_str("Accept-Ranges: bytes\r\n");
+        }
+        for link in &opts.links {
+            resp.push_str(&format!("Link: {link}\r\n"));
+        }
+        if opts.digest {
+            use base64::Engine;
+            let mut h = dm_engine::Algorithm::Sha256.hasher();
+            h.update(&data);
+            let b64 = base64::engine::general_purpose::STANDARD.encode(h.finalize());
+            resp.push_str(&format!("Digest: SHA-256={b64}\r\n"));
         }
         if status.starts_with("206") {
             resp.push_str(&format!("Content-Range: bytes {start}-{end}/{size}\r\n"));
@@ -134,6 +166,12 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
             && stats.failed.load(Ordering::SeqCst) < opts.fail_responses
             && stats.failed.fetch_add(1, Ordering::SeqCst) < opts.fail_responses;
         let mut body = std::borrow::Cow::Borrowed(&data[start..=end]);
+        if let Some(every) = opts.corrupt_every.filter(|_| end > start) {
+            let first = start.div_ceil(every) * every;
+            for at in (first..=end).step_by(every) {
+                body.to_mut()[at - start] ^= 0xff;
+            }
+        }
         if let Some((at, times)) = opts.corrupt {
             if request_no > 0
                 && (start..=end).contains(&at)
@@ -142,6 +180,8 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
                 body.to_mut()[at - start] ^= 0xff;
             }
         }
+        stats.sending.fetch_add(1, Ordering::SeqCst);
+        let _sending = Sending(&stats.sending);
         let limit = if cut {
             opts.cut_after.min(body.len())
         } else {
@@ -162,5 +202,14 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
         if cut {
             return; // drop the connection mid-body
         }
+    }
+}
+
+/// Counts a response as being sent until dropped.
+struct Sending<'a>(&'a AtomicUsize);
+
+impl Drop for Sending<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
