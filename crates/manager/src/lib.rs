@@ -14,13 +14,13 @@ mod meter;
 mod settings;
 mod store;
 
-pub use dm_engine::SourceStatus;
+pub use dm_engine::{is_torrent, SourceStatus};
 #[cfg(feature = "torrent")]
 pub use dm_engine::{TorrentFile, TorrentInfo};
 pub use job::{AddRequest, Job, JobId, Kind, Live, Status};
 pub use settings::Settings;
 
-use dm_engine::{download, is_torrent, plan, Checksum, Options, Outcome, Progress, Request};
+use dm_engine::{download, plan, Checksum, Options, Outcome, Progress, Request};
 use meter::Meter;
 use percent_encoding::percent_decode_str;
 use std::collections::HashMap;
@@ -782,10 +782,10 @@ async fn run_torrent(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ende
             if let Some(name) = &p.name {
                 j.name = Some(name.clone());
             }
-            if p.total > 0 {
+            if p.total > 0 && j.files.is_empty() {
                 j.total = Some(p.total);
             }
-            j.downloaded = p.downloaded;
+            j.downloaded = j.total.map_or(p.downloaded, |t| p.downloaded.min(t));
             j.uploaded = p.uploaded;
             j.live.speed = p.download_speed as f64;
             j.live.upload_speed = p.upload_speed as f64;
@@ -813,6 +813,15 @@ async fn run_torrent(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ende
                     .filter(|f| chosen(f.index))
                     .map(|f| info.folder.join(&f.path))
                     .collect();
+                // The chosen files' size (librqbit also counts the parts
+                // of other files that share pieces with them).
+                j.total = Some(
+                    info.files
+                        .iter()
+                        .filter(|f| chosen(f.index))
+                        .map(|f| f.size)
+                        .sum(),
+                );
                 j.path = Some(if info.files.len() == 1 && info.folder == j.dir {
                     info.folder.join(&info.files[0].path)
                 } else {

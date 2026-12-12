@@ -10,9 +10,9 @@ step() { printf '\n== %s\n' "$1"; }
 step "formatting";  cargo fmt --all --check
 step "clippy";      cargo clippy --workspace --all-targets -q -- -D warnings
 step "tests";       cargo test --workspace -q
-step "release build"; cargo build --release -p dm -q
-step "ring fallback builds"; cargo check -p dm -p dm-manager -q --no-default-features --features ring
+step "release build"; cargo build --release -p dm -p dm-app -q
+step "ring fallback builds"; cargo check -p dm -p dm-manager -p dm-app -q --no-default-features --features ring
 if [[ "${1:-}" == "--windows" ]]; then
-  step "Windows build"; cargo build --release -p dm -q --target x86_64-pc-windows-gnu
+  step "Windows build"; cargo build --release -p dm -p dm-app -q --target x86_64-pc-windows-gnu
 fi
 printf '\nAll checks passed.\n'

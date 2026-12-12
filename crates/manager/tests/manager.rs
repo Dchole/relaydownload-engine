@@ -220,6 +220,17 @@ async fn failures_are_reported_and_can_be_retried() {
         })
         .is_err());
 
+    // Retrying queues it again. (With the only slot taken by a download
+    // that hangs, it stays queued long enough to look at.)
+    let hang = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    m.set_settings(Settings {
+        max_active: 1,
+        ..m.settings()
+    });
+    let blocker = add(&m, &format!("http://{}/h.bin", hang.local_addr().unwrap()));
+    assert_eq!(m.job(blocker).unwrap().status, Status::Starting);
     m.resume(id);
-    assert_ne!(m.job(id).unwrap().status, Status::Failed);
+    let job = m.job(id).unwrap();
+    assert_eq!(job.status, Status::Queued);
+    assert_eq!(job.error, None);
 }

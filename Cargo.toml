@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/engine", "crates/manager", "crates/cli"]
+members = ["crates/engine", "crates/manager", "crates/cli", "crates/app"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,6 +10,7 @@ license = "MIT OR Apache-2.0"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+strip = "symbols"
 
 # librqbit's UDP tracker client fails on machines without IPv6; see
 # vendor/librqbit-tracker-comms/PATCHED.md.

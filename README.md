@@ -4,6 +4,8 @@ A download accelerator in the spirit of IDM and aria2: one file, many connection
 server or several mirrors at once, and BitTorrent (magnet links and `.torrent` files).
 (Working name; the project will be renamed.)
 
+![The desktop app: four downloads at once, one of them a torrent](docs/app-light.png)
+
 The engine is written in **Rust** (`crates/`). A Python **prototype** (`prototype/`) came first
 and is used to try ideas quickly; features are ported to Rust one at a time, each with tests.
 
@@ -29,6 +31,47 @@ and is used to try ideas quickly; features are ported to Rust one at a time, eac
 | Automatic connection tuning per mirror, learned server limits (429/503) | ✓ | ✓ |
 | BitTorrent: magnet links, `.torrent` files and URLs, info hashes | — | ✓ |
 | BitTorrent: choosing files, seeding, speed limits, binding to a VPN interface | — | ✓ |
+| Download queue: a limit on downloads at once, list kept between runs | — | ✓ |
+| Desktop app (Windows, macOS, Linux), light and dark themes, system tray | — | ✓ |
+
+## The desktop app
+
+```bash
+cargo build --release -p dm-app
+target/release/dm-app            # dm-app.exe on Windows
+```
+
+- **Add** (or Ctrl+N, or Ctrl+V with a link on the clipboard: the dialog picks links up from
+  the clipboard) takes links, one per line. Several links to the same file are used together
+  as mirrors. A magnet link or `.torrent` file shows **Choose files…** to pick what to download.
+- Downloads wait in a **queue**; by default three run at once. The list, with progress, is kept
+  between runs: downloads that were running when the app closed resume when it starts.
+- The sidebar filters by state (active, completed, unfinished) and by file type. Search matches
+  names and links.
+- Select a download for its **details**: where it is saved, its links, each server's share
+  and connections, a torrent's peers. Right-click for open, show in folder, copy link, retry,
+  and remove (optionally deleting the files). Double-click opens a finished file. Delete
+  removes, Enter opens or resumes, Escape closes a dialog.
+- **Settings**: download folder, downloads at once, connections (tuned automatically or fixed),
+  mirror discovery, torrent sharing ratio, speed limits, port, DHT, UPnP and network interface,
+  theme (system, light, dark), and whether closing the window keeps the app in the system tray.
+  Keeping it in the tray is on by default on Windows and macOS. It's off on Linux, where not
+  every desktop has a tray (GNOME needs an extension).
+
+The UI is built with [Slint](https://slint.dev) and drawn by its software renderer, which
+repaints only what changed and needs no GPU driver. With a list of eight downloads it uses
+about 32 MB of memory. Slint is used under its
+[royalty-free license](https://github.com/slint-ui/slint/blob/master/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md),
+which asks for the "About Slint" credit shown in Settings.
+
+The list and settings are saved in the system's data folder (`%APPDATA%\DownloadManager` on
+Windows, `~/Library/Application Support/DownloadManager` on macOS,
+`~/.local/share/DownloadManager` on Linux); `DM_DATA_DIR` chooses another one.
+
+On Linux the app needs the X11/Wayland keyboard and font libraries; on Debian or Ubuntu:
+`sudo apt install libxkbcommon-x11-0 libfontconfig1`.
+
+![The same, in the dark theme](docs/app-dark.png)
 
 ## Building and using the Rust engine
 
@@ -179,6 +222,10 @@ resume. With several servers they check that pieces come from every mirror, that
 different content or size are rejected, that a failing mirror and one sending damaged pieces
 are dropped, that mirrors, Metalinks and hashes the server advertises are found, that a
 server's connection limit is learned, and that tuning adds connections while that helps.
+The download manager's tests check the queue's limit on downloads at once, free file names
+for downloads with the same name, pause and resume, that downloads running at exit resume on the
+next start, removing a running download and its files, reporting and retrying failures, and a
+torrent job from a magnet link.
 The BitTorrent tests seed files from a local librqbit session and check downloads from a
 `.torrent` file and from a magnet link, choosing files, pause and resume, and refusing a torrent
 whose file names Windows can't store.
@@ -204,13 +251,18 @@ will be measured properly once there is a test server fast enough to show them.
 
 ```
 crates/engine/   the download engine (library), with its tests in crates/engine/tests/
+crates/manager/  the download list and queue that front ends share (later: the background service)
+crates/app/      the desktop app (Slint): ui/ holds the .slint files and icons
 crates/cli/      the `dm` command-line program
+docs/            screenshots
 vendor/          a patched dependency (librqbit's UDP tracker client, for machines without IPv6)
 prototype/       Python prototype, its test server and Metalink tool (see prototype/README.md)
 ```
 
 ## Roadmap
 
-1. A user interface.
-2. A background service with a local control API, so other programs can add and control downloads.
-3. A browser extension that hands downloads to it.
+1. A background service with a local control API, so other programs (and a second copy of
+   the app) can add and control downloads.
+2. A browser extension that hands downloads to it.
+3. Video from web pages (HLS/DASH streams and site extractors), scheduling, and a speed limit
+   for web downloads.
