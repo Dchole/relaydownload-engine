@@ -23,6 +23,9 @@ pub struct ServerOptions {
     /// Throttle only response number `.0` (0 = the probe) to `.1` bytes/s,
     /// like one slow path to the server.
     pub slow_request: Option<(usize, u64)>,
+    /// Make the first response (the probe) this many bytes shorter, like a
+    /// page that is generated afresh, with a different size, for each request.
+    pub probe_shorter_by: usize,
 }
 
 #[derive(Default)]
@@ -85,7 +88,11 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
         buf.drain(..head_end);
         let request_no = stats.requests.fetch_add(1, Ordering::SeqCst);
 
-        let size = data.len();
+        let size = if request_no == 0 {
+            data.len() - opts.probe_shorter_by
+        } else {
+            data.len()
+        };
         let range = head
             .lines()
             .find_map(|l| l.strip_prefix("range: bytes="))

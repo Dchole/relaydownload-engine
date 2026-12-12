@@ -361,7 +361,11 @@ async fn single_stream(
     if !resp.status().is_success() {
         return Err(Error::Status(resp.status().as_u16()));
     }
-    let total = remote.size.or(resp.content_length());
+    // Only this response's own length says what complete means: a page
+    // generated per request can differ from the size the probe saw. The
+    // probe's size still serves as a progress estimate when there is none.
+    let expected = resp.content_length();
+    let total = expected.or(remote.size);
     let mut file = File::create(&part)?;
     let started = Instant::now();
     let mut done = 0u64;
@@ -396,7 +400,7 @@ async fn single_stream(
         active_connections: 0,
         resumed_from: 0,
     });
-    if let Some(total) = total {
+    if let Some(total) = expected {
         if done != total {
             return Err(Error::Incomplete { done, total });
         }

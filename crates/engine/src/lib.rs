@@ -28,15 +28,29 @@ use std::time::Duration;
 /// An HTTP client set up for downloading: keep-alive pool, HTTP/2 when the
 /// server offers it, the system's trusted certificates and proxy settings.
 pub fn build_client(connect_timeout: Duration) -> Result<reqwest::Client> {
-    // reqwest is built without a bundled crypto backend; use ring, which
-    // compiles on every platform without extra C build tools. rustls marks it
-    // deprecated because it lacks post-quantum key exchange; aws-lc-rs has it
-    // but can need CMake/NASM on Windows. Revisit once Windows builds are verified.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    // reqwest is built without a bundled crypto backend; install the one this
+    // build was compiled with. Ignore the error if one is already installed.
+    let _ = crypto_provider().install_default();
     Ok(reqwest::Client::builder()
         .user_agent(concat!("dm/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(connect_timeout)
         .pool_max_idle_per_host(64)
         .build()?)
 }
+
+/// aws-lc: post-quantum hybrid key exchange (X25519MLKEM768) preferred.
+#[cfg(feature = "aws-lc")]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
+}
+
+/// ring: the fallback for machines that cannot build aws-lc. rustls marks it
+/// deprecated because it has no post-quantum key exchange.
+#[cfg(all(feature = "ring", not(feature = "aws-lc")))]
+#[allow(deprecated)]
+fn crypto_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
+#[cfg(not(any(feature = "aws-lc", feature = "ring")))]
+compile_error!("enable a TLS backend: the `aws-lc` (default) or `ring` feature");

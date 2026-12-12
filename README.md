@@ -31,6 +31,22 @@ Microsoft C++ build tools, which the TLS library needs.
 cargo build --release
 ```
 
+HTTPS uses rustls with the **aws-lc** crypto library, which supports post-quantum key
+exchange (X25519MLKEM768) and uses it with servers that offer it. aws-lc is compiled from C
+during the first build, which takes a minute or two. On 64-bit Windows it ships ready-made
+assembly code, so NASM is not needed.
+
+If aws-lc will not build on your machine, use the **ring** library instead (no post-quantum
+key exchange):
+
+```bash
+cargo build --release -p dm --no-default-features --features ring
+```
+
+On Windows, if the build stops with `fatal error C1056: cannot update the time date stamp
+field`, run it again. Usually antivirus software briefly locked a file the compiler had
+just written; excluding the `target` folder from real-time scanning avoids it.
+
 The `dm` program is then in `target/release/` (`dm.exe` on Windows):
 
 ```bash

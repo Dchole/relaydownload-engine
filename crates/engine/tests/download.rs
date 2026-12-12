@@ -155,6 +155,26 @@ async fn falls_back_to_one_stream_without_range_support() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn single_stream_trusts_the_download_response_size() {
+    // Dynamic pages differ in size between the probe and the download; the
+    // download's own Content-Length is what counts.
+    let data = Arc::new(test_data(10_000, 6));
+    let srv = serve(
+        data.clone(),
+        ServerOptions {
+            no_ranges: true,
+            probe_shorter_by: 5,
+            ..Default::default()
+        },
+    )
+    .await;
+    let out = temp_dir("dynamic").join("out.bin");
+    let outcome = fetch(&srv.url, &out, &options(8), CancellationToken::new()).await;
+    assert!(matches!(outcome, Outcome::Completed(_)), "got {outcome:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retries_connections_that_drop_mid_transfer() {
     let data = Arc::new(test_data(4 << 20, 5));
     let opts = ServerOptions {
