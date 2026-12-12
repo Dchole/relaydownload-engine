@@ -10,18 +10,26 @@
 //!   or are multiplexed (HTTP/2), so later segments skip TCP/TLS setup.
 //! - **Resume**: progress is checkpointed to a `.dmstate` file; cancelling and
 //!   calling [`download`] again continues where it stopped.
+//! - **Verification**: with piece hashes (e.g. from a Metalink), every piece
+//!   is hashed as soon as it is on disk and fetched again if it is damaged;
+//!   a whole-file hash is checked at the end ([`Checksums`]).
 //! - **Fallback** to a single stream when the server has no `Range` support.
 
 mod download;
 mod error;
 mod fileio;
+pub mod metalink;
 mod probe;
 mod schedule;
 mod state;
+mod verify;
 
 pub use download::{download, Options, Outcome, Progress, Summary};
 pub use error::{Error, Result};
 pub use probe::{probe, RemoteFile};
+/// The HTTP client library the engine uses, for callers that need its types.
+pub use reqwest;
+pub use verify::{Algorithm, Checksum, Checksums, Hasher, Pieces};
 
 use std::time::Duration;
 

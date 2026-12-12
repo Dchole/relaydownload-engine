@@ -17,6 +17,12 @@ pub enum Error {
     Timeout,
     #[error("download incomplete: {done} of {total} bytes")]
     Incomplete { done: u64, total: u64 },
+    #[error("{0} does not match its expected checksum")]
+    ChecksumMismatch(String),
+    #[error("piece {index} still failed its hash check after {attempts} downloads; the server may be sending a different file")]
+    PieceKeepsFailing { index: usize, attempts: u32 },
+    #[error("the piece hashes do not fit a file of {0} bytes")]
+    PiecesDontFit(u64),
     #[error("internal error: {0}")]
     Internal(String),
 }

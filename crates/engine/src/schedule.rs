@@ -86,6 +86,18 @@ impl Schedule {
         Some(self.segments.len() - 1)
     }
 
+    /// Queue `[pos, end)` to be downloaded (again), e.g. a piece that failed
+    /// its hash check. The range must not overlap any unfinished segment.
+    pub fn add(&mut self, pos: u64, end: u64) {
+        if end > pos {
+            self.segments.push(Segment {
+                pos,
+                end,
+                owner: None,
+            });
+        }
+    }
+
     pub fn release(&mut self, id: usize) {
         self.segments[id].owner = None;
     }
@@ -183,5 +195,18 @@ mod tests {
         let s = Schedule::from_ranges([(0, 10), (20, 20), (30, 40)], 1);
         assert_eq!(s.remaining_ranges(), vec![(0, 10), (30, 40)]);
         assert_eq!(s.remaining_bytes(), 20);
+    }
+
+    #[test]
+    fn requeued_ranges_are_claimed_again() {
+        let mut s = Schedule::split(100, 1, 10);
+        let id = s.claim(0).unwrap();
+        s.get_mut(id).pos = 100; // all downloaded
+        s.release(id);
+        assert_eq!(s.claim(0), None);
+        s.add(40, 60); // a piece failed its hash check
+        assert_eq!(s.remaining_ranges(), vec![(40, 60)]);
+        let id = s.claim(1).unwrap();
+        assert_eq!((s.get(id).pos, s.get(id).end), (40, 60));
     }
 }

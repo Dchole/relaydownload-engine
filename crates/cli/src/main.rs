@@ -2,7 +2,8 @@
 
 use anyhow::Context;
 use clap::Parser;
-use dm_engine::{build_client, download, probe, Options, Outcome, Progress};
+use dm_engine::metalink::{self, Metalink};
+use dm_engine::{build_client, download, probe, Checksum, Options, Outcome, Progress};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -14,8 +15,14 @@ use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
 #[command(version)]
 struct Args {
-    /// URL to download.
+    /// URL to download, or a Metalink (.meta4 / .metalink) file or URL.
     url: String,
+    /// Treat URL as a Metalink even without a .meta4 or .metalink extension.
+    #[arg(short, long)]
+    metalink: bool,
+    /// Expected hash of the file, e.g. sha-256=9f86d08… (also sha-1, md5).
+    #[arg(long, value_name = "ALGO=HEX")]
+    checksum: Option<Checksum>,
     /// Output file (default: the name the server gives, in the current folder).
     #[arg(short, long)]
     output: Option<PathBuf>,
@@ -44,12 +51,45 @@ async fn main() -> ExitCode {
 async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let timeout = Duration::from_secs(args.timeout);
     let client = build_client(timeout)?;
-    let remote = probe(&client, &args.url)
+
+    let meta = if args.metalink || metalink::looks_like_metalink(&args.url) {
+        Some(load_metalink(&client, &args.url).await?)
+    } else {
+        None
+    };
+    let url = match &meta {
+        // Mirrors come later; for now the best-ranked URL is used.
+        Some(ml) => ml
+            .urls
+            .first()
+            .context("the metalink lists no HTTP or HTTPS URL")?
+            .clone(),
+        None => args.url.clone(),
+    };
+    let mut checksums = meta
+        .as_ref()
+        .map(|ml| ml.checksums.clone())
+        .unwrap_or_default();
+    if let Some(c) = args.checksum {
+        checksums.whole = Some(c);
+    }
+
+    let remote = probe(&client, &url)
         .await
         .context("could not reach the server")?;
-    let out = args
-        .output
-        .unwrap_or_else(|| PathBuf::from(&remote.filename));
+    if let (Some(ml_size), Some(size)) = (meta.as_ref().and_then(|m| m.size), remote.size) {
+        anyhow::ensure!(
+            ml_size == size,
+            "the server's file is {size} bytes, but the metalink says {ml_size}"
+        );
+    }
+    let out = args.output.unwrap_or_else(|| {
+        PathBuf::from(
+            meta.as_ref()
+                .and_then(|m| m.name.clone())
+                .unwrap_or_else(|| remote.filename.clone()),
+        )
+    });
     if !args.quiet {
         println!(
             "File: {}  size: {}  ranges: {}",
@@ -60,11 +100,27 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
                 .unwrap_or_else(|| "unknown".into()),
             if remote.ranges { "yes" } else { "no" },
         );
+        let mut checks = Vec::new();
+        if let Some(w) = &checksums.whole {
+            checks.push(format!("{} of the whole file", w.algorithm));
+        }
+        if let Some(p) = &checksums.pieces {
+            checks.push(format!(
+                "{} {} piece hashes ({} each)",
+                p.count(),
+                p.algorithm,
+                human(p.length as f64)
+            ));
+        }
+        if !checks.is_empty() {
+            println!("Checking: {}", checks.join(", "));
+        }
     }
 
     let opts = Options {
         connections: args.connections.max(1),
         read_timeout: timeout,
+        checksums,
         ..Options::default()
     };
     let cancel = CancellationToken::new();
@@ -113,6 +169,16 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
                         String::new()
                     },
                 );
+                if s.verified {
+                    print!("Checksums match.");
+                    if s.pieces_repaired > 0 {
+                        print!(
+                            " {} damaged piece(s) were downloaded again.",
+                            s.pieces_repaired
+                        );
+                    }
+                    println!();
+                }
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -125,6 +191,23 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::from(130))
         }
     }
+}
+
+/// Read a Metalink from a file or, for an http(s) address, from the web.
+async fn load_metalink(client: &dm_engine::reqwest::Client, src: &str) -> anyhow::Result<Metalink> {
+    const MAX: usize = 16 << 20;
+    let xml = if src.starts_with("http://") || src.starts_with("https://") {
+        let mut resp = client.get(src).send().await?.error_for_status()?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await? {
+            bytes.extend_from_slice(&chunk);
+            anyhow::ensure!(bytes.len() <= MAX, "the metalink is too large");
+        }
+        String::from_utf8(bytes).context("the metalink is not UTF-8 text")?
+    } else {
+        std::fs::read_to_string(src).with_context(|| format!("could not read {src}"))?
+    };
+    metalink::parse(&xml).map_err(|e| anyhow::anyhow!("bad metalink {src}: {e}"))
 }
 
 fn print_progress(p: &Progress, elapsed: Duration) {

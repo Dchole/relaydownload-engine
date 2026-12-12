@@ -26,12 +26,16 @@ pub struct ServerOptions {
     /// Make the first response (the probe) this many bytes shorter, like a
     /// page that is generated afresh, with a different size, for each request.
     pub probe_shorter_by: usize,
+    /// Flip the byte at offset `.0` in the first `.1` responses that carry it
+    /// (not counting the probe), like a faulty cache or proxy.
+    pub corrupt: Option<(usize, usize)>,
 }
 
 #[derive(Default)]
 pub struct Stats {
     pub connections: AtomicUsize,
     pub requests: AtomicUsize,
+    pub corrupted: AtomicUsize,
     failed: AtomicUsize,
 }
 
@@ -129,7 +133,15 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
         let cut = request_no > 0
             && stats.failed.load(Ordering::SeqCst) < opts.fail_responses
             && stats.failed.fetch_add(1, Ordering::SeqCst) < opts.fail_responses;
-        let body = &data[start..=end];
+        let mut body = std::borrow::Cow::Borrowed(&data[start..=end]);
+        if let Some((at, times)) = opts.corrupt {
+            if request_no > 0
+                && (start..=end).contains(&at)
+                && stats.corrupted.fetch_add(1, Ordering::SeqCst) < times
+            {
+                body.to_mut()[at - start] ^= 0xff;
+            }
+        }
         let limit = if cut {
             opts.cut_after.min(body.len())
         } else {
