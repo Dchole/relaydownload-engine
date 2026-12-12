@@ -223,9 +223,11 @@ async fn resolve(
     source: &str,
     opts: &TorrentOptions,
 ) -> Result<ListOnlyResponse> {
+    let mut peers = opts.peers.clone();
+    peers.extend(magnet_peers(source));
     let add = AddTorrentOptions {
         list_only: true,
-        initial_peers: Some(opts.peers.clone()),
+        initial_peers: Some(peers),
         disable_trackers: !opts.trackers,
         ..Default::default()
     };
@@ -237,6 +239,25 @@ async fn resolve(
         AddTorrentResponse::ListOnly(list) => Ok(list),
         _ => Err(Error::Internal("expected a file list".into())),
     }
+}
+
+/// Peer addresses in a magnet link (`x.pe=IP:PORT`, BEP 9).
+fn magnet_peers(source: &str) -> Vec<SocketAddr> {
+    if !source.trim().to_ascii_lowercase().starts_with("magnet:") {
+        return Vec::new();
+    }
+    let query = source.split_once('?').map_or("", |(_, q)| q);
+    query
+        .split('&')
+        .filter_map(|p| p.strip_prefix("x.pe="))
+        .filter_map(|v| {
+            percent_encoding::percent_decode_str(v)
+                .decode_utf8()
+                .ok()?
+                .parse()
+                .ok()
+        })
+        .collect()
 }
 
 /// Is `component` usable as a file or folder name on Windows, macOS and
@@ -423,6 +444,7 @@ async fn run(
     });
 
     let mut peers = opts.peers.clone();
+    peers.extend(magnet_peers(source));
     peers.extend(list.seen_peers.iter().copied());
     let add = AddTorrentOptions {
         // Reuse what is on disk: that is how a paused download resumes.
@@ -522,6 +544,18 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peers_in_magnet_links() {
+        assert_eq!(
+            magnet_peers("magnet:?xt=urn:btih:ab&x.pe=1.2.3.4:6881&x.pe=%5B::1%5D:7000&x.pe=bad"),
+            [
+                "1.2.3.4:6881".parse::<SocketAddr>().unwrap(),
+                "[::1]:7000".parse().unwrap()
+            ]
+        );
+        assert!(magnet_peers("x.torrent").is_empty());
+    }
 
     #[test]
     fn file_names_safe_everywhere() {

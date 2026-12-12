@@ -1,0 +1,886 @@
+//! Download manager: the list of downloads, the queue, and running them with
+//! the engine. Front ends (the desktop app, later a background service)
+//! drive it through [`Manager`].
+//!
+//! - Downloads wait in a queue; at most [`Settings::max_active`] run at once
+//!   (a torrent that is only seeding doesn't count).
+//! - The list and the settings are saved in a data folder and restored on
+//!   start; downloads that were running are queued again and resume.
+//! - Every method is synchronous and cheap, so a UI thread can call it; the
+//!   work runs on the Tokio runtime handed to [`Manager::open`].
+
+mod job;
+mod meter;
+mod settings;
+mod store;
+
+pub use dm_engine::SourceStatus;
+#[cfg(feature = "torrent")]
+pub use dm_engine::{TorrentFile, TorrentInfo};
+pub use job::{AddRequest, Job, JobId, Kind, Live, Status};
+pub use settings::Settings;
+
+use dm_engine::{download, is_torrent, plan, Checksum, Options, Outcome, Progress, Request};
+use meter::Meter;
+use percent_encoding::percent_decode_str;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::runtime::Handle;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+/// Cheap to clone; all clones drive the same list.
+#[derive(Clone)]
+pub struct Manager {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    client: dm_engine::reqwest::Client,
+    rt: Handle,
+    data_dir: PathBuf,
+    state: Mutex<State>,
+    /// Bumped on every change, for front ends to redraw.
+    changed: watch::Sender<u64>,
+}
+
+struct State {
+    jobs: Vec<Job>,
+    next_id: JobId,
+    settings: Settings,
+    running: HashMap<JobId, Running>,
+    /// The list or settings changed and must be saved soon.
+    dirty: bool,
+    /// Only progress changed; saved now and then.
+    progress_dirty: bool,
+    stopping: bool,
+}
+
+struct Running {
+    cancel: CancellationToken,
+    task: Option<JoinHandle<()>>,
+    after: After,
+}
+
+/// What to do once a running download has stopped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum After {
+    Pause,
+    /// Shutting down: queue it again, so it resumes on the next start.
+    Requeue,
+    Remove {
+        delete_files: bool,
+    },
+}
+
+/// How a run ended.
+enum Ended {
+    Completed,
+    Stopped,
+    Failed(String),
+}
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+impl Manager {
+    /// Load the list and settings from `data_dir` (created if missing) and
+    /// start whatever is queued. `default_download_dir` is used until the
+    /// settings say otherwise. Work runs on `rt`.
+    pub fn open(
+        data_dir: &Path,
+        default_download_dir: PathBuf,
+        rt: Handle,
+    ) -> std::io::Result<Manager> {
+        std::fs::create_dir_all(data_dir)?;
+        let settings = store::load_settings(data_dir).unwrap_or_else(|| Settings {
+            download_dir: default_download_dir,
+            ..Settings::default()
+        });
+        let (mut jobs, next_id) = store::load_jobs(data_dir);
+        for j in &mut jobs {
+            if j.status.is_running() {
+                j.status = Status::Queued; // it was running when we stopped
+            }
+        }
+        let client = dm_engine::build_client(Duration::from_secs(settings.timeout_secs.max(1)))
+            .map_err(std::io::Error::other)?;
+        let manager = Manager {
+            inner: Arc::new(Inner {
+                client,
+                rt,
+                data_dir: data_dir.to_owned(),
+                state: Mutex::new(State {
+                    jobs,
+                    next_id,
+                    settings,
+                    running: HashMap::new(),
+                    dirty: false,
+                    progress_dirty: false,
+                    stopping: false,
+                }),
+                changed: watch::channel(0).0,
+            }),
+        };
+        manager.spawn_saver();
+        manager.schedule();
+        Ok(manager)
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.inner.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn notify(&self) {
+        self.inner.changed.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
+    /// A receiver that changes whenever anything in the list does.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.inner.changed.subscribe()
+    }
+
+    /// The downloads, oldest first.
+    pub fn jobs(&self) -> Vec<Job> {
+        self.lock()
+            .jobs
+            .iter()
+            .filter(|j| !j.removing)
+            .cloned()
+            .collect()
+    }
+
+    pub fn job(&self, id: JobId) -> Option<Job> {
+        self.lock()
+            .jobs
+            .iter()
+            .find(|j| j.id == id && !j.removing)
+            .cloned()
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.lock().settings.clone()
+    }
+
+    /// Takes effect for downloads started from now on (and the queue limit
+    /// at once).
+    pub fn set_settings(&self, settings: Settings) {
+        {
+            let mut st = self.lock();
+            st.settings = settings;
+            st.dirty = true;
+        }
+        self.notify();
+        self.schedule();
+    }
+
+    /// Add a download; it starts when a slot is free (unless added paused).
+    pub fn add(&self, req: AddRequest) -> Result<JobId, String> {
+        let sources: Vec<String> = req
+            .sources
+            .iter()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .collect();
+        if sources.is_empty() {
+            return Err("Enter a link to download.".into());
+        }
+        let torrents = sources.iter().filter(|s| is_torrent(s)).count();
+        let kind = match torrents {
+            0 => Kind::Http,
+            1 if sources.len() == 1 => Kind::Torrent,
+            _ => return Err("Add one torrent at a time, without other links.".into()),
+        };
+        if kind == Kind::Http {
+            for s in &sources {
+                let lower = s.to_ascii_lowercase();
+                let web = lower.starts_with("http://") || lower.starts_with("https://");
+                let metalink = lower.ends_with(".meta4") || lower.ends_with(".metalink");
+                if !web && !metalink {
+                    return Err(format!("Not a web link: {s}"));
+                }
+            }
+        }
+        let checksum = req
+            .checksum
+            .as_deref()
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+            .map(|c| c.parse::<Checksum>().map(|_| c.to_owned()))
+            .transpose()?;
+        let id = {
+            let mut st = self.lock();
+            if let Some(j) = st
+                .jobs
+                .iter()
+                .find(|j| !j.removing && j.status != Status::Completed && j.sources == sources)
+            {
+                return Err(format!(
+                    "This download is already in the list ({}).",
+                    j.name.as_deref().unwrap_or(&j.sources[0])
+                ));
+            }
+            let id = st.next_id;
+            st.next_id += 1;
+            let dir = req.dir.unwrap_or_else(|| st.settings.download_dir.clone());
+            st.jobs.push(Job {
+                id,
+                kind,
+                name: guess_name(kind, &sources[0]),
+                sources,
+                checksum,
+                dir,
+                path: None,
+                files: Vec::new(),
+                torrent_files: req.torrent_files,
+                status: if req.paused {
+                    Status::Paused
+                } else {
+                    Status::Queued
+                },
+                error: None,
+                total: None,
+                downloaded: 0,
+                uploaded: 0,
+                added: now_secs(),
+                finished: None,
+                live: Live::default(),
+                removing: false,
+            });
+            st.dirty = true;
+            id
+        };
+        self.notify();
+        self.schedule();
+        Ok(id)
+    }
+
+    /// Pause a download (a seeding torrent stops seeding).
+    pub fn pause(&self, id: JobId) {
+        {
+            let mut st = self.lock();
+            if let Some(r) = st.running.get_mut(&id) {
+                if r.after == After::Requeue {
+                    r.after = After::Pause;
+                }
+                r.cancel.cancel();
+            } else if let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) {
+                if j.status == Status::Queued {
+                    j.status = Status::Paused;
+                    st.dirty = true;
+                }
+            }
+        }
+        self.notify();
+        self.schedule();
+    }
+
+    /// Queue a paused or failed download again.
+    pub fn resume(&self, id: JobId) {
+        {
+            let mut st = self.lock();
+            if let Some(j) = st.jobs.iter_mut().find(|j| j.id == id && !j.removing) {
+                if matches!(j.status, Status::Paused | Status::Failed) {
+                    j.status = Status::Queued;
+                    j.error = None;
+                    st.dirty = true;
+                }
+            }
+        }
+        self.notify();
+        self.schedule();
+    }
+
+    pub fn pause_all(&self) {
+        let ids: Vec<JobId> = self
+            .lock()
+            .jobs
+            .iter()
+            .filter(|j| j.status.is_running() || j.status == Status::Queued)
+            .map(|j| j.id)
+            .collect();
+        for id in ids {
+            self.pause(id);
+        }
+    }
+
+    pub fn resume_all(&self) {
+        let ids: Vec<JobId> = self
+            .lock()
+            .jobs
+            .iter()
+            .filter(|j| matches!(j.status, Status::Paused | Status::Failed))
+            .map(|j| j.id)
+            .collect();
+        for id in ids {
+            self.resume(id);
+        }
+    }
+
+    /// Remove a download from the list, and its files if `delete_files`.
+    /// (Without it, a finished file stays; an unfinished one keeps its
+    /// `.part` file.)
+    pub fn remove(&self, id: JobId, delete_files: bool) {
+        let doomed = {
+            let mut st = self.lock();
+            st.dirty = true;
+            if let Some(r) = st.running.get_mut(&id) {
+                r.after = After::Remove { delete_files };
+                r.cancel.cancel();
+                if let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) {
+                    j.removing = true;
+                }
+                None
+            } else {
+                st.jobs
+                    .iter()
+                    .position(|j| j.id == id)
+                    .map(|i| st.jobs.remove(i))
+            }
+        };
+        if let (Some(job), true) = (doomed, delete_files) {
+            delete_files_of(&job);
+        }
+        self.notify();
+        self.schedule();
+    }
+
+    /// Remove every finished download from the list (files stay).
+    pub fn clear_completed(&self) {
+        {
+            let mut st = self.lock();
+            st.jobs.retain(|j| j.status != Status::Completed);
+            st.dirty = true;
+        }
+        self.notify();
+    }
+
+    /// Read a torrent's file list (for choosing files before adding it).
+    /// For a magnet link this asks peers, which can take a while.
+    #[cfg(feature = "torrent")]
+    pub async fn torrent_info(
+        &self,
+        source: &str,
+        dir: Option<PathBuf>,
+        cancel: CancellationToken,
+    ) -> Result<TorrentInfo, String> {
+        let settings = self.settings();
+        let mut opts = torrent_options(&settings);
+        opts.out_dir = dir.unwrap_or(settings.download_dir);
+        dm_engine::torrent_info(source, &opts, cancel)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Stop everything, keeping running downloads queued for the next start,
+    /// and save. Waits up to `wait` for downloads to stop.
+    pub async fn shutdown(&self, wait: Duration) {
+        let tasks: Vec<JoinHandle<()>> = {
+            let mut st = self.lock();
+            st.stopping = true;
+            st.running
+                .values_mut()
+                .filter_map(|r| {
+                    if r.after == After::Pause {
+                        r.after = After::Requeue;
+                    }
+                    r.cancel.cancel();
+                    r.task.take()
+                })
+                .collect()
+        };
+        let _ = tokio::time::timeout(wait, futures_join(tasks)).await;
+        self.save_now();
+    }
+
+    /// Write the list and settings now.
+    pub fn save_now(&self) {
+        let (jobs, settings) = {
+            let mut st = self.lock();
+            st.dirty = false;
+            st.progress_dirty = false;
+            (store::jobs_json(&st.jobs, st.next_id), st.settings.clone())
+        };
+        store::save(&self.inner.data_dir, &jobs, &settings);
+    }
+
+    fn spawn_saver(&self) {
+        let weak: Weak<Inner> = Arc::downgrade(&self.inner);
+        self.inner.rt.spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            let mut last_progress_save = Instant::now();
+            loop {
+                tick.tick().await;
+                let Some(inner) = weak.upgrade() else { break };
+                let m = Manager { inner };
+                let (dirty, progress) = {
+                    let st = m.lock();
+                    (st.dirty, st.progress_dirty)
+                };
+                if dirty || (progress && last_progress_save.elapsed() >= Duration::from_secs(5)) {
+                    m.save_now();
+                    last_progress_save = Instant::now();
+                }
+            }
+        });
+    }
+
+    /// Start queued downloads while there are free slots.
+    fn schedule(&self) {
+        let mut st = self.lock();
+        if st.stopping {
+            return;
+        }
+        let mut active = st
+            .jobs
+            .iter()
+            .filter(|j| !j.removing && j.status.is_active())
+            .count();
+        let max = st.settings.max_active.max(1);
+        while active < max {
+            let Some(j) = st
+                .jobs
+                .iter_mut()
+                .find(|j| j.status == Status::Queued && !j.removing)
+            else {
+                break;
+            };
+            j.status = Status::Starting;
+            j.error = None;
+            j.live = Live::default();
+            let (id, kind) = (j.id, j.kind);
+            let cancel = CancellationToken::new();
+            let m = self.clone();
+            let token = cancel.clone();
+            let task = self.inner.rt.spawn(async move {
+                let ended = match kind {
+                    Kind::Http => run_http(&m, id, &token).await,
+                    Kind::Torrent => run_torrent(&m, id, &token).await,
+                };
+                m.finish(id, ended);
+            });
+            st.running.insert(
+                id,
+                Running {
+                    cancel,
+                    task: Some(task),
+                    after: After::Pause,
+                },
+            );
+            st.dirty = true;
+            active += 1;
+        }
+        drop(st);
+        self.notify();
+    }
+
+    fn finish(&self, id: JobId, ended: Ended) {
+        let doomed = {
+            let mut st = self.lock();
+            let after = st.running.remove(&id).map_or(After::Pause, |r| r.after);
+            st.dirty = true;
+            let Some(i) = st.jobs.iter().position(|j| j.id == id) else {
+                return;
+            };
+            if let After::Remove { delete_files } = after {
+                let job = st.jobs.remove(i);
+                delete_files.then_some(job)
+            } else {
+                let j = &mut st.jobs[i];
+                j.live.speed = 0.0;
+                j.live.upload_speed = 0.0;
+                j.live.connections = 0;
+                j.live.peers = 0;
+                j.live.seeders = 0;
+                j.live.detail.clear();
+                match ended {
+                    Ended::Completed => {
+                        j.status = Status::Completed;
+                        j.finished = Some(now_secs());
+                        if let Some(t) = j.total {
+                            j.downloaded = t;
+                        }
+                    }
+                    Ended::Stopped if after == After::Requeue => j.status = Status::Queued,
+                    Ended::Stopped => j.status = Status::Paused,
+                    Ended::Failed(e) => {
+                        j.status = Status::Failed;
+                        j.error = Some(e);
+                    }
+                }
+                None
+            }
+        };
+        if let Some(job) = doomed {
+            delete_files_of(&job);
+        }
+        self.notify();
+        self.schedule();
+    }
+
+    /// Change a job; returns `None` if it is gone. Reschedules when it stops
+    /// counting as active (e.g. a torrent that starts seeding).
+    fn edit<R>(&self, id: JobId, f: impl FnOnce(&mut Job) -> R) -> Option<R> {
+        let (result, freed) = {
+            let mut st = self.lock();
+            let j = st.jobs.iter_mut().find(|j| j.id == id)?;
+            let was_active = j.status.is_active();
+            let result = f(j);
+            let freed = was_active && !j.status.is_active();
+            st.progress_dirty = true;
+            (result, freed)
+        };
+        self.notify();
+        if freed {
+            self.schedule();
+        }
+        Some(result)
+    }
+}
+
+async fn futures_join(tasks: Vec<JoinHandle<()>>) {
+    for t in tasks {
+        let _ = t.await;
+    }
+}
+
+/// A name to show before the real one is known.
+fn guess_name(kind: Kind, source: &str) -> Option<String> {
+    let decode = |s: &str| percent_decode_str(s).decode_utf8_lossy().into_owned();
+    match kind {
+        Kind::Torrent => source
+            .split(['?', '&'])
+            .find_map(|p| p.strip_prefix("dn="))
+            .map(|n| decode(&n.replace('+', " "))),
+        Kind::Http => {
+            let path = source.split(['?', '#']).next()?;
+            let (_, rest) = path.split_once("://")?;
+            let (_, path) = rest.split_once('/')?; // after the host
+            let last = path.rsplit('/').find(|s| !s.is_empty())?;
+            Some(decode(last))
+        }
+    }
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+/// `dir/name`, or `dir/name (2).ext`… if that is taken by a file or by
+/// another download.
+fn unique_path(dir: &Path, name: &str, taken: &[PathBuf]) -> PathBuf {
+    let free = |p: &Path| {
+        !p.exists() && !with_suffix(p, ".part").exists() && !taken.iter().any(|t| t == p)
+    };
+    let first = dir.join(name);
+    if free(&first) {
+        return first;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    (2..)
+        .map(|n| dir.join(format!("{stem} ({n}){ext}")))
+        .find(|p| free(p))
+        .expect("some name is free")
+}
+
+fn delete_files_of(job: &Job) {
+    match job.kind {
+        Kind::Http => {
+            if let Some(p) = &job.path {
+                for f in [
+                    p.clone(),
+                    with_suffix(p, ".part"),
+                    with_suffix(p, ".dmstate"),
+                ] {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+        }
+        Kind::Torrent => {
+            for f in &job.files {
+                let _ = std::fs::remove_file(f);
+                let mut dir = f.parent();
+                while let Some(d) = dir {
+                    if d == job.dir || !d.starts_with(&job.dir) || std::fs::remove_dir(d).is_err() {
+                        break;
+                    }
+                    dir = d.parent();
+                }
+            }
+        }
+    }
+}
+
+async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
+    let Some(job) = m.job(id) else {
+        return Ended::Stopped;
+    };
+    let settings = m.settings();
+    let timeout = Duration::from_secs(settings.timeout_secs.max(1));
+    let checksum = match job
+        .checksum
+        .as_deref()
+        .map(str::parse::<Checksum>)
+        .transpose()
+    {
+        Ok(c) => c,
+        Err(e) => return Ended::Failed(e),
+    };
+    m.edit(id, |j| {
+        j.live.detail = if j.sources.len() > 1 {
+            format!("Checking {} sources", j.sources.len())
+        } else {
+            "Connecting".into()
+        }
+    });
+    let request = Request {
+        urls: job.sources.clone(),
+        metalink: None,
+        checksum,
+        discover: settings.discover_mirrors,
+        timeout,
+    };
+    let plan = tokio::select! {
+        r = plan(&m.inner.client, &request) => match r {
+            Ok(p) => p,
+            Err(e) => return Ended::Failed(e.to_string()),
+        },
+        _ = cancel.cancelled() => return Ended::Stopped,
+    };
+    if let Err(e) = std::fs::create_dir_all(&job.dir) {
+        return Ended::Failed(format!("can't create {}: {e}", job.dir.display()));
+    }
+    // Choose the file name once; a resumed download keeps it.
+    let path = {
+        let mut st = m.lock();
+        let taken: Vec<PathBuf> = st
+            .jobs
+            .iter()
+            .filter(|j| j.id != id)
+            .filter_map(|j| j.path.clone())
+            .collect();
+        let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) else {
+            return Ended::Stopped;
+        };
+        let path = j
+            .path
+            .get_or_insert_with(|| unique_path(&j.dir, &plan.name, &taken))
+            .clone();
+        j.name = path.file_name().map(|n| n.to_string_lossy().into_owned());
+        j.total = plan.target.file.size;
+        j.live.notes = plan.notes.clone();
+        j.live.notes.extend(
+            plan.rejected
+                .iter()
+                .map(|r| format!("Not used: {} ({})", r.url, r.reason)),
+        );
+        j.live.detail.clear();
+        st.dirty = true;
+        path
+    };
+    m.notify();
+
+    let opts = Options {
+        connections: settings
+            .connections
+            .unwrap_or(Options::default().connections)
+            .max(1),
+        auto_connections: settings.connections.is_none(),
+        max_per_source: settings.max_per_server.max(1),
+        max_connections: settings.max_connections.max(1),
+        read_timeout: timeout,
+        ..Options::default()
+    };
+    let (tx, rx) = watch::channel(Progress::default());
+    let mut task = {
+        let (client, target, cancel) = (m.inner.client.clone(), plan.target, cancel.clone());
+        let path = path.clone();
+        m.inner
+            .rt
+            .spawn(async move { download(&client, &target, &path, &opts, cancel, tx).await })
+    };
+    let mut meter = Meter::default();
+    let apply = |meter: &mut Meter| {
+        let p = rx.borrow().clone();
+        m.edit(id, |j| {
+            if p.total.is_some() || p.downloaded > 0 {
+                j.status = Status::Downloading;
+            }
+            j.downloaded = p.downloaded;
+            j.total = p.total.or(j.total);
+            j.live.speed = meter.update(p.downloaded.saturating_sub(p.resumed_from));
+            j.live.connections = p.active_connections;
+            j.live.sources = p.sources;
+            j.live.pieces_verified = p.pieces_verified;
+            j.live.pieces_total = p.pieces_total;
+            j.live.pieces_repaired = p.pieces_repaired;
+        });
+    };
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let result = loop {
+        tokio::select! {
+            r = &mut task => break r,
+            _ = tick.tick() => apply(&mut meter),
+        }
+    };
+    apply(&mut meter);
+    match result {
+        Ok(Ok(Outcome::Completed(_))) => Ended::Completed,
+        Ok(Ok(Outcome::Paused { .. })) => Ended::Stopped,
+        Ok(Err(e)) => Ended::Failed(e.to_string()),
+        Err(e) => Ended::Failed(format!("internal error: {e}")),
+    }
+}
+
+#[cfg(feature = "torrent")]
+fn torrent_options(s: &Settings) -> dm_engine::TorrentOptions {
+    dm_engine::TorrentOptions {
+        out_dir: s.download_dir.clone(),
+        seed_ratio: s.seed_ratio,
+        listen_port: s.torrent_port,
+        upnp: s.upnp,
+        dht: s.dht,
+        interface: s.torrent_interface.clone(),
+        download_limit: s.torrent_down_limit,
+        upload_limit: s.torrent_up_limit,
+        ..Default::default()
+    }
+}
+
+#[cfg(feature = "torrent")]
+async fn run_torrent(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
+    use dm_engine::{download_torrent, TorrentOutcome, TorrentProgress, TorrentState};
+
+    let Some(job) = m.job(id) else {
+        return Ended::Stopped;
+    };
+    let mut opts = torrent_options(&m.settings());
+    opts.out_dir = job.dir.clone();
+    opts.only_files = job.torrent_files.clone();
+    let magnet = !job.sources[0].to_ascii_lowercase().ends_with(".torrent");
+    let (tx, rx) = watch::channel(TorrentProgress::default());
+    let mut task = {
+        let (source, cancel) = (job.sources[0].clone(), cancel.clone());
+        m.inner
+            .rt
+            .spawn(async move { download_torrent(&source, &opts, cancel, tx).await })
+    };
+    let apply = || {
+        let p = rx.borrow().clone();
+        m.edit(id, |j| {
+            if let Some(name) = &p.name {
+                j.name = Some(name.clone());
+            }
+            if p.total > 0 {
+                j.total = Some(p.total);
+            }
+            j.downloaded = p.downloaded;
+            j.uploaded = p.uploaded;
+            j.live.speed = p.download_speed as f64;
+            j.live.upload_speed = p.upload_speed as f64;
+            j.live.peers = p.peers;
+            j.live.seeders = p.seeders;
+            let (status, detail) = match p.state {
+                TorrentState::Metadata if magnet => (
+                    Status::Starting,
+                    format!("Getting metadata from peers ({} known)", p.known_peers),
+                ),
+                TorrentState::Metadata => (Status::Starting, "Reading the torrent".into()),
+                TorrentState::Checking => (Status::Starting, "Checking files on disk".into()),
+                TorrentState::Downloading | TorrentState::Paused => {
+                    (Status::Downloading, String::new())
+                }
+                TorrentState::Seeding => (Status::Seeding, String::new()),
+            };
+            j.status = status;
+            j.live.detail = detail;
+            if let (Some(info), true) = (&p.info, j.files.is_empty()) {
+                let chosen = |i: usize| j.torrent_files.as_ref().is_none_or(|o| o.contains(&i));
+                j.files = info
+                    .files
+                    .iter()
+                    .filter(|f| chosen(f.index))
+                    .map(|f| info.folder.join(&f.path))
+                    .collect();
+                j.path = Some(if info.files.len() == 1 && info.folder == j.dir {
+                    info.folder.join(&info.files[0].path)
+                } else {
+                    info.folder.clone()
+                });
+            }
+        });
+    };
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let result = loop {
+        tokio::select! {
+            r = &mut task => break r,
+            _ = tick.tick() => apply(),
+        }
+    };
+    apply();
+    match result {
+        Ok(Ok(TorrentOutcome::Completed(s))) => {
+            m.edit(id, |j| j.uploaded = s.uploaded);
+            Ended::Completed
+        }
+        Ok(Ok(TorrentOutcome::Paused)) => Ended::Stopped,
+        Ok(Err(e)) => Ended::Failed(e.to_string()),
+        Err(e) => Ended::Failed(format!("internal error: {e}")),
+    }
+}
+
+#[cfg(not(feature = "torrent"))]
+async fn run_torrent(_: &Manager, _: JobId, _: &CancellationToken) -> Ended {
+    Ended::Failed("this build has no BitTorrent support".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_before_the_server_answers() {
+        assert_eq!(
+            guess_name(Kind::Http, "https://x.org/a/b%20c.iso?x=1").as_deref(),
+            Some("b c.iso")
+        );
+        assert_eq!(guess_name(Kind::Http, "https://x.org/"), None);
+        assert_eq!(guess_name(Kind::Http, "https://x.org"), None);
+        assert_eq!(
+            guess_name(
+                Kind::Torrent,
+                "magnet:?xt=urn:btih:abc&dn=Some+Linux%20ISO&tr=x"
+            )
+            .as_deref(),
+            Some("Some Linux ISO")
+        );
+    }
+
+    #[test]
+    fn free_names() {
+        let dir = std::env::temp_dir().join(format!("dm-names-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert_eq!(unique_path(&dir, "a.iso", &[]), dir.join("a.iso"));
+        std::fs::write(dir.join("a.iso"), b"x").unwrap();
+        assert_eq!(unique_path(&dir, "a.iso", &[]), dir.join("a (2).iso"));
+        std::fs::write(dir.join("a (2).iso.part"), b"x").unwrap();
+        let taken = [dir.join("a (3).iso")];
+        assert_eq!(unique_path(&dir, "a.iso", &taken), dir.join("a (4).iso"));
+        assert_eq!(unique_path(&dir, "README", &[]), dir.join("README"));
+        std::fs::write(dir.join("README"), b"x").unwrap();
+        assert_eq!(unique_path(&dir, "README", &[]), dir.join("README (2)"));
+        assert_eq!(unique_path(&dir, ".bashrc", &[]), dir.join(".bashrc"));
+    }
+}

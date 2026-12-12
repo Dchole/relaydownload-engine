@@ -1,0 +1,143 @@
+//! What the manager keeps about each download.
+
+use dm_engine::SourceStatus;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::Duration;
+
+pub type JobId = u64;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Kind {
+    Http,
+    Torrent,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Status {
+    /// Waiting for a free slot.
+    Queued,
+    /// Checking sources, or getting a torrent's metadata.
+    Starting,
+    Downloading,
+    /// Complete, still uploading to other peers.
+    Seeding,
+    Paused,
+    Completed,
+    Failed,
+}
+
+impl Status {
+    /// Counts against the limit on downloads at once.
+    pub fn is_active(self) -> bool {
+        matches!(self, Status::Starting | Status::Downloading)
+    }
+
+    pub fn is_running(self) -> bool {
+        matches!(
+            self,
+            Status::Starting | Status::Downloading | Status::Seeding
+        )
+    }
+}
+
+/// One download, as saved between runs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Job {
+    pub id: JobId,
+    pub kind: Kind,
+    /// URLs (mirrors of one file, or a Metalink), or one torrent source.
+    pub sources: Vec<String>,
+    /// Expected hash of the file, `ALGO=HEX`.
+    #[serde(default)]
+    pub checksum: Option<String>,
+    /// Folder it goes into.
+    pub dir: PathBuf,
+    /// Display name, once known.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The file (or a torrent's folder) once known. A resumed download keeps
+    /// writing to the same place.
+    #[serde(default)]
+    pub path: Option<PathBuf>,
+    /// A torrent's files that are being downloaded.
+    #[serde(default)]
+    pub files: Vec<PathBuf>,
+    /// A torrent's chosen files (indexes), `None` for all.
+    #[serde(default)]
+    pub torrent_files: Option<Vec<usize>>,
+    pub status: Status,
+    #[serde(default)]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub downloaded: u64,
+    #[serde(default)]
+    pub uploaded: u64,
+    /// Unix seconds.
+    pub added: u64,
+    #[serde(default)]
+    pub finished: Option<u64>,
+    /// Live figures while it runs; not saved.
+    #[serde(skip)]
+    pub live: Live,
+    /// Being removed; hidden from lists.
+    #[serde(skip)]
+    pub(crate) removing: bool,
+}
+
+impl Job {
+    /// 0.0 to 1.0, if the size is known.
+    pub fn fraction(&self) -> Option<f64> {
+        match self.total {
+            Some(t) if t > 0 => Some((self.downloaded as f64 / t as f64).min(1.0)),
+            Some(_) if self.status == Status::Completed => Some(1.0),
+            _ => None,
+        }
+    }
+
+    /// Seconds left at the current speed.
+    pub fn eta(&self) -> Option<Duration> {
+        let left = self.total?.saturating_sub(self.downloaded);
+        (self.live.speed > 1.0 && self.status == Status::Downloading)
+            .then(|| Duration::from_secs_f64(left as f64 / self.live.speed))
+    }
+}
+
+/// Figures that only exist while a download runs.
+#[derive(Debug, Clone, Default)]
+pub struct Live {
+    /// Bytes per second, averaged over the last few seconds.
+    pub speed: f64,
+    pub upload_speed: f64,
+    /// What it is doing, when that isn't obvious from the status
+    /// ("Checking 3 sources", "Getting metadata from peers"…).
+    pub detail: String,
+    pub connections: usize,
+    pub sources: Vec<SourceStatus>,
+    pub pieces_verified: usize,
+    pub pieces_total: usize,
+    pub pieces_repaired: usize,
+    pub peers: u32,
+    pub seeders: u32,
+    /// Remarks from planning: where mirrors and checksums came from, sources
+    /// that were rejected.
+    pub notes: Vec<String>,
+}
+
+/// What to download.
+#[derive(Debug, Clone, Default)]
+pub struct AddRequest {
+    /// URLs of one file (several are mirrors), a Metalink, or one torrent
+    /// (magnet link, `.torrent` file or URL, info hash).
+    pub sources: Vec<String>,
+    /// Folder (default: the download folder from the settings).
+    pub dir: Option<PathBuf>,
+    /// `ALGO=HEX`.
+    pub checksum: Option<String>,
+    /// A torrent's files to download (indexes), `None` for all.
+    pub torrent_files: Option<Vec<usize>>,
+    /// Add it paused instead of queued.
+    pub paused: bool,
+}

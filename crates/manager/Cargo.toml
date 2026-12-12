@@ -1,0 +1,27 @@
+[package]
+name = "dm-manager"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+dm-engine = { version = "0.1.0", path = "../engine", default-features = false }
+percent-encoding = "2.3.2"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time", "sync"] }
+tokio-util = "0.7.20"
+
+# Pick the TLS backend; see crates/engine/Cargo.toml.
+[features]
+default = ["aws-lc", "torrent"]
+aws-lc = ["dm-engine/aws-lc"]
+ring = ["dm-engine/ring"]
+torrent = ["dm-engine/torrent"]
+
+[dev-dependencies]
+# For the engine's test server, which the tests share.
+base64 = "0.23.1"
+sha2 = "0.11.3"
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
+tokio = { version = "1.54.2", features = ["net", "io-util", "macros", "rt-multi-thread", "time"] }

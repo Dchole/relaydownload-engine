@@ -709,6 +709,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dm-manager"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "dm-engine",
+ "librqbit",
+ "percent-encoding",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
 name = "dontfrag"
 version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
