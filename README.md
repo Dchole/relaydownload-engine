@@ -11,6 +11,7 @@ Prototype in pure Python (standard library only).
 - **Automatic mirror discovery** — reads Metalink files (RFC 5854) and mirrors advertised by servers in `Link: rel=duplicate` headers (RFC 6249).
 - **Mirror verification** — each mirror must match the reference size and pass byte spot-checks (start, middle, end) before it is used; the whole file is checked against a SHA-256 when the Metalink or a `Digest` header provides one.
 - **Failover** — a mirror that keeps failing is dropped and its connections move to the others.
+- **Per-piece verification** — when a Metalink lists piece hashes (SHA-256, SHA-1 or MD5; Metalink 4 and 3), every piece is hashed as soon as it is complete. A bad piece is re-downloaded from a *different* mirror, and a mirror that keeps sending bad pieces is dropped. Blame for a piece that mixed data from several mirrors is shared between them, so a good mirror isn't dropped because of a bad neighbour. Verified pieces are remembered across pause/resume, and unverified pieces already on disk are re-checked when a download resumes.
 - **Pause / resume** — Ctrl+C saves progress to a `.pydm` file; run the same command again to continue.
 - **Fallback** — servers without `Range` support are downloaded over a single connection.
 
@@ -27,6 +28,15 @@ python3 pydm.py https://mirror-a.example/file.iso https://mirror-b.example/file.
 python3 pydm.py file.meta4
 ```
 
+### Making a Metalink
+
+`mkmetalink.py` writes a Metalink 4 file with a whole-file SHA-256, per-piece SHA-256 hashes, and your mirrors in priority order:
+
+```bash
+python3 mkmetalink.py file.iso --url https://mirror-a.example/file.iso \
+    --url https://mirror-b.example/file.iso --piece-size 1M
+```
+
 Options:
 
 | Flag | Meaning |
@@ -41,7 +51,8 @@ Options:
 ## Testing locally
 
 `testserver.py` serves a file with `Range` support and a **per-connection speed cap**, which is
-the situation where multi-connection downloads win. It can also advertise mirrors and a checksum.
+the situation where multi-connection downloads win. It can also advertise mirrors and a checksum,
+and `--corrupt-at OFFSET` flips single bytes to act as a subtly broken mirror.
 
 ```bash
 head -c 40000000 /dev/urandom > big.bin
@@ -60,9 +71,18 @@ Results on a 38 MiB file with servers capped at 2 MB/s per connection:
 | 4 connections, one server | 5.0 s |
 | 4 connections × 3 auto-discovered mirrors | 1.76 s |
 
+A mirror that flips a few bytes mid-file passes the spot-checks. With only a whole-file hash the
+corruption is found after the whole download and the file is thrown away; with piece hashes the
+bad pieces are caught as they finish, re-fetched from the good mirror, and the download succeeds:
+
+```bash
+python3 testserver.py big.bin --port 8811
+python3 testserver.py big.bin --port 8812 --corrupt-at 3000000 --corrupt-at 27000000
+python3 mkmetalink.py big.bin --url http://127.0.0.1:8811/big.bin --url http://127.0.0.1:8812/big.bin
+python3 pydm.py -c 4 big.bin.meta4
+```
 ## Known limitations
 
-- Without a published checksum, mirror spot-checks are a sample, not proof that the whole file matches.
-- Per-piece Metalink hashes are not used yet.
+- Without a Metalink (or a `Digest` header), mirror spot-checks are a sample, not proof that the whole file matches.
 - No searching the internet for mirrors yet; only mirrors the site lists are used.
 - Connection counts are fixed rather than tuned to each server's speed.

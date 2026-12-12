@@ -10,6 +10,9 @@ Techniques:
     before a mirror is trusted, and a whole-file SHA-256 check when known.
   * Failover: a mirror that keeps failing is dropped and its connections
     move to the remaining mirrors.
+  * Per-piece verification: with Metalink piece hashes, every piece is hashed
+    as soon as it is complete; a bad piece is re-downloaded from a different
+    mirror, and a mirror that keeps sending bad pieces is dropped.
   * Dynamic segmentation: a connection that finishes steals half of the
     largest remaining segment, so the tail of the download never stalls.
   * Preallocated output file; each worker pwrite()s at its own offset.
@@ -40,8 +43,10 @@ MIN_SPLIT = 512 * 1024          # don't steal segments smaller than 2*this
 CHECKPOINT_EVERY = 1.0          # seconds between state saves
 MAX_RETRIES = 5                 # per segment
 SOURCE_MAX_FAILURES = 3         # consecutive failures before a mirror is dropped
+SOURCE_MAX_BAD_PIECES = 3       # corrupt pieces before a mirror is dropped
+MAX_PIECE_FAILURES = 5          # give up if one piece fails verification this often
 SPOT_BYTES = 16 * 1024          # bytes compared per spot-check
-UA = "pydm/0.2"
+UA = "pydm/0.3"
 
 
 # --------------------------------------------------------------------------- #
@@ -122,9 +127,33 @@ def fetch_range(url: str, start: int, length: int, timeout: float) -> bytes:
 # --------------------------------------------------------------------------- #
 # Metalink (RFC 5854, and the older v3 format)
 # --------------------------------------------------------------------------- #
+class Pieces:
+    """Per-piece checksums: piece i covers bytes [i*length, (i+1)*length)."""
+
+    def __init__(self, algorithm: str, length: int, hashes: list[str]):
+        self.algorithm = algorithm      # hashlib name, e.g. "sha256"
+        self.length = length
+        self.hashes = hashes
+
+    def bounds(self, i: int, size: int):
+        start = i * self.length
+        return start, min(start + self.length, size)
+
+    def size_of(self, i: int, size: int) -> int:
+        start, end = self.bounds(i, size)
+        return end - start
+
+
 class Metalink:
-    def __init__(self, name, size, sha256, urls):
+    def __init__(self, name, size, sha256, urls, pieces=None):
         self.name, self.size, self.sha256, self.urls = name, size, sha256, urls
+        self.pieces: Pieces | None = pieces
+
+
+# Metalink hash type -> hashlib name, strongest first.
+PIECE_ALGORITHMS = {"sha-256": "sha256", "sha256": "sha256", "sha-1": "sha1", "sha1": "sha1",
+                    "md5": "md5"}
+_ALGO_RANK = ["sha256", "sha1", "md5"]
 
 
 def parse_metalink(data: bytes) -> Metalink:
@@ -136,7 +165,7 @@ def parse_metalink(data: bytes) -> Metalink:
     file_el = next((e for e in root.iter() if local(e.tag) == "file"), None)
     if file_el is None:
         raise ValueError("metalink has no <file>")
-    size, sha, urls = None, None, []
+    size, sha, urls, piece_sets = None, None, [], []
     parent = {c: p for p in file_el.iter() for c in p}
     for e in file_el.iter():
         t = local(e.tag)
@@ -145,6 +174,16 @@ def parse_metalink(data: bytes) -> Metalink:
         elif t == "hash" and (e.get("type") or "").lower() in ("sha-256", "sha256") and e.text:
             if local(parent.get(e, file_el).tag) != "pieces":     # skip per-piece hashes
                 sha = e.text.strip().lower()
+        elif t == "pieces":
+            algo = PIECE_ALGORITHMS.get((e.get("type") or "").lower())
+            length = e.get("length")
+            if algo and length and length.isdigit() and int(length) > 0:
+                hashes = [h for h in e if local(h.tag) == "hash" and h.text]
+                # v3 numbers its hashes with piece="N"; v4 relies on document order
+                if all((h.get("piece") or "").isdigit() for h in hashes):
+                    hashes.sort(key=lambda h: int(h.get("piece")))
+                piece_sets.append(Pieces(algo, int(length),
+                                         [h.text.strip().lower() for h in hashes]))
         elif t == "url" and e.text and e.text.strip().startswith(("http://", "https://")):
             pri = e.get("priority") or e.get("preference")
             # v4: lower priority = better; v3 "preference": higher = better
@@ -152,7 +191,13 @@ def parse_metalink(data: bytes) -> Metalink:
             if e.get("preference"):
                 key = -key
             urls.append((key, e.text.strip()))
-    return Metalink(file_el.get("name"), size, sha, [u for _, u in sorted(urls)])
+
+    pieces = None
+    if size is not None:
+        valid = [p for p in piece_sets if len(p.hashes) == -(-size // p.length)]
+        valid.sort(key=lambda p: _ALGO_RANK.index(p.algorithm))
+        pieces = valid[0] if valid else None
+    return Metalink(file_el.get("name"), size, sha, [u for _, u in sorted(urls)], pieces)
 
 
 def load_metalink(src: str, timeout: float) -> Metalink:
@@ -229,12 +274,13 @@ def select_sources(candidates: list[str], timeout: float, expected_size, log):
 # Segmented, multi-source download
 # --------------------------------------------------------------------------- #
 class Segment:
-    __slots__ = ("pos", "end", "owner")
+    __slots__ = ("pos", "end", "owner", "avoid")
 
-    def __init__(self, pos, end):
+    def __init__(self, pos, end, avoid=frozenset()):
         self.pos = pos      # next byte to write
         self.end = end      # exclusive; may shrink when another worker steals
         self.owner = None
+        self.avoid = avoid  # mirror URLs that already sent bad data for this range
 
     @property
     def remaining(self):
@@ -245,14 +291,17 @@ class Source:
     def __init__(self, url):
         self.url = url
         self.bytes = 0
-        self.failures = 0   # consecutive
+        self.failures = 0   # consecutive network failures
         self.dead = False
         self.workers = 0
+        self.good_pieces = 0
+        self.bad_pieces = 0     # corrupt pieces this mirror contributed to
+        self.blame = 0.0        # shared equally among a bad piece's contributors
 
 
 class Downloader:
     def __init__(self, info: Info, sources: list[str], out_path: str, per_server: int,
-                 max_total: int, timeout: float, quiet: bool):
+                 max_total: int, timeout: float, quiet: bool, pieces: Pieces | None = None):
         self.info = info
         self.sources = [Source(u) for u in sources]
         self.out_path = out_path
@@ -267,10 +316,22 @@ class Downloader:
         self.error: BaseException | None = None
         self.active = 0
         self.fd = -1
+        # Per-piece verification state (only when the metalink has piece hashes).
+        self.pieces = pieces
+        count = len(pieces.hashes) if pieces else 0
+        self.piece_written = [0] * count                       # bytes written this round
+        self.piece_from: list[set[Source]] = [set() for _ in range(count)]
+        self.verified = [False] * count
+        self.piece_failures = [0] * count
+        self.bad_pieces = 0                                     # total pieces re-downloaded
 
     def log(self, msg):
         if not self.quiet:
             sys.stderr.write("\r\033[K" + msg + "\n")
+
+    def _piece_signature(self):
+        p = self.pieces
+        return [p.algorithm, p.length, len(p.hashes)] if p else None
 
     # ---- state ------------------------------------------------------------ #
     def _load_state(self) -> bool:
@@ -284,41 +345,129 @@ class Downloader:
             return False
         self.segments = [Segment(p, e) for p, e in st["segments"] if e > p]
         self.done_bytes = self.info.size - sum(s.remaining for s in self.segments)
+        if self.pieces:
+            flags = st.get("verified", "")
+            if st.get("pieces") == self._piece_signature() and len(flags) == len(self.verified):
+                self.verified = [c == "1" for c in flags]
+            # Work out how much of each piece is on disk from the remaining segments.
+            size = self.info.size
+            self.piece_written = [e - s for s, e in
+                                  (self.pieces.bounds(i, size) for i in range(len(self.verified)))]
+            for seg in self.segments:
+                self._count_bytes(seg.pos, seg.end, None, sign=-1)
         return True
 
     def _save_state(self):
         with self.lock:
             segs = [[s.pos, s.end] for s in self.segments if s.remaining]
+            verified = "".join("1" if v else "0" for v in self.verified)
+        state = {"url": self.info.url, "sources": [s.url for s in self.sources],
+                 "size": self.info.size, "validator": self.info.validator, "segments": segs}
+        if self.pieces:
+            state["pieces"] = self._piece_signature()
+            state["verified"] = verified
         tmp = self.state_path + ".tmp"
         with open(tmp, "w") as f:
-            json.dump({"url": self.info.url, "sources": [s.url for s in self.sources],
-                       "size": self.info.size, "validator": self.info.validator,
-                       "segments": segs}, f)
+            json.dump(state, f)
         os.replace(tmp, self.state_path)
 
-    # ---- scheduling ------------------------------------------------------- #
-    def _claim(self, worker_id) -> Segment | None:
-        """Take an unowned segment, or split the biggest one (work stealing)."""
+    # ---- piece verification ---------------------------------------------- #
+    def _count_bytes(self, start, end, src, sign=1) -> list[int]:
+        """Add (or subtract) bytes [start, end) to the pieces they fall in.
+
+        Returns pieces that just became complete.  Call with the lock held.
+        """
+        if not self.pieces or start >= end:
+            return []
+        complete = []
+        i = start // self.pieces.length
+        while i < len(self.piece_written):
+            s, e = self.pieces.bounds(i, self.info.size)
+            if s >= end:
+                break
+            self.piece_written[i] += sign * (min(e, end) - max(s, start))
+            if sign > 0:
+                self.piece_from[i].add(src)
+                if self.piece_written[i] == e - s:
+                    complete.append(i)
+            i += 1
+        return complete
+
+    def _verify(self, i: int):
+        """Hash piece i from disk; on mismatch, blame its mirrors and queue a re-download."""
+        s, e = self.pieces.bounds(i, self.info.size)
+        data = os.pread(self.fd, e - s, s)
+        ok = hashlib.new(self.pieces.algorithm, data).hexdigest() == self.pieces.hashes[i]
         with self.lock:
+            contributors, self.piece_from[i] = self.piece_from[i], set()
+            if ok:
+                self.verified[i] = True
+                for c in contributors:
+                    c.good_pieces += 1
+                return
+            self.bad_pieces += 1
+            self.piece_failures[i] += 1
+            self.piece_written[i] = 0
+            self.done_bytes -= e - s
+            names = ", ".join(sorted(c.url for c in contributors)) or "a previous session"
+            self.log(f"  piece {i} failed its {self.pieces.algorithm} check (data from {names}); "
+                     f"re-downloading")
+            # A piece can mix data from several mirrors; split the blame so a
+            # good mirror sharing pieces with a bad one isn't dropped with it.
+            for c in contributors:
+                c.bad_pieces += 1
+                c.blame += 1 / len(contributors)
+                if (c.blame >= SOURCE_MAX_BAD_PIECES and not c.dead
+                        and any(o is not c and not o.dead for o in self.sources)):
+                    c.dead = True
+                    self.log(f"  dropping mirror {c.url}: it sent {c.bad_pieces} corrupt pieces")
+            if self.piece_failures[i] > MAX_PIECE_FAILURES:
+                self.error = IOError(f"piece {i} failed verification {self.piece_failures[i]} "
+                                     f"times: no mirror serves it correctly")
+                return
+            self.segments.append(Segment(s, e, frozenset(c.url for c in contributors)))
+
+    # ---- scheduling ------------------------------------------------------- #
+    def _move(self, old: Source, new: Source) -> Source:
+        """Reassign one worker from `old` to `new` (call with lock held)."""
+        old.workers -= 1
+        new.workers += 1
+        return new
+
+    def _best_source(self, exclude=frozenset()) -> Source | None:
+        """Alive source with the fewest workers, not in `exclude` (call with lock held)."""
+        alive = [s for s in self.sources if not s.dead and s.url not in exclude]
+        return min(alive, key=lambda s: s.workers, default=None)
+
+    def _claim(self, worker_id, src: Source):
+        """Take an unowned segment, or split the biggest one (work stealing).
+
+        Returns (segment or None, source to fetch it from).  The worker moves to
+        another mirror if its own is dead or already sent bad data for the range.
+        """
+        with self.lock:
+            if src.dead:
+                alt = self._best_source()
+                if alt is not None:
+                    src = self._move(src, alt)
             free = [s for s in self.segments if s.owner is None and s.remaining]
             if free:
-                seg = max(free, key=lambda s: s.remaining)
-                seg.owner = worker_id
-                return seg
-            victim = max(self.segments, key=lambda s: s.remaining, default=None)
-            if victim is None or victim.remaining < 2 * MIN_SPLIT:
-                return None
-            mid = victim.pos + victim.remaining // 2
-            new = Segment(mid, victim.end)
-            victim.end = mid                       # victim's worker stops at mid
-            new.owner = worker_id
-            self.segments.append(new)
-            return new
-
-    def _pick_source(self) -> Source | None:
-        """Alive source with the fewest workers (call with lock held)."""
-        alive = [s for s in self.sources if not s.dead]
-        return min(alive, key=lambda s: s.workers, default=None)
+                clean = [s for s in free if src.url not in s.avoid]
+                seg = max(clean or free, key=lambda s: s.remaining)
+            else:
+                victim = max(self.segments, key=lambda s: s.remaining, default=None)
+                if victim is None or victim.remaining < 2 * MIN_SPLIT:
+                    return None, src
+                mid = victim.pos + victim.remaining // 2
+                seg = Segment(mid, victim.end, victim.avoid)
+                victim.end = mid                   # victim's worker stops at mid
+                self.segments.append(seg)
+            if src.url in seg.avoid:
+                alt = self._best_source(exclude=seg.avoid)
+                if alt is not None:                # else every mirror is suspect: retry anyway
+                    src = self._move(src, alt)
+            seg.owner = worker_id
+            return seg, src
 
     # ---- worker ----------------------------------------------------------- #
     def _fetch(self, seg: Segment, src: Source):
@@ -335,7 +484,7 @@ class Downloader:
             if not m or int(m.group(1)) != start:
                 raise IOError("server returned the wrong byte range")
             while True:
-                if self.error is not None:      # paused / fatal error elsewhere
+                if self.error is not None or src.dead:  # paused, fatal error, or mirror dropped
                     return
                 with self.lock:
                     if seg.remaining == 0:      # finished, or tail was stolen
@@ -349,17 +498,20 @@ class Downloader:
                 with self.lock:
                     n = min(len(buf), seg.remaining)
                     os.pwrite(self.fd, buf[:n] if n < len(buf) else buf, seg.pos)
+                    complete = self._count_bytes(seg.pos, seg.pos + n, src)
                     seg.pos += n
                     self.done_bytes += n
                     src.bytes += n
                     src.failures = 0
+                for i in complete:              # hash outside the lock
+                    self._verify(i)
 
     def _worker(self, wid: int, src: Source):
         with self.lock:
             src.workers += 1
         try:
             while self.error is None:
-                seg = self._claim(wid)
+                seg, src = self._claim(wid, src)
                 if seg is None:
                     return
                 with self.lock:
@@ -380,11 +532,10 @@ class Downloader:
                                         src.dead = True
                                         self.log(f"  dropping mirror {src.url} ({e})")
                                 if src.dead:
-                                    src.workers -= 1
-                                    src = self._pick_source()
-                                    if src is not None:
-                                        src.workers += 1
-                            if src is None or attempt > MAX_RETRIES:
+                                    alt = self._best_source()
+                                    if alt is not None:
+                                        src = self._move(src, alt)
+                            if attempt > MAX_RETRIES:
                                 self.error = e
                                 return
                             time.sleep(0.2 if attempt == 1 else min(2 ** (attempt - 1), 10))
@@ -393,9 +544,8 @@ class Downloader:
                         self.active -= 1
                         seg.owner = None
         finally:
-            if src is not None:
-                with self.lock:
-                    src.workers -= 1
+            with self.lock:
+                src.workers -= 1
 
     # ---- main ------------------------------------------------------------- #
     def run(self):
@@ -409,7 +559,18 @@ class Downloader:
         elif not self.quiet:
             print(f"Resuming: {self.done_bytes / size:.1%} already downloaded")
 
-        self.fd = os.open(self.part_path, os.O_WRONLY)
+        self.fd = os.open(self.part_path, os.O_RDWR)   # read back pieces to verify them
+
+        if resumed and self.pieces:
+            # Pieces that are fully on disk but were never verified (e.g. the
+            # earlier run had no piece hashes, or stopped mid-check).
+            todo = [i for i, v in enumerate(self.verified)
+                    if not v and self.piece_written[i] == self.pieces.size_of(i, size)]
+            if todo and not self.quiet:
+                print(f"Checking {len(todo)} piece(s) already on disk")
+            for i in todo:
+                self._verify(i)
+
         start_bytes, t0 = self.done_bytes, time.monotonic()
         threads = [threading.Thread(target=self._worker,
                                     args=(i, self.sources[i % len(self.sources)]), daemon=True)
@@ -426,8 +587,10 @@ class Downloader:
                     last_ck = now
                 if not self.quiet:
                     alive = sum(not s.dead for s in self.sources)
+                    extra = (f" verified {sum(self.verified)}/{len(self.verified)}"
+                             if self.pieces else "")
                     _progress(self.done_bytes, size, self.done_bytes - start_bytes,
-                              now - t0, self.active, alive)
+                              now - t0, self.active, alive, extra)
         except KeyboardInterrupt:
             self.error = KeyboardInterrupt()
             for t in threads:
@@ -441,9 +604,10 @@ class Downloader:
         if self.error:
             self._save_state()
             raise self.error
-        if self.done_bytes != size:
+        if self.done_bytes != size or not all(self.verified):
             self._save_state()
-            raise IOError(f"incomplete: {self.done_bytes}/{size} bytes")
+            raise IOError(f"incomplete: {self.done_bytes}/{size} bytes, "
+                          f"{sum(self.verified)}/{len(self.verified)} pieces verified")
         os.replace(self.part_path, self.out_path)
         try:
             os.remove(self.state_path)
@@ -487,14 +651,14 @@ def _human(n: float) -> str:
     return f"{n:6.1f} TiB"
 
 
-def _progress(done, total, session_bytes, elapsed, active, sources):
+def _progress(done, total, session_bytes, elapsed, active, sources, extra=""):
     speed = session_bytes / elapsed if elapsed > 0 else 0
     if total:
         pct = done / total
         bar = "#" * int(pct * 30)
         eta = (total - done) / speed if speed else 0
         line = (f"[{bar:<30}] {pct:6.1%} {_human(done)}/{_human(total)} {_human(speed)}/s "
-                f"ETA {eta:5.0f}s conns {active} mirrors {sources}")
+                f"ETA {eta:5.0f}s conns {active} mirrors {sources}{extra}")
     else:
         line = f"{_human(done)} {_human(speed)}/s"
     sys.stderr.write("\r\033[K" + line)
@@ -530,12 +694,15 @@ def main(argv=None):
     if not urls and not meta_src:
         ap.error("give at least one URL or a metalink")
 
-    expected_sha, expected_size, meta_name = None, None, None
+    expected_sha, expected_size, meta_name, pieces = None, None, None, None
     if meta_src:
         ml = load_metalink(meta_src, a.timeout)
-        expected_sha, expected_size, meta_name = ml.sha256, ml.size, ml.name
+        expected_sha, expected_size, meta_name, pieces = ml.sha256, ml.size, ml.name, ml.pieces
         urls += ml.urls
-        log(f"Metalink: {len(ml.urls)} mirror(s), sha-256 {'yes' if ml.sha256 else 'no'}")
+        piece_note = (f", {len(pieces.hashes)} piece hashes ({pieces.algorithm}, "
+                      f"{_human(pieces.length).strip()} each)" if pieces else ", no piece hashes")
+        log(f"Metalink: {len(ml.urls)} mirror(s), sha-256 {'yes' if ml.sha256 else 'no'}"
+            f"{piece_note}")
 
     # Ask the first server whether it advertises mirrors (RFC 6249).
     if not a.no_discover:
@@ -560,17 +727,25 @@ def main(argv=None):
               f"ranges: {'yes' if ref.ranges else 'no'}  sources: {len(sources)}")
 
     if ref.ranges and ref.size and (a.connections > 1 or len(sources) > 1):
-        dl = Downloader(ref, sources, out, a.connections, a.max_connections, a.timeout, a.quiet)
-        got, secs = dl.run()
+        dl = Downloader(ref, sources, out, a.connections, a.max_connections, a.timeout, a.quiet,
+                        pieces)
+        try:
+            got, secs = dl.run()
+        except OSError as e:
+            sys.exit(f"\nDownload failed: {e}\nProgress is saved; run the same command to retry.")
     else:
         dl = None
         got, secs = single_stream(ref, out, a.timeout, a.quiet)
     if not a.quiet:
         sys.stderr.write("\n")
         print(f"Done: {_human(got).strip()} in {secs:.2f}s ({_human(got / max(secs, 1e-9)).strip()}/s)")
+        if dl and dl.pieces:
+            print(f"Pieces: {sum(dl.verified)}/{len(dl.verified)} verified, "
+                  f"{dl.bad_pieces} corrupt piece(s) re-downloaded")
         if dl and len(dl.sources) > 1:
             for s in dl.sources:
-                print(f"  {_human(s.bytes)}  {s.url}{'  (dropped)' if s.dead else ''}")
+                bad = f"  {s.bad_pieces} bad piece(s)" if s.bad_pieces else ""
+                print(f"  {_human(s.bytes)}  {s.url}{bad}{'  (dropped)' if s.dead else ''}")
 
     if expected_sha:
         actual = sha256_file(out)

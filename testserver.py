@@ -2,6 +2,7 @@
 """Test HTTP server: serves one file, supports Range, throttles each connection.
 
     python3 testserver.py FILE [--port 8765] [--rate 2] [--no-ranges]
+                               [--link URL ...] [--digest] [--corrupt-at OFFSET ...]
 
 --rate is MB/s *per connection*, mimicking real servers/CDNs that cap
 individual connections - the situation where multi-connection downloads win.
@@ -15,7 +16,7 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 
-def make_handler(path, rate, ranges, links=(), digest=False):
+def make_handler(path, rate, ranges, links=(), digest=False, corrupt_at=()):
     size = os.path.getsize(path)
     name = os.path.basename(path)
     digest_value = None
@@ -63,8 +64,16 @@ def make_handler(path, rate, ranges, links=(), digest=False):
                 with open(path, "rb") as f:
                     f.seek(start)
                     left, t = length, time.monotonic()
+                    pos = start
                     while left:
                         data = f.read(min(block, left))
+                        bad = [o for o in corrupt_at if pos <= o < pos + len(data)]
+                        if bad:                      # simulate a subtly broken mirror
+                            buf = bytearray(data)
+                            for o in bad:
+                                buf[o - pos] ^= 0xFF
+                            data = bytes(buf)
+                        pos += len(data)
                         self.wfile.write(data)
                         left -= len(data)
                         t += per_block
@@ -86,9 +95,12 @@ if __name__ == "__main__":
     ap.add_argument("--link", action="append", default=[],
                     help="advertise a mirror URL via 'Link: rel=duplicate' (repeatable)")
     ap.add_argument("--digest", action="store_true", help="send a 'Digest: SHA-256=' header")
+    ap.add_argument("--corrupt-at", type=int, action="append", default=[], metavar="OFFSET",
+                    help="flip the byte at OFFSET when serving it (repeatable)")
     a = ap.parse_args()
     srv = ThreadingHTTPServer(("127.0.0.1", a.port),
-                              make_handler(a.file, a.rate, not a.no_ranges, a.link, a.digest))
+                              make_handler(a.file, a.rate, not a.no_ranges, a.link, a.digest,
+                                           a.corrupt_at))
     srv.daemon_threads = True
     print(f"serving {a.file} on http://127.0.0.1:{a.port}/ at {a.rate} MB/s per connection", flush=True)
     srv.serve_forever()
