@@ -48,6 +48,24 @@ Options:
 | `-o PATH` | output file |
 | `-q` | quiet |
 
+## Quick test on Windows (PowerShell)
+
+Needs Python 3.9+ (`python --version`; install from python.org or `winget install Python.Python.3.12`).
+The test file lives in its own folder so the download doesn't overwrite the file being served.
+
+```powershell
+mkdir testdata
+python -c "import os; open('testdata/big.bin','wb').write(os.urandom(40_000_000))"
+
+# terminal 1: a local server capped at 2 MB/s per connection
+python testserver.py testdata\big.bin --port 8801 --rate 2
+
+# terminal 2: compare 1 connection with 8
+python pydm.py -c 1 -o one.bin http://127.0.0.1:8801/big.bin
+python pydm.py -c 8 -o eight.bin http://127.0.0.1:8801/big.bin
+Get-FileHash testdata\big.bin, one.bin, eight.bin
+```
+
 ## Testing locally
 
 `testserver.py` serves a file with `Range` support and a **per-connection speed cap**, which is

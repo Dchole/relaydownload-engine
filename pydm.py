@@ -50,6 +50,52 @@ UA = "pydm/0.3"
 
 
 # --------------------------------------------------------------------------- #
+# Positional file I/O. os.pwrite/os.pread are Unix-only; on Windows, emulate
+# them with seek + read/write under a lock (the fd's offset is shared).
+# --------------------------------------------------------------------------- #
+if hasattr(os, "pwrite") and hasattr(os, "pread"):
+    def write_at(fd: int, data: bytes, offset: int):
+        view = memoryview(data)
+        while view:
+            n = os.pwrite(fd, view, offset)
+            view, offset = view[n:], offset + n
+
+    def read_at(fd: int, length: int, offset: int) -> bytes:
+        parts = []
+        while length > 0:
+            b = os.pread(fd, length, offset)
+            if not b:
+                break
+            parts.append(b)
+            length, offset = length - len(b), offset + len(b)
+        return b"".join(parts)
+else:
+    _seek_lock = threading.Lock()
+
+    def write_at(fd: int, data: bytes, offset: int):
+        with _seek_lock:
+            os.lseek(fd, offset, os.SEEK_SET)
+            view = memoryview(data)
+            while view:
+                view = view[os.write(fd, view):]
+
+    def read_at(fd: int, length: int, offset: int) -> bytes:
+        with _seek_lock:
+            os.lseek(fd, offset, os.SEEK_SET)
+            parts = []
+            while length > 0:
+                b = os.read(fd, length)
+                if not b:
+                    break
+                parts.append(b)
+                length -= len(b)
+            return b"".join(parts)
+
+# Windows opens files in text mode unless told otherwise, which mangles bytes.
+O_BINARY = getattr(os, "O_BINARY", 0)
+
+
+# --------------------------------------------------------------------------- #
 # Probing
 # --------------------------------------------------------------------------- #
 class Info:
@@ -396,7 +442,7 @@ class Downloader:
     def _verify(self, i: int):
         """Hash piece i from disk; on mismatch, blame its mirrors and queue a re-download."""
         s, e = self.pieces.bounds(i, self.info.size)
-        data = os.pread(self.fd, e - s, s)
+        data = read_at(self.fd, e - s, s)
         ok = hashlib.new(self.pieces.algorithm, data).hexdigest() == self.pieces.hashes[i]
         with self.lock:
             contributors, self.piece_from[i] = self.piece_from[i], set()
@@ -497,7 +543,7 @@ class Downloader:
                     return
                 with self.lock:
                     n = min(len(buf), seg.remaining)
-                    os.pwrite(self.fd, buf[:n] if n < len(buf) else buf, seg.pos)
+                    write_at(self.fd, buf[:n] if n < len(buf) else buf, seg.pos)
                     complete = self._count_bytes(seg.pos, seg.pos + n, src)
                     seg.pos += n
                     self.done_bytes += n
@@ -559,7 +605,7 @@ class Downloader:
         elif not self.quiet:
             print(f"Resuming: {self.done_bytes / size:.1%} already downloaded")
 
-        self.fd = os.open(self.part_path, os.O_RDWR)   # read back pieces to verify them
+        self.fd = os.open(self.part_path, os.O_RDWR | O_BINARY)  # read back pieces to verify
 
         if resumed and self.pieces:
             # Pieces that are fully on disk but were never verified (e.g. the
@@ -682,6 +728,9 @@ def main(argv=None):
     ap.add_argument("-t", "--timeout", type=float, default=30)
     ap.add_argument("-q", "--quiet", action="store_true")
     a = ap.parse_args(argv)
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
 
     def log(msg):
         if not a.quiet:
