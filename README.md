@@ -66,6 +66,9 @@ match the theme.
   theme (system, light, dark), and whether closing the window keeps the app in the system tray.
   Keeping it in the tray is on by default on Windows and macOS. It's off on Linux, where not
   every desktop has a tray (GNOME needs an extension).
+- Finished torrents keep **sharing** until they've uploaded as much as they downloaded (a
+  ratio of 1.0), as torrent clients do; the ratio can be changed or sharing turned off in
+  Settings, and **Pause** on a sharing torrent stops it.
 
 The UI is built with [Slint](https://slint.dev) and drawn by its software renderer, which
 repaints only what changed and needs no GPU driver. With a list of eight downloads it uses
@@ -180,7 +183,8 @@ target/release/dm ubuntu.iso.torrent -o ~/Downloads
 target/release/dm some.torrent --list-files
 target/release/dm some.torrent --files 1,3-5
 
-# keep uploading afterwards: until Ctrl+C, or until twice the size is uploaded
+# the command line stops when the download is done, unless asked to keep uploading:
+# until Ctrl+C, or until twice the size is uploaded
 target/release/dm some.torrent --seed
 target/release/dm some.torrent --seed-ratio 2
 ```

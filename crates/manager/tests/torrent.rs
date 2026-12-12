@@ -72,19 +72,32 @@ async fn downloads_a_torrent() {
         .unwrap();
     assert_eq!(m.job(id).unwrap().name.as_deref(), Some("album"));
 
-    let mut changes = m.subscribe();
-    let job = tokio::time::timeout(Duration::from_secs(60), async {
-        loop {
-            let j = m.job(id).unwrap();
-            assert_ne!(j.status, Status::Failed, "{:?}", j.error);
-            if j.status == Status::Completed {
-                return j;
-            }
-            let _ = changes.changed().await;
+    // Sharing is on by default: once downloaded, the job keeps seeding.
+    assert_eq!(m.settings().seed_ratio, Some(1.0));
+    let changes = m.subscribe();
+    let wait = |want: Status| {
+        let (m, mut changes) = (m.clone(), changes.clone());
+        async move {
+            tokio::time::timeout(Duration::from_secs(60), async {
+                loop {
+                    let j = m.job(id).unwrap();
+                    assert_ne!(j.status, Status::Failed, "{:?}", j.error);
+                    if j.status == want {
+                        return j;
+                    }
+                    let _ = changes.changed().await;
+                }
+            })
+            .await
+            .unwrap_or_else(|_| panic!("reaches {want:?}"))
         }
-    })
-    .await
-    .expect("completes");
+    };
+    let seeding = wait(Status::Seeding).await;
+    assert_eq!(seeding.downloaded, 500_000);
+    // The only peer already has everything, so the ratio is never reached;
+    // stopping the sharing completes the job.
+    m.pause(id);
+    let job = wait(Status::Completed).await;
     let folder = work.join("downloads").join("album");
     assert_eq!(job.path.as_deref(), Some(folder.as_path()));
     assert_eq!(job.total, Some(500_000));

@@ -19,7 +19,8 @@ pub struct Settings {
     /// Seconds without data before a connection is retried.
     pub timeout_secs: u64,
     /// Keep sharing a finished torrent until this many times its size is
-    /// uploaded. `None`: stop when complete.
+    /// uploaded. `None`: stop when complete. On by default, at 1.0 (give
+    /// back as much as was taken), as torrent clients do.
     pub seed_ratio: Option<f64>,
     /// Port for incoming torrent connections, `None` for any.
     pub torrent_port: Option<u16>,
@@ -42,7 +43,7 @@ impl Default for Settings {
             max_connections: 32,
             discover_mirrors: true,
             timeout_secs: 30,
-            seed_ratio: None,
+            seed_ratio: Some(1.0),
             torrent_port: None,
             dht: true,
             upnp: true,
