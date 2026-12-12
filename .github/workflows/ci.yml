@@ -1,9 +1,14 @@
 name: CI
 
+# Automatic runs are paused while the GitHub account has a billing lock (jobs can't start).
+# To turn them back on, add under `on:`
+#   push:
+#     branches: [main]
+#   pull_request:
+# Until then, run scripts/check.sh locally before pushing, or start this workflow by hand
+# from the Actions tab.
 on:
-  push:
-    branches: [main]
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   test:

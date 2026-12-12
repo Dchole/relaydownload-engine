@@ -60,8 +60,9 @@ cargo test
 The tests start their own small HTTP server, so they need no network access. They check that
 many connections produce an identical file, that kept-alive connections carry several requests,
 pause and resume, the single-stream fallback, and retries when connections drop mid-transfer.
-GitHub Actions runs them on Linux, Windows and macOS for every push and keeps the built `dm`
-programs as downloadable artifacts.
+`scripts/check.sh` runs everything CI checks (formatting, Clippy, tests, release build; add
+`--windows` to also cross-compile for Windows). The GitHub Actions workflow, which runs the
+same checks on Linux, Windows and macOS, is currently started by hand only.
 
 ### Compared with the prototype
 

@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+# Run the same checks as CI, locally. Optional: pass --windows to also
+# cross-compile for Windows (needs: rustup target add x86_64-pc-windows-gnu,
+# and the MinGW compiler x86_64-w64-mingw32-gcc).
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+step() { printf '\n== %s\n' "$1"; }
+
+step "formatting";  cargo fmt --all --check
+step "clippy";      cargo clippy --workspace --all-targets -q -- -D warnings
+step "tests";       cargo test --workspace -q
+step "release build"; cargo build --release -p dm -q
+if [[ "${1:-}" == "--windows" ]]; then
+  step "Windows build"; cargo build --release -p dm -q --target x86_64-pc-windows-gnu
+fi
+printf '\nAll checks passed.\n'
