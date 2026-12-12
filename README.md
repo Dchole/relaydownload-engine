@@ -7,6 +7,7 @@ Prototype in pure Python (standard library only).
 
 - **Parallel connections** — splits a file into segments and downloads them at once with HTTP `Range` requests.
 - **Dynamic segmentation** — a connection that finishes takes half of the largest remaining segment, so the end of a download never stalls on one slow piece.
+- **Automatic connection tuning** (default) — each mirror starts with 4 connections. They double while doubling adds at least 15% speed, are trimmed by a quarter while fewer keep the same speed, and every 10 s a few more are tried in case conditions changed. A server that answers `429`/`503` to extra connections has its limit learned (never below what it has actually served at once) instead of being treated as broken.
 - **Multi-source downloads** — pieces of one file come from several mirrors at the same time.
 - **Automatic mirror discovery** — reads Metalink files (RFC 5854) and mirrors advertised by servers in `Link: rel=duplicate` headers (RFC 6249).
 - **Mirror verification** — each mirror must match the reference size and pass byte spot-checks (start, middle, end) before it is used; the whole file is checked against a SHA-256 when the Metalink or a `Digest` header provides one.
@@ -18,8 +19,11 @@ Prototype in pure Python (standard library only).
 ## Usage
 
 ```bash
-# 8 connections to one server (the default)
+# connections tuned automatically (the default); -v shows each decision
 python3 pydm.py https://example.com/file.iso
+
+# a fixed number of connections per server
+python3 pydm.py -c 8 https://example.com/file.iso
 
 # several mirrors of the same file
 python3 pydm.py https://mirror-a.example/file.iso https://mirror-b.example/file.iso
@@ -41,8 +45,10 @@ Options:
 
 | Flag | Meaning |
 |---|---|
-| `-c N` | connections per server (default 8) |
+| `-c N` or `-c auto` | connections per server, or tune automatically (default `auto`) |
+| `--max-per-server N` | upper limit per server when tuning (default 16) |
 | `--max-connections N` | total cap across all mirrors (default 32) |
+| `-v` | show connection-tuning decisions |
 | `-m FILE_OR_URL` | Metalink listing mirrors and checksum |
 | `--no-discover` | ignore mirrors advertised by the server |
 | `-o PATH` | output file |
@@ -70,7 +76,8 @@ Get-FileHash testdata\big.bin, one.bin, eight.bin
 
 `testserver.py` serves a file with `Range` support and a **per-connection speed cap**, which is
 the situation where multi-connection downloads win. It can also advertise mirrors and a checksum,
-and `--corrupt-at OFFSET` flips single bytes to act as a subtly broken mirror.
+and `--corrupt-at OFFSET` flips single bytes to act as a subtly broken mirror. `--total-rate`
+caps the whole server's bandwidth and `--max-conns` answers `503` beyond a number of connections.
 
 ```bash
 head -c 40000000 /dev/urandom > big.bin
@@ -89,6 +96,18 @@ Results on a 38 MiB file with servers capped at 2 MB/s per connection:
 | 4 connections, one server | 5.0 s |
 | 4 connections × 3 auto-discovered mirrors | 1.76 s |
 
+Connection tuning on a 114 MiB file, against four kinds of server:
+
+| Server | Fixed connections | Auto |
+|---|---|---|
+| 1 MB/s per connection, 12 MB/s total | `-c 4`: 30.6 s, `-c 16`: 10.0 s | 12.0 s, settled on **12** |
+| 1 MB/s per connection, no total cap | `-c 8`: 15.3 s | 9.8 s, at the **16** maximum |
+| No per-connection cap, 25 MB/s total | `-c 16`: 5.0 s | 5.0 s, with only **4** |
+| 1 MB/s per connection, max 6 connections | `-c 4`: 30.6 s, `-c 16`: 21.0 s | 21.5 s, learned the limit of **6** |
+
+Auto is never far from the best fixed setting, without having to know it in advance. The
+searching costs a second or two, which matters most on short downloads.
+
 A mirror that flips a few bytes mid-file passes the spot-checks. With only a whole-file hash the
 corruption is found after the whole download and the file is thrown away; with piece hashes the
 bad pieces are caught as they finish, re-fetched from the good mirror, and the download succeeds:
@@ -103,4 +122,4 @@ python3 pydm.py -c 4 big.bin.meta4
 
 - Without a Metalink (or a `Digest` header), mirror spot-checks are a sample, not proof that the whole file matches.
 - No searching the internet for mirrors yet; only mirrors the site lists are used.
-- Connection counts are fixed rather than tuned to each server's speed.
+- Tuning decisions use one-second measurements, so on very noisy links they may be less steady than on the test server.

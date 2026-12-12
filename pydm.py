@@ -15,6 +15,9 @@ Techniques:
     mirror, and a mirror that keeps sending bad pieces is dropped.
   * Dynamic segmentation: a connection that finishes steals half of the
     largest remaining segment, so the tail of the download never stalls.
+  * Automatic connection tuning: per mirror, connections double while that
+    adds speed, are trimmed while fewer keep the same speed, and stay under
+    any limit the server signals with 429/503.
   * Preallocated output file; each worker pwrite()s at its own offset.
   * Resumable: segment progress is checkpointed to a .pydm sidecar file.
   * Falls back to a single stream when no source supports Range.
@@ -45,8 +48,19 @@ MAX_RETRIES = 5                 # per segment
 SOURCE_MAX_FAILURES = 3         # consecutive failures before a mirror is dropped
 SOURCE_MAX_BAD_PIECES = 3       # corrupt pieces before a mirror is dropped
 MAX_PIECE_FAILURES = 5          # give up if one piece fails verification this often
+
+# Automatic connection tuning (per mirror).
+AUTO_START = 4                  # connections each mirror starts with
+AUTO_SETTLE = 0.3               # seconds to let new/closed connections settle before measuring
+AUTO_RAMP_WINDOW = 0.5          # seconds measured per ramp-up decision (big, easy-to-see gains)
+AUTO_WINDOW = 1.0               # seconds measured per trim/steady decision (5-10% differences)
+AUTO_RAMP_GAIN = 0.15           # keep doubling while a doubling adds at least 15% speed
+AUTO_TRIM_KEEP = 0.95           # drop 25% of connections if speed stays within 5%
+AUTO_PROBE_GAIN = 0.10          # in steady state, a probe must add 10% to be kept
+AUTO_REPROBE = 10.0             # seconds between steady-state probes for more speed
+AUTO_FREEZE = 1.5               # stop re-tuning when the rest would take less than this
 SPOT_BYTES = 16 * 1024          # bytes compared per spot-check
-UA = "pydm/0.3"
+UA = "pydm/0.4"
 
 
 # --------------------------------------------------------------------------- #
@@ -333,27 +347,67 @@ class Segment:
         return max(0, self.end - self.pos)
 
 
+class Tuning:
+    """Connection-count search state for one mirror (see Downloader._tune)."""
+
+    def __init__(self):
+        self.phase = "ramp"         # ramp -> trim -> steady (-> ramp if a probe pays off)
+        self.trial = False          # is the current level an experiment being measured?
+        self.best_rate = None       # bytes/s at best_want
+        self.best_want = None
+        self.changed = time.monotonic()
+        self.sample_t = None        # start of the current measurement window
+        self.sample_bytes = 0
+        self.next_probe = 0.0
+
+
 class Source:
     def __init__(self, url):
         self.url = url
         self.bytes = 0
         self.failures = 0   # consecutive network failures
         self.dead = False
-        self.workers = 0
+        self.workers = 0        # live connections (threads) using this mirror
+        self.want = 0           # how many it should have
+        self.peak = 0
+        self.ceiling = None     # connection limit learned from 429/503 replies
+        self.requested = 0      # fixed mode: the connection count asked for
+        self.streaming = 0      # connections currently receiving data
+        self.max_streaming = 0  # most the server has ever served at once
+        self.tune = Tuning()
         self.good_pieces = 0
         self.bad_pieces = 0     # corrupt pieces this mirror contributed to
         self.blame = 0.0        # shared equally among a bad piece's contributors
 
 
 class Downloader:
-    def __init__(self, info: Info, sources: list[str], out_path: str, per_server: int,
-                 max_total: int, timeout: float, quiet: bool, pieces: Pieces | None = None):
+    def __init__(self, info: Info, sources: list[str], out_path: str, per_server: int | None,
+                 max_total: int, timeout: float, quiet: bool, pieces: Pieces | None = None,
+                 max_per_server: int = 16, verbose: bool = False):
+        """per_server=None tunes each mirror's connection count automatically."""
         self.info = info
         self.sources = [Source(u) for u in sources]
         self.out_path = out_path
         self.part_path = out_path + ".part"
         self.state_path = out_path + ".pydm"
-        self.n = max(1, min(per_server * len(self.sources), max_total))
+        self.auto = per_server is None
+        self.max_total = max(1, max_total)
+        self.max_per_server = max(1, max_per_server)
+        self.verbose = verbose
+        # Starting connections per mirror, shared out round-robin under the total cap.
+        desired = min(AUTO_START, self.max_per_server) if self.auto else max(1, per_server)
+        budget = self.max_total
+        while budget and any(s.want < desired for s in self.sources):
+            for s in self.sources:
+                if budget and s.want < desired:
+                    s.want += 1
+                    budget -= 1
+        for s in self.sources:
+            s.requested = s.want
+        self.threads: list[threading.Thread] = []
+        self.next_wid = 0
+        self.speed = 0.0                    # overall bytes/s, updated by the main loop
+        self._speed_mark = None
         self.timeout = timeout
         self.quiet = quiet
         self.lock = threading.Lock()
@@ -529,34 +583,90 @@ class Downloader:
             m = re.match(r"bytes (\d+)-", r.headers.get("Content-Range", ""))
             if not m or int(m.group(1)) != start:
                 raise IOError("server returned the wrong byte range")
-            while True:
-                if self.error is not None or src.dead:  # paused, fatal error, or mirror dropped
-                    return
+            with self.lock:
+                src.streaming += 1
+                src.max_streaming = max(src.max_streaming, src.streaming)
+                if src.ceiling is not None and src.max_streaming > src.ceiling:
+                    src.ceiling = src.max_streaming     # the limit was underestimated
+                    self._fit_to_ceiling(src)
+            try:
+                return self._receive(r, seg, src)
+            finally:
                 with self.lock:
-                    if seg.remaining == 0:      # finished, or tail was stolen
-                        return
-                buf = r.read(CHUNK)
-                if not buf:
-                    with self.lock:
-                        if seg.remaining:
-                            raise IOError("connection closed early")
-                    return
+                    src.streaming -= 1
+
+    def _receive(self, r, seg: Segment, src: Source):
+        """Copy the response body into the file until the segment is done."""
+        while True:
+            if self.error is not None or src.dead:  # paused, fatal error, or mirror dropped
+                return
+            with self.lock:
+                if seg.remaining == 0:      # finished, or tail was stolen
+                    return None
+                if self._try_retire(src):   # mirror has more connections than it should
+                    return "retired"
+            buf = r.read(CHUNK)
+            if not buf:
                 with self.lock:
-                    n = min(len(buf), seg.remaining)
-                    write_at(self.fd, buf[:n] if n < len(buf) else buf, seg.pos)
-                    complete = self._count_bytes(seg.pos, seg.pos + n, src)
-                    seg.pos += n
-                    self.done_bytes += n
-                    src.bytes += n
-                    src.failures = 0
-                for i in complete:              # hash outside the lock
-                    self._verify(i)
+                    if seg.remaining:
+                        raise IOError("connection closed early")
+                return
+            with self.lock:
+                n = min(len(buf), seg.remaining)
+                write_at(self.fd, buf[:n] if n < len(buf) else buf, seg.pos)
+                complete = self._count_bytes(seg.pos, seg.pos + n, src)
+                seg.pos += n
+                self.done_bytes += n
+                src.bytes += n
+                src.failures = 0
+            for i in complete:              # hash outside the lock
+                self._verify(i)
+
+    def _try_retire(self, src: Source) -> bool:
+        """If `src` has surplus connections, count this one out. Call with lock held."""
+        if src.workers > src.want and not src.dead:
+            src.workers -= 1
+            return True
+        return False
+
+    def _too_many(self, src: Source, e: Exception):
+        """Handle a 429/503 'too many connections / busy' reply.
+
+        Returns None if `e` isn't one, True if this connection should stand down
+        (the server's connection limit was exceeded), or False to retry after a
+        pause (the server was briefly busy, e.g. still freeing a closed slot).
+        Neither case counts against the mirror.
+        """
+        if not (isinstance(e, urllib.error.HTTPError) and e.code in (429, 503)):
+            return None
+        with self.lock:
+            # The server has already served max_streaming at once, so its limit
+            # is at least that; a refusal below it is a busy moment, not a limit.
+            limit = max(1, src.max_streaming)
+            if src.ceiling != limit:
+                self.log(f"  {src.url} refused a connection (HTTP {e.code}); "
+                         f"using at most {limit}")
+            src.ceiling = limit
+            self._fit_to_ceiling(src)
+            return src.workers > src.want
+
+    def _fit_to_ceiling(self, src: Source):
+        """Keep `want` within the learned connection limit. Call with lock held."""
+        if src.ceiling is None:
+            return
+        if self.auto:
+            src.want = min(src.want, src.ceiling)
+        else:
+            src.want = min(src.requested, src.ceiling)
 
     def _worker(self, wid: int, src: Source):
-        with self.lock:
-            src.workers += 1
+        counted = True                      # _spawn already counted us in src.workers
         try:
             while self.error is None:
+                with self.lock:
+                    if self._try_retire(src):
+                        counted = False
+                        return
                 seg, src = self._claim(wid, src)
                 if seg is None:
                     return
@@ -566,10 +676,21 @@ class Downloader:
                     attempt = 0
                     while self.error is None:
                         try:
-                            self._fetch(seg, src)
+                            if self._fetch(seg, src) == "retired":
+                                counted = False
+                                return
                             break
                         except Exception as e:  # noqa: BLE001 - any network error
+                            busy = self._too_many(src, e)
+                            if busy is True:
+                                break           # loop top retires this connection
                             attempt += 1
+                            if busy is False:   # server briefly full: wait, don't blame it
+                                if attempt > MAX_RETRIES:
+                                    self.error = e
+                                    return
+                                time.sleep(0.5 * attempt)
+                                continue
                             with self.lock:
                                 src.failures += 1
                                 if src.failures >= SOURCE_MAX_FAILURES and not src.dead:
@@ -590,8 +711,122 @@ class Downloader:
                         self.active -= 1
                         seg.owner = None
         finally:
-            with self.lock:
-                src.workers -= 1
+            if counted:
+                with self.lock:
+                    src.workers -= 1
+
+    # ---- connection control ---------------------------------------------- #
+    def _spawn(self, src: Source):
+        """Start one more connection on `src`. Call with lock held."""
+        src.workers += 1
+        src.peak = max(src.peak, src.workers)
+        t = threading.Thread(target=self._worker, args=(self.next_wid, src), daemon=True)
+        self.next_wid += 1
+        self.threads.append(t)
+        t.start()
+
+    def _work_left(self) -> bool:
+        """Is there a segment a new connection could take? Call with lock held."""
+        return any(s.remaining and (s.owner is None or s.remaining >= 2 * MIN_SPLIT)
+                   for s in self.segments)
+
+    def _cap(self, src: Source) -> int:
+        """Most connections `src` may have right now. Call with lock held."""
+        others = sum(s.want for s in self.sources if s is not src and not s.dead)
+        cap = min(self.max_per_server, self.max_total - others)
+        if src.ceiling is not None:
+            cap = min(cap, src.ceiling)
+        return max(1, cap)
+
+    def _tune(self, src: Source, now: float, remaining: int):
+        """One step of the per-mirror connection search. Call with lock held.
+
+        ramp:   double connections while each doubling adds >= 15% speed;
+                if it doesn't, go back to the last level that paid off.
+        trim:   try 25% fewer; keep the cut while speed stays within 5%.
+        steady: track speed; every 10 s try ~25% more and keep it if >= 10% faster.
+        """
+        t = src.tune
+        if t.sample_t is None:                          # let new connections settle first
+            if now - t.changed >= AUTO_SETTLE:
+                t.sample_t, t.sample_bytes = now, src.bytes
+            return
+        if now - t.sample_t < (AUTO_RAMP_WINDOW if t.phase == "ramp" else AUTO_WINDOW):
+            return
+        rate = (src.bytes - t.sample_bytes) / (now - t.sample_t)
+        t.sample_t, t.sample_bytes = now, src.bytes
+        if remaining < self.speed * AUTO_FREEZE:
+            return            # nearly done: speeds fall as work runs out, so stop deciding
+
+        cur, cap = src.want, self._cap(src)
+        new, why = cur, ""
+        if t.phase == "ramp":
+            if t.best_rate is None or rate >= t.best_rate * (1 + AUTO_RAMP_GAIN):
+                t.best_rate, t.best_want = rate, cur
+                new, why = min(cur * 2, cap), "faster, doubling"
+                if new == cur:
+                    t.phase = "trim"
+            else:
+                new, why = t.best_want, "no gain, back off"
+                t.phase = "trim"
+        elif t.phase == "trim":
+            if t.trial:
+                t.trial = False
+                if rate >= t.best_rate * AUTO_TRIM_KEEP:
+                    t.best_want, why = cur, "same speed with fewer"
+                else:
+                    new, why = t.best_want, "slower with fewer, restore"
+                    t.phase, t.next_probe = "steady", now + AUTO_REPROBE
+            if t.phase == "trim" and new == cur:
+                smaller = max(1, int(cur * 0.75))
+                if smaller < cur:
+                    new, t.trial, why = smaller, True, why or "try fewer"
+                else:
+                    t.phase, t.next_probe = "steady", now + AUTO_REPROBE
+        else:                                           # steady
+            if t.trial:
+                t.trial = False
+                t.next_probe = now + AUTO_REPROBE
+                if rate >= t.best_rate * (1 + AUTO_PROBE_GAIN):
+                    t.best_rate, t.best_want = rate, cur
+                    t.phase = "ramp"                    # conditions improved: keep climbing
+                    new, why = min(cur * 2, cap), "probe paid off, doubling"
+                    if new == cur:
+                        t.phase = "steady"
+                else:
+                    new, why = min(t.best_want, cap), "probe didn't help, restore"
+            elif now >= t.next_probe and cur < cap:
+                new, t.trial, why = min(cap, cur + max(1, cur // 4)), True, "probe for more"
+            else:
+                t.best_rate = rate                      # follow the speed at this level
+                t.best_want = cur
+        new = max(1, min(new, cap))
+        if new != cur:
+            if self.verbose:
+                self.log(f"  auto {src.url}: {cur} -> {new} connections "
+                         f"({_human(rate).strip()}/s at {cur}; {why})")
+            src.want = new
+            t.changed, t.sample_t = now, None
+
+    def _control(self, now: float):
+        """Main-thread tick: tune connection counts, then start any that are missing."""
+        if self._speed_mark is None:
+            self._speed_mark = (now, self.done_bytes)
+        elif now - self._speed_mark[0] >= 1.0:
+            t0, b0 = self._speed_mark
+            self.speed = (self.done_bytes - b0) / (now - t0)
+            self._speed_mark = (now, self.done_bytes)
+        with self.lock:
+            if self.error is not None:
+                return
+            alive = [s for s in self.sources if not s.dead]
+            for src in alive:
+                src.want = min(src.want, self._cap(src)) if self.auto else src.want
+                if self.auto:
+                    self._tune(src, now, self.info.size - self.done_bytes)
+            for src in alive:
+                while src.workers < src.want and self._work_left():
+                    self._spawn(src)
 
     # ---- main ------------------------------------------------------------- #
     def run(self):
@@ -600,7 +835,8 @@ class Downloader:
         if not resumed:
             with open(self.part_path, "wb") as f:
                 f.truncate(size)                    # preallocate (sparse)
-            step = max(1, -(-size // self.n))
+            n = max(1, sum(s.want for s in self.sources))
+            step = max(1, -(-size // n))
             self.segments = [Segment(i, min(i + step, size)) for i in range(0, size, step)]
         elif not self.quiet:
             print(f"Resuming: {self.done_bytes / size:.1%} already downloaded")
@@ -618,16 +854,18 @@ class Downloader:
                 self._verify(i)
 
         start_bytes, t0 = self.done_bytes, time.monotonic()
-        threads = [threading.Thread(target=self._worker,
-                                    args=(i, self.sources[i % len(self.sources)]), daemon=True)
-                   for i in range(self.n)]
-        for t in threads:
-            t.start()
+        with self.lock:
+            for src in self.sources:
+                for _ in range(src.want):
+                    self._spawn(src)
         try:
             last_ck = t0
-            while any(t.is_alive() for t in threads):
+            while True:
                 time.sleep(0.25)
                 now = time.monotonic()
+                self._control(now)
+                if not any(t.is_alive() for t in self.threads):
+                    break
                 if now - last_ck >= CHECKPOINT_EVERY:
                     self._save_state()
                     last_ck = now
@@ -639,8 +877,9 @@ class Downloader:
                               now - t0, self.active, alive, extra)
         except KeyboardInterrupt:
             self.error = KeyboardInterrupt()
-            for t in threads:
-                t.join(timeout=2)
+            deadline = time.monotonic() + 3
+            for t in self.threads:
+                t.join(timeout=max(0, deadline - time.monotonic()))
             self._save_state()
             os.close(self.fd)
             print("\nPaused. Run the same command again to resume.")
@@ -711,6 +950,14 @@ def _progress(done, total, session_bytes, elapsed, active, sources, extra=""):
     sys.stderr.flush()
 
 
+def _connections_arg(text: str):
+    if text.lower() == "auto":
+        return None
+    if text.isdigit() and int(text) >= 1:
+        return int(text)
+    raise argparse.ArgumentTypeError("use a number of connections, or 'auto'")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         description="Multi-connection, multi-source download accelerator",
@@ -719,14 +966,18 @@ def main(argv=None):
     ap.add_argument("urls", nargs="*", metavar="URL")
     ap.add_argument("-m", "--metalink", help="Metalink file or URL listing mirrors + checksum")
     ap.add_argument("-o", "--output", help="output file (default: from URL / server)")
-    ap.add_argument("-c", "--connections", type=int, default=8,
-                    help="connections per server (default 8)")
+    ap.add_argument("-c", "--connections", type=_connections_arg, default=None, metavar="N|auto",
+                    help="connections per server, or 'auto' to tune them (default auto)")
+    ap.add_argument("--max-per-server", type=int, default=16,
+                    help="upper limit per server when tuning automatically (default 16)")
     ap.add_argument("--max-connections", type=int, default=32,
                     help="total connection cap across all mirrors (default 32)")
     ap.add_argument("--no-discover", action="store_true",
                     help="ignore mirrors advertised by the server")
     ap.add_argument("-t", "--timeout", type=float, default=30)
     ap.add_argument("-q", "--quiet", action="store_true")
+    ap.add_argument("-v", "--verbose", action="store_true",
+                    help="show connection-tuning decisions")
     a = ap.parse_args(argv)
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -775,9 +1026,9 @@ def main(argv=None):
         print(f"File: {out}  size: {_human(ref.size).strip() if ref.size else 'unknown'}  "
               f"ranges: {'yes' if ref.ranges else 'no'}  sources: {len(sources)}")
 
-    if ref.ranges and ref.size and (a.connections > 1 or len(sources) > 1):
+    if ref.ranges and ref.size and (a.connections != 1 or len(sources) > 1):
         dl = Downloader(ref, sources, out, a.connections, a.max_connections, a.timeout, a.quiet,
-                        pieces)
+                        pieces, a.max_per_server, a.verbose)
         try:
             got, secs = dl.run()
         except OSError as e:
@@ -791,10 +1042,13 @@ def main(argv=None):
         if dl and dl.pieces:
             print(f"Pieces: {sum(dl.verified)}/{len(dl.verified)} verified, "
                   f"{dl.bad_pieces} corrupt piece(s) re-downloaded")
-        if dl and len(dl.sources) > 1:
+        if dl and (dl.auto or len(dl.sources) > 1):
             for s in dl.sources:
                 bad = f"  {s.bad_pieces} bad piece(s)" if s.bad_pieces else ""
-                print(f"  {_human(s.bytes)}  {s.url}{bad}{'  (dropped)' if s.dead else ''}")
+                conns = f"  {s.want} conn(s), peak {s.peak}" if dl.auto and not s.dead else ""
+                limit = f", server limit {s.ceiling}" if s.ceiling is not None else ""
+                print(f"  {_human(s.bytes)}  {s.url}{conns}{limit}{bad}"
+                      f"{'  (dropped)' if s.dead else ''}")
 
     if expected_sha:
         actual = sha256_file(out)
