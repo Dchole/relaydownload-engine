@@ -104,6 +104,8 @@ pub struct TorrentProgress {
     pub peers: u32,
     pub seeders: u32,
     pub known_peers: u32,
+    /// The torrent's files and where they go, once known.
+    pub info: Option<Arc<TorrentInfo>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -358,7 +360,7 @@ fn remove_unselected(created: &[(PathBuf, PathBuf)]) {
     }
 }
 
-fn snapshot(name: &Option<String>, s: &TorrentStats) -> TorrentProgress {
+fn snapshot(info: &Arc<TorrentInfo>, s: &TorrentStats) -> TorrentProgress {
     let state = match s.state {
         TorrentStatsState::Initializing { .. } => TorrentState::Checking,
         TorrentStatsState::Paused => TorrentState::Paused,
@@ -373,7 +375,8 @@ fn snapshot(name: &Option<String>, s: &TorrentStats) -> TorrentProgress {
         )
     });
     TorrentProgress {
-        name: name.clone(),
+        name: info.name.clone(),
+        info: Some(info.clone()),
         state,
         total: s.total_bytes,
         downloaded: s.progress_bytes,
@@ -412,8 +415,10 @@ async fn run(
             .map(|f| (info.folder.clone(), info.folder.join(&f.path)))
             .filter(|(_, p)| !p.exists()),
     );
+    let shared = Arc::new(info.clone());
     progress.send_modify(|p| {
         p.name = info.name.clone();
+        p.info = Some(shared.clone());
         p.state = TorrentState::Checking;
     });
 
@@ -438,7 +443,7 @@ async fn run(
         .ok_or_else(|| Error::Internal("torrent was not added".into()))?;
 
     let publish = |s: &TorrentStats, seeding: bool| {
-        let mut p = snapshot(&info.name, s);
+        let mut p = snapshot(&shared, s);
         if p.state == TorrentState::Seeding && !seeding {
             p.state = TorrentState::Downloading; // complete, not yet seeding
         }
