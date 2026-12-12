@@ -1,0 +1,12 @@
+[package]
+name = "dm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow = "1.0.105"
+clap = { version = "4.6.10", features = ["derive"] }
+dm-engine = { version = "0.1.0", path = "../engine" }
+tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "signal", "time"] }
+tokio-util = "0.7.20"

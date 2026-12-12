@@ -4,3 +4,4 @@ __pycache__/
 *.pydm
 *.pydm.tmp
 *.corrupt
+/target

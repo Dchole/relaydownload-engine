@@ -1,0 +1,171 @@
+mod common;
+
+use common::{serve, test_data, ServerOptions};
+use dm_engine::{build_client, download, probe, Options, Outcome, Progress};
+use std::path::PathBuf;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("dm-test-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn options(connections: usize) -> Options {
+    Options {
+        connections,
+        min_split: 64 * 1024,
+        read_timeout: Duration::from_secs(5),
+        checkpoint_every: Duration::from_millis(100),
+        ..Options::default()
+    }
+}
+
+async fn fetch(
+    url: &str,
+    out: &std::path::Path,
+    opts: &Options,
+    cancel: CancellationToken,
+) -> Outcome {
+    let client = build_client(Duration::from_secs(5)).unwrap();
+    let remote = probe(&client, url).await.unwrap();
+    let (tx, _rx) = watch::channel(Progress::default());
+    download(&client, &remote, out, opts, cancel, tx)
+        .await
+        .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn many_connections_produce_an_identical_file() {
+    let data = Arc::new(test_data(8 << 20, 1));
+    let srv = serve(data.clone(), ServerOptions::default()).await;
+    let dir = temp_dir("many");
+    let out = dir.join("out.bin");
+
+    let client = build_client(Duration::from_secs(5)).unwrap();
+    let remote = probe(&client, &srv.url).await.unwrap();
+    assert!(remote.ranges);
+    assert_eq!(remote.size, Some(data.len() as u64));
+    assert_eq!(remote.filename, "file.bin");
+
+    let outcome = fetch(&srv.url, &out, &options(8), CancellationToken::new()).await;
+    let Outcome::Completed(summary) = outcome else {
+        panic!("expected completion, got {outcome:?}")
+    };
+    assert!(summary.segmented);
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+    assert!(
+        !dir.join("out.bin.part").exists(),
+        "temporary file left behind"
+    );
+    assert!(
+        !dir.join("out.bin.dmstate").exists(),
+        "resume file left behind"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_are_reused() {
+    // One segment is slow, so the connections that finish early keep taking
+    // halves of it. Each of those requests should travel over a kept-alive
+    // connection instead of a new one.
+    let data = Arc::new(test_data(4 << 20, 2));
+    let opts = ServerOptions {
+        slow_request: Some((1, 512 * 1024)),
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), opts).await;
+    let out = temp_dir("reuse").join("out.bin");
+
+    fetch(&srv.url, &out, &options(4), CancellationToken::new()).await;
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+    let (conns, reqs) = (
+        srv.stats.connections.load(Ordering::SeqCst),
+        srv.stats.requests.load(Ordering::SeqCst),
+    );
+    println!("{reqs} requests over {conns} TCP connections");
+    assert!(reqs >= conns + 3, "expected kept-alive connections to carry several requests ({reqs} requests, {conns} connections)");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn pause_and_resume() {
+    let data = Arc::new(test_data(4 << 20, 3));
+    let srv = serve(
+        data.clone(),
+        ServerOptions {
+            rate: Some(1 << 20),
+            ..Default::default()
+        },
+    )
+    .await;
+    let dir = temp_dir("resume");
+    let out = dir.join("out.bin");
+
+    // ~1 MiB/s per connection x 4: pause well before the 4 MiB are done.
+    let cancel = CancellationToken::new();
+    let stopper = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        stopper.cancel();
+    });
+    let first = fetch(&srv.url, &out, &options(4), cancel).await;
+    assert!(
+        matches!(first, Outcome::Paused { resumable: true }),
+        "got {first:?}"
+    );
+    assert!(dir.join("out.bin.part").exists());
+    assert!(dir.join("out.bin.dmstate").exists());
+    assert!(!out.exists());
+
+    let second = fetch(&srv.url, &out, &options(4), CancellationToken::new()).await;
+    let Outcome::Completed(summary) = second else {
+        panic!("expected completion, got {second:?}")
+    };
+    assert!(summary.resumed_from > 0, "nothing was resumed");
+    assert!(summary.transferred < data.len() as u64);
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn falls_back_to_one_stream_without_range_support() {
+    let data = Arc::new(test_data(2 << 20, 4));
+    let srv = serve(
+        data.clone(),
+        ServerOptions {
+            no_ranges: true,
+            ..Default::default()
+        },
+    )
+    .await;
+    let out = temp_dir("norange").join("out.bin");
+
+    let client = build_client(Duration::from_secs(5)).unwrap();
+    assert!(!probe(&client, &srv.url).await.unwrap().ranges);
+    let outcome = fetch(&srv.url, &out, &options(8), CancellationToken::new()).await;
+    let Outcome::Completed(summary) = outcome else {
+        panic!("got {outcome:?}")
+    };
+    assert!(!summary.segmented);
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retries_connections_that_drop_mid_transfer() {
+    let data = Arc::new(test_data(4 << 20, 5));
+    let opts = ServerOptions {
+        fail_responses: 3,
+        cut_after: 100_000,
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), opts).await;
+    let out = temp_dir("retry").join("out.bin");
+
+    let outcome = fetch(&srv.url, &out, &options(4), CancellationToken::new()).await;
+    assert!(matches!(outcome, Outcome::Completed(_)), "got {outcome:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+}

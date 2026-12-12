@@ -1,0 +1,147 @@
+//! A small HTTP/1.1 server for tests: Range requests, keep-alive, optional
+//! speed limit, and fault injection. Counts connections and requests so tests
+//! can check that connections are reused.
+
+#![allow(dead_code)]
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+#[derive(Clone, Default)]
+pub struct ServerOptions {
+    /// Ignore `Range` and always send the whole file with 200.
+    pub no_ranges: bool,
+    /// Bytes per second for each response (None = as fast as possible).
+    pub rate: Option<u64>,
+    /// Cut the connection after `cut_after` body bytes on this many responses
+    /// (not counting the first request, the probe).
+    pub fail_responses: usize,
+    pub cut_after: usize,
+    /// Throttle only response number `.0` (0 = the probe) to `.1` bytes/s,
+    /// like one slow path to the server.
+    pub slow_request: Option<(usize, u64)>,
+}
+
+#[derive(Default)]
+pub struct Stats {
+    pub connections: AtomicUsize,
+    pub requests: AtomicUsize,
+    failed: AtomicUsize,
+}
+
+pub struct TestServer {
+    pub url: String,
+    pub stats: Arc<Stats>,
+}
+
+/// Deterministic pseudo-random bytes (xorshift), so failures are reproducible.
+pub fn test_data(len: usize, seed: u64) -> Vec<u8> {
+    let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect()
+}
+
+pub async fn serve(data: Arc<Vec<u8>>, opts: ServerOptions) -> TestServer {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/file.bin", listener.local_addr().unwrap());
+    let stats = Arc::new(Stats::default());
+    let st = stats.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((sock, _)) = listener.accept().await else {
+                return;
+            };
+            st.connections.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(handle(sock, data.clone(), opts.clone(), st.clone()));
+        }
+    });
+    TestServer { url, stats }
+}
+
+async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, stats: Arc<Stats>) {
+    let mut buf = Vec::new();
+    loop {
+        // Read one request head.
+        let head_end = loop {
+            if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                break i + 4;
+            }
+            let mut tmp = [0u8; 4096];
+            match sock.read(&mut tmp).await {
+                Ok(0) | Err(_) => return,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        };
+        let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
+        buf.drain(..head_end);
+        let request_no = stats.requests.fetch_add(1, Ordering::SeqCst);
+
+        let size = data.len();
+        let range = head
+            .lines()
+            .find_map(|l| l.strip_prefix("range: bytes="))
+            .and_then(|r| r.trim().split_once('-'))
+            .and_then(|(a, b)| {
+                let a: usize = a.parse().ok()?;
+                let b: usize = if b.is_empty() {
+                    size - 1
+                } else {
+                    b.parse().ok()?
+                };
+                Some((a, b.min(size - 1)))
+            });
+        let (start, end, status) = match range {
+            Some((a, b)) if !opts.no_ranges && a <= b => (a, b, "206 Partial Content"),
+            _ => (0, size - 1, "200 OK"),
+        };
+        let mut resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"test-{size}\"\r\n\
+             Content-Disposition: attachment; filename=\"file.bin\"\r\n",
+            end - start + 1
+        );
+        if !opts.no_ranges {
+            resp.push_str("Accept-Ranges: bytes\r\n");
+        }
+        if status.starts_with("206") {
+            resp.push_str(&format!("Content-Range: bytes {start}-{end}/{size}\r\n"));
+        }
+        resp.push_str("\r\n");
+        if sock.write_all(resp.as_bytes()).await.is_err() {
+            return;
+        }
+
+        let cut = request_no > 0
+            && stats.failed.load(Ordering::SeqCst) < opts.fail_responses
+            && stats.failed.fetch_add(1, Ordering::SeqCst) < opts.fail_responses;
+        let body = &data[start..=end];
+        let limit = if cut {
+            opts.cut_after.min(body.len())
+        } else {
+            body.len()
+        };
+        for chunk in body[..limit].chunks(16 * 1024) {
+            if sock.write_all(chunk).await.is_err() {
+                return;
+            }
+            let rate = match opts.slow_request {
+                Some((n, slow)) if n == request_no => Some(slow),
+                _ => opts.rate,
+            };
+            if let Some(rate) = rate {
+                tokio::time::sleep(Duration::from_secs_f64(chunk.len() as f64 / rate as f64)).await;
+            }
+        }
+        if cut {
+            return; // drop the connection mid-body
+        }
+    }
+}
