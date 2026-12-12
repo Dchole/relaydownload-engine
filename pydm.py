@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+"""pydm - a small multi-connection, multi-source download accelerator.
+
+Techniques:
+  * Parallel HTTP Range requests (N connections per server).
+  * Multi-source: pieces of one file come from several mirrors at once.
+  * Mirror discovery: Metalink files (RFC 5854) and Metalink/HTTP response
+    headers (RFC 6249: `Link: <...>; rel=duplicate`, `Digest: SHA-256=...`).
+  * Mirror verification: size check + byte spot-checks against a reference
+    before a mirror is trusted, and a whole-file SHA-256 check when known.
+  * Failover: a mirror that keeps failing is dropped and its connections
+    move to the remaining mirrors.
+  * Dynamic segmentation: a connection that finishes steals half of the
+    largest remaining segment, so the tail of the download never stalls.
+  * Preallocated output file; each worker pwrite()s at its own offset.
+  * Resumable: segment progress is checkpointed to a .pydm sidecar file.
+  * Falls back to a single stream when no source supports Range.
+
+Standard library only.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import concurrent.futures as cf
+import hashlib
+import json
+import os
+import re
+import sys
+import threading
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import xml.etree.ElementTree as ET
+
+CHUNK = 64 * 1024               # bytes per read()
+MIN_SPLIT = 512 * 1024          # don't steal segments smaller than 2*this
+CHECKPOINT_EVERY = 1.0          # seconds between state saves
+MAX_RETRIES = 5                 # per segment
+SOURCE_MAX_FAILURES = 3         # consecutive failures before a mirror is dropped
+SPOT_BYTES = 16 * 1024          # bytes compared per spot-check
+UA = "pydm/0.2"
+
+
+# --------------------------------------------------------------------------- #
+# Probing
+# --------------------------------------------------------------------------- #
+class Info:
+    def __init__(self, url, size, ranges, filename, validator, mirrors=(), sha256=None):
+        self.url = url              # final URL after redirects
+        self.size = size            # int or None
+        self.ranges = ranges        # server honours Range?
+        self.filename = filename
+        self.validator = validator  # ETag / Last-Modified, used on resume
+        self.mirrors = list(mirrors)  # from Link: rel=duplicate
+        self.sha256 = sha256        # hex, from Digest header
+
+
+def _filename_from(resp, url):
+    cd = resp.headers.get("Content-Disposition", "")
+    m = re.search(r"filename\*=UTF-8''([^;]+)", cd) or re.search(r'filename="?([^";]+)"?', cd)
+    if m:
+        return os.path.basename(urllib.parse.unquote(m.group(1)))
+    name = os.path.basename(urllib.parse.urlparse(url).path)
+    return urllib.parse.unquote(name) or "download.bin"
+
+
+def _parse_links(headers, base):
+    """RFC 6249: Link: <url>; rel=duplicate; pri=N  ->  mirror URLs by priority."""
+    found = []
+    for value in headers.get_all("Link") or []:
+        for m in re.finditer(r"<([^>]+)>((?:\s*;\s*[^;,]+)*)", value):
+            params = dict(
+                (k.strip().lower(), v.strip().strip('"'))
+                for k, _, v in (p.partition("=") for p in m.group(2).split(";") if p.strip()))
+            if "duplicate" in params.get("rel", "").split():
+                pri = int(params["pri"]) if params.get("pri", "").isdigit() else 999999
+                found.append((pri, urllib.parse.urljoin(base, m.group(1))))
+    return [u for _, u in sorted(found)]
+
+
+def _parse_digest(headers):
+    """RFC 3230 Digest: SHA-256=<base64>  ->  hex string."""
+    for part in (headers.get("Digest") or "").split(","):
+        alg, _, val = part.strip().partition("=")
+        if alg.lower() == "sha-256" and val:
+            try:
+                return base64.b64decode(val).hex()
+            except ValueError:
+                pass
+    return None
+
+
+def probe(url: str, timeout: float) -> Info:
+    """Ask for byte 0 only: a 206 reply tells us size + Range support."""
+    req = urllib.request.Request(url, headers={
+        "Range": "bytes=0-0", "User-Agent": UA, "Want-Digest": "SHA-256"})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        final = r.geturl()
+        validator = r.headers.get("ETag") or r.headers.get("Last-Modified")
+        name = _filename_from(r, final)
+        mirrors, sha = _parse_links(r.headers, final), _parse_digest(r.headers)
+        if r.status == 206:
+            m = re.match(r"bytes \d+-\d+/(\d+)", r.headers.get("Content-Range", ""))
+            size = int(m.group(1)) if m else None
+            return Info(final, size, size is not None, name, validator, mirrors, sha)
+        cl = r.headers.get("Content-Length")
+        return Info(final, int(cl) if cl else None, False, name, validator, mirrors, sha)
+
+
+def fetch_range(url: str, start: int, length: int, timeout: float) -> bytes:
+    req = urllib.request.Request(url, headers={
+        "Range": f"bytes={start}-{start + length - 1}", "User-Agent": UA})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        if r.status != 206:
+            raise IOError(f"HTTP {r.status} instead of 206")
+        return r.read(length)
+
+
+# --------------------------------------------------------------------------- #
+# Metalink (RFC 5854, and the older v3 format)
+# --------------------------------------------------------------------------- #
+class Metalink:
+    def __init__(self, name, size, sha256, urls):
+        self.name, self.size, self.sha256, self.urls = name, size, sha256, urls
+
+
+def parse_metalink(data: bytes) -> Metalink:
+    root = ET.fromstring(data)
+
+    def local(tag):
+        return tag.rsplit("}", 1)[-1]
+
+    file_el = next((e for e in root.iter() if local(e.tag) == "file"), None)
+    if file_el is None:
+        raise ValueError("metalink has no <file>")
+    size, sha, urls = None, None, []
+    parent = {c: p for p in file_el.iter() for c in p}
+    for e in file_el.iter():
+        t = local(e.tag)
+        if t == "size" and e.text:
+            size = int(e.text.strip())
+        elif t == "hash" and (e.get("type") or "").lower() in ("sha-256", "sha256") and e.text:
+            if local(parent.get(e, file_el).tag) != "pieces":     # skip per-piece hashes
+                sha = e.text.strip().lower()
+        elif t == "url" and e.text and e.text.strip().startswith(("http://", "https://")):
+            pri = e.get("priority") or e.get("preference")
+            # v4: lower priority = better; v3 "preference": higher = better
+            key = int(pri) if pri and pri.isdigit() else 999999
+            if e.get("preference"):
+                key = -key
+            urls.append((key, e.text.strip()))
+    return Metalink(file_el.get("name"), size, sha, [u for _, u in sorted(urls)])
+
+
+def load_metalink(src: str, timeout: float) -> Metalink:
+    if re.match(r"https?://", src):
+        req = urllib.request.Request(src, headers={"User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return parse_metalink(r.read(4 * 1024 * 1024))
+    with open(src, "rb") as f:
+        return parse_metalink(f.read())
+
+
+# --------------------------------------------------------------------------- #
+# Mirror verification
+# --------------------------------------------------------------------------- #
+def select_sources(candidates: list[str], timeout: float, expected_size, log):
+    """Probe every candidate; keep those serving the same file as the reference.
+
+    Returns (reference Info, [usable urls]).  The reference is the first
+    candidate that answers and supports Range.  Other mirrors must match its
+    size (and the metalink size if given) and pass byte spot-checks.
+    """
+    with cf.ThreadPoolExecutor(max_workers=min(16, len(candidates))) as ex:
+        futs = {u: ex.submit(probe, u, timeout) for u in candidates}
+        infos = {}
+        for u in candidates:
+            try:
+                infos[u] = futs[u].result()
+            except Exception as e:  # noqa: BLE001
+                log(f"  ✗ {u}  unreachable ({e})")
+
+    ref = next((infos[u] for u in candidates if u in infos and infos[u].ranges), None)
+    if ref is None:
+        first = next((infos[u] for u in candidates if u in infos), None)
+        if first is None:
+            raise IOError("no source could be reached")
+        return first, [first.url]
+    if expected_size is not None and ref.size != expected_size:
+        raise IOError(f"reference size {ref.size} != metalink size {expected_size}")
+
+    offsets = sorted({0, max(0, ref.size // 2 - SPOT_BYTES // 2), max(0, ref.size - SPOT_BYTES)})
+    length = min(SPOT_BYTES, ref.size)
+    ref_samples = {o: fetch_range(ref.url, o, min(length, ref.size - o), timeout) for o in offsets}
+
+    def check(u):
+        info = infos[u]
+        if info is ref:
+            return None
+        if not info.ranges:
+            return "no Range support"
+        if info.size != ref.size:
+            return f"size {info.size} != {ref.size}"
+        for o, want in ref_samples.items():
+            if fetch_range(info.url, o, len(want), timeout) != want:
+                return f"content differs at byte {o}"
+        return None
+
+    usable = []
+    with cf.ThreadPoolExecutor(max_workers=min(16, len(infos))) as ex:
+        results = {u: ex.submit(check, u) for u in candidates if u in infos}
+        for u, fut in results.items():
+            try:
+                problem = fut.result()
+            except Exception as e:  # noqa: BLE001
+                problem = f"spot-check failed ({e})"
+            if problem:
+                log(f"  ✗ {u}  rejected: {problem}")
+            else:
+                usable.append(infos[u].url)
+                log(f"  ✓ {u}")
+    return ref, usable
+
+
+# --------------------------------------------------------------------------- #
+# Segmented, multi-source download
+# --------------------------------------------------------------------------- #
+class Segment:
+    __slots__ = ("pos", "end", "owner")
+
+    def __init__(self, pos, end):
+        self.pos = pos      # next byte to write
+        self.end = end      # exclusive; may shrink when another worker steals
+        self.owner = None
+
+    @property
+    def remaining(self):
+        return max(0, self.end - self.pos)
+
+
+class Source:
+    def __init__(self, url):
+        self.url = url
+        self.bytes = 0
+        self.failures = 0   # consecutive
+        self.dead = False
+        self.workers = 0
+
+
+class Downloader:
+    def __init__(self, info: Info, sources: list[str], out_path: str, per_server: int,
+                 max_total: int, timeout: float, quiet: bool):
+        self.info = info
+        self.sources = [Source(u) for u in sources]
+        self.out_path = out_path
+        self.part_path = out_path + ".part"
+        self.state_path = out_path + ".pydm"
+        self.n = max(1, min(per_server * len(self.sources), max_total))
+        self.timeout = timeout
+        self.quiet = quiet
+        self.lock = threading.Lock()
+        self.segments: list[Segment] = []
+        self.done_bytes = 0
+        self.error: BaseException | None = None
+        self.active = 0
+        self.fd = -1
+
+    def log(self, msg):
+        if not self.quiet:
+            sys.stderr.write("\r\033[K" + msg + "\n")
+
+    # ---- state ------------------------------------------------------------ #
+    def _load_state(self) -> bool:
+        try:
+            with open(self.state_path) as f:
+                st = json.load(f)
+        except (OSError, ValueError):
+            return False
+        if (st.get("size") != self.info.size or st.get("validator") != self.info.validator
+                or not os.path.exists(self.part_path)):
+            return False
+        self.segments = [Segment(p, e) for p, e in st["segments"] if e > p]
+        self.done_bytes = self.info.size - sum(s.remaining for s in self.segments)
+        return True
+
+    def _save_state(self):
+        with self.lock:
+            segs = [[s.pos, s.end] for s in self.segments if s.remaining]
+        tmp = self.state_path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"url": self.info.url, "sources": [s.url for s in self.sources],
+                       "size": self.info.size, "validator": self.info.validator,
+                       "segments": segs}, f)
+        os.replace(tmp, self.state_path)
+
+    # ---- scheduling ------------------------------------------------------- #
+    def _claim(self, worker_id) -> Segment | None:
+        """Take an unowned segment, or split the biggest one (work stealing)."""
+        with self.lock:
+            free = [s for s in self.segments if s.owner is None and s.remaining]
+            if free:
+                seg = max(free, key=lambda s: s.remaining)
+                seg.owner = worker_id
+                return seg
+            victim = max(self.segments, key=lambda s: s.remaining, default=None)
+            if victim is None or victim.remaining < 2 * MIN_SPLIT:
+                return None
+            mid = victim.pos + victim.remaining // 2
+            new = Segment(mid, victim.end)
+            victim.end = mid                       # victim's worker stops at mid
+            new.owner = worker_id
+            self.segments.append(new)
+            return new
+
+    def _pick_source(self) -> Source | None:
+        """Alive source with the fewest workers (call with lock held)."""
+        alive = [s for s in self.sources if not s.dead]
+        return min(alive, key=lambda s: s.workers, default=None)
+
+    # ---- worker ----------------------------------------------------------- #
+    def _fetch(self, seg: Segment, src: Source):
+        with self.lock:
+            start, end = seg.pos, seg.end
+        if start >= end:
+            return
+        req = urllib.request.Request(src.url, headers={
+            "Range": f"bytes={start}-{end - 1}", "User-Agent": UA})
+        with urllib.request.urlopen(req, timeout=self.timeout) as r:
+            if r.status != 206:
+                raise IOError(f"server ignored Range (HTTP {r.status})")
+            m = re.match(r"bytes (\d+)-", r.headers.get("Content-Range", ""))
+            if not m or int(m.group(1)) != start:
+                raise IOError("server returned the wrong byte range")
+            while True:
+                if self.error is not None:      # paused / fatal error elsewhere
+                    return
+                with self.lock:
+                    if seg.remaining == 0:      # finished, or tail was stolen
+                        return
+                buf = r.read(CHUNK)
+                if not buf:
+                    with self.lock:
+                        if seg.remaining:
+                            raise IOError("connection closed early")
+                    return
+                with self.lock:
+                    n = min(len(buf), seg.remaining)
+                    os.pwrite(self.fd, buf[:n] if n < len(buf) else buf, seg.pos)
+                    seg.pos += n
+                    self.done_bytes += n
+                    src.bytes += n
+                    src.failures = 0
+
+    def _worker(self, wid: int, src: Source):
+        with self.lock:
+            src.workers += 1
+        try:
+            while self.error is None:
+                seg = self._claim(wid)
+                if seg is None:
+                    return
+                with self.lock:
+                    self.active += 1
+                try:
+                    attempt = 0
+                    while self.error is None:
+                        try:
+                            self._fetch(seg, src)
+                            break
+                        except Exception as e:  # noqa: BLE001 - any network error
+                            attempt += 1
+                            with self.lock:
+                                src.failures += 1
+                                if src.failures >= SOURCE_MAX_FAILURES and not src.dead:
+                                    others = [s for s in self.sources if s is not src and not s.dead]
+                                    if others:
+                                        src.dead = True
+                                        self.log(f"  dropping mirror {src.url} ({e})")
+                                if src.dead:
+                                    src.workers -= 1
+                                    src = self._pick_source()
+                                    if src is not None:
+                                        src.workers += 1
+                            if src is None or attempt > MAX_RETRIES:
+                                self.error = e
+                                return
+                            time.sleep(0.2 if attempt == 1 else min(2 ** (attempt - 1), 10))
+                finally:
+                    with self.lock:
+                        self.active -= 1
+                        seg.owner = None
+        finally:
+            if src is not None:
+                with self.lock:
+                    src.workers -= 1
+
+    # ---- main ------------------------------------------------------------- #
+    def run(self):
+        size = self.info.size
+        resumed = self._load_state()
+        if not resumed:
+            with open(self.part_path, "wb") as f:
+                f.truncate(size)                    # preallocate (sparse)
+            step = max(1, -(-size // self.n))
+            self.segments = [Segment(i, min(i + step, size)) for i in range(0, size, step)]
+        elif not self.quiet:
+            print(f"Resuming: {self.done_bytes / size:.1%} already downloaded")
+
+        self.fd = os.open(self.part_path, os.O_WRONLY)
+        start_bytes, t0 = self.done_bytes, time.monotonic()
+        threads = [threading.Thread(target=self._worker,
+                                    args=(i, self.sources[i % len(self.sources)]), daemon=True)
+                   for i in range(self.n)]
+        for t in threads:
+            t.start()
+        try:
+            last_ck = t0
+            while any(t.is_alive() for t in threads):
+                time.sleep(0.25)
+                now = time.monotonic()
+                if now - last_ck >= CHECKPOINT_EVERY:
+                    self._save_state()
+                    last_ck = now
+                if not self.quiet:
+                    alive = sum(not s.dead for s in self.sources)
+                    _progress(self.done_bytes, size, self.done_bytes - start_bytes,
+                              now - t0, self.active, alive)
+        except KeyboardInterrupt:
+            self.error = KeyboardInterrupt()
+            for t in threads:
+                t.join(timeout=2)
+            self._save_state()
+            os.close(self.fd)
+            print("\nPaused. Run the same command again to resume.")
+            sys.exit(130)
+        os.close(self.fd)
+
+        if self.error:
+            self._save_state()
+            raise self.error
+        if self.done_bytes != size:
+            self._save_state()
+            raise IOError(f"incomplete: {self.done_bytes}/{size} bytes")
+        os.replace(self.part_path, self.out_path)
+        try:
+            os.remove(self.state_path)
+        except FileNotFoundError:
+            pass
+        return self.done_bytes - start_bytes, time.monotonic() - t0
+
+
+def single_stream(info: Info, out_path: str, timeout: float, quiet: bool):
+    req = urllib.request.Request(info.url, headers={"User-Agent": UA})
+    done, t0 = 0, time.monotonic()
+    last = 0.0
+    with urllib.request.urlopen(req, timeout=timeout) as r, open(out_path + ".part", "wb") as f:
+        while buf := r.read(CHUNK):
+            f.write(buf)
+            done += len(buf)
+            now = time.monotonic()
+            if not quiet and now - last > 0.25:
+                _progress(done, info.size, done, now - t0, 1, 1)
+                last = now
+    os.replace(out_path + ".part", out_path)
+    return done, time.monotonic() - t0
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while b := f.read(1 << 20):
+            h.update(b)
+    return h.hexdigest()
+
+
+# --------------------------------------------------------------------------- #
+# UI
+# --------------------------------------------------------------------------- #
+def _human(n: float) -> str:
+    for unit in ("B", "KiB", "MiB", "GiB"):
+        if n < 1024:
+            return f"{n:6.1f} {unit}"
+        n /= 1024
+    return f"{n:6.1f} TiB"
+
+
+def _progress(done, total, session_bytes, elapsed, active, sources):
+    speed = session_bytes / elapsed if elapsed > 0 else 0
+    if total:
+        pct = done / total
+        bar = "#" * int(pct * 30)
+        eta = (total - done) / speed if speed else 0
+        line = (f"[{bar:<30}] {pct:6.1%} {_human(done)}/{_human(total)} {_human(speed)}/s "
+                f"ETA {eta:5.0f}s conns {active} mirrors {sources}")
+    else:
+        line = f"{_human(done)} {_human(speed)}/s"
+    sys.stderr.write("\r\033[K" + line)
+    sys.stderr.flush()
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Multi-connection, multi-source download accelerator",
+        epilog="Several URLs = mirrors of the same file. A .meta4/.metalink path or URL "
+               "is read as a Metalink.")
+    ap.add_argument("urls", nargs="*", metavar="URL")
+    ap.add_argument("-m", "--metalink", help="Metalink file or URL listing mirrors + checksum")
+    ap.add_argument("-o", "--output", help="output file (default: from URL / server)")
+    ap.add_argument("-c", "--connections", type=int, default=8,
+                    help="connections per server (default 8)")
+    ap.add_argument("--max-connections", type=int, default=32,
+                    help="total connection cap across all mirrors (default 32)")
+    ap.add_argument("--no-discover", action="store_true",
+                    help="ignore mirrors advertised by the server")
+    ap.add_argument("-t", "--timeout", type=float, default=30)
+    ap.add_argument("-q", "--quiet", action="store_true")
+    a = ap.parse_args(argv)
+
+    def log(msg):
+        if not a.quiet:
+            print(msg, file=sys.stderr)
+
+    urls = list(a.urls)
+    meta_src = a.metalink
+    if not meta_src and urls and re.search(r"\.(meta4|metalink)$", urllib.parse.urlparse(urls[0]).path):
+        meta_src = urls.pop(0)
+    if not urls and not meta_src:
+        ap.error("give at least one URL or a metalink")
+
+    expected_sha, expected_size, meta_name = None, None, None
+    if meta_src:
+        ml = load_metalink(meta_src, a.timeout)
+        expected_sha, expected_size, meta_name = ml.sha256, ml.size, ml.name
+        urls += ml.urls
+        log(f"Metalink: {len(ml.urls)} mirror(s), sha-256 {'yes' if ml.sha256 else 'no'}")
+
+    # Ask the first server whether it advertises mirrors (RFC 6249).
+    if not a.no_discover:
+        try:
+            first = probe(urls[0], a.timeout)
+            if first.mirrors:
+                log(f"Server advertised {len(first.mirrors)} mirror(s)")
+            urls += first.mirrors
+            expected_sha = expected_sha or first.sha256
+        except Exception:  # noqa: BLE001 - select_sources reports it
+            pass
+    urls = list(dict.fromkeys(urls))            # dedupe, keep order
+
+    if len(urls) > 1:
+        log(f"Verifying {len(urls)} source(s):")
+    ref, sources = select_sources(urls, a.timeout, expected_size,
+                                  log if len(urls) > 1 else (lambda _m: None))
+    out = a.output or meta_name or ref.filename
+    out = os.path.basename(out) if not a.output else out   # never let a server pick a path
+    if not a.quiet:
+        print(f"File: {out}  size: {_human(ref.size).strip() if ref.size else 'unknown'}  "
+              f"ranges: {'yes' if ref.ranges else 'no'}  sources: {len(sources)}")
+
+    if ref.ranges and ref.size and (a.connections > 1 or len(sources) > 1):
+        dl = Downloader(ref, sources, out, a.connections, a.max_connections, a.timeout, a.quiet)
+        got, secs = dl.run()
+    else:
+        dl = None
+        got, secs = single_stream(ref, out, a.timeout, a.quiet)
+    if not a.quiet:
+        sys.stderr.write("\n")
+        print(f"Done: {_human(got).strip()} in {secs:.2f}s ({_human(got / max(secs, 1e-9)).strip()}/s)")
+        if dl and len(dl.sources) > 1:
+            for s in dl.sources:
+                print(f"  {_human(s.bytes)}  {s.url}{'  (dropped)' if s.dead else ''}")
+
+    if expected_sha:
+        actual = sha256_file(out)
+        if actual != expected_sha:
+            os.replace(out, out + ".corrupt")
+            sys.exit(f"SHA-256 MISMATCH: expected {expected_sha}, got {actual}. "
+                     f"File kept as {out}.corrupt")
+        if not a.quiet:
+            print("SHA-256 verified ✓")
+
+
+if __name__ == "__main__":
+    main()
