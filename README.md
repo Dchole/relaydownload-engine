@@ -4,7 +4,7 @@ A download accelerator in the spirit of IDM and aria2: one file, many connection
 server or several mirrors at once, and BitTorrent (magnet links and `.torrent` files).
 (Working name; the project will be renamed.)
 
-![The desktop app: four downloads at once, one of them a torrent](docs/app-light.png)
+![The desktop app: downloads in a details list, with the details pane open](docs/app-light.png)
 
 The engine is written in **Rust** (`crates/`). A Python **prototype** (`prototype/`) came first
 and is used to try ideas quickly; features are ported to Rust one at a time, each with tests.
@@ -41,18 +41,27 @@ cargo build --release -p dm-app
 target/release/dm-app            # dm-app.exe on Windows
 ```
 
-- **Add** (or Ctrl+N, or Ctrl+V with a link on the clipboard: the dialog picks links up from
-  the clipboard) takes links, one per line. Several links to the same file are used together
-  as mirrors. A magnet link or `.torrent` file shows **Choose files…** to pick what to download.
+It's designed to look and behave like a Windows 11 app: the Fluent design language, Fluent
+System Icons, a navigation pane, a command bar, a File Explorer-style details list, content
+dialogs and a settings page. On Windows it uses Segoe UI Variable and colors the title bar to
+match the theme.
+
+- **New download** (or Ctrl+N, or Ctrl+V with a link on the clipboard: the dialog picks links
+  up from the clipboard) takes links, one per line. Several links to the same file are used
+  together as mirrors. A magnet link or `.torrent` file shows **Choose files…** to pick what
+  to download. **Add paused** adds without starting.
 - Downloads wait in a **queue**; by default three run at once. The list, with progress, is kept
   between runs: downloads that were running when the app closed resume when it starts.
-- The sidebar filters by state (active, completed, unfinished) and by file type. Search matches
-  names and links.
-- Select a download for its **details**: where it is saved, its links, each server's share
-  and connections, a torrent's peers. Right-click for open, show in folder, copy link, retry,
-  and remove (optionally deleting the files). Double-click opens a finished file. Delete
-  removes, Enter opens or resumes, Escape closes a dialog.
-- **Settings**: download folder, downloads at once, connections (tuned automatically or fixed),
+- The navigation pane filters by state (active, completed, unfinished) and by file type; it
+  folds to icons in narrow windows. Search (Ctrl+F) matches names and links. Click a column
+  header to sort; the choice is remembered. Columns that don't fit are hidden.
+- The **details pane** (toggled with **Details**) shows where a download is saved, its links,
+  each server's share and connections, a torrent's peers. Right-click for open, show in
+  folder, copy link, retry, and remove (optionally deleting the files). Double-click opens a
+  finished file. Delete removes, Enter opens or resumes, Escape closes a dialog. Finished and
+  failed downloads are announced in a bar above the list.
+- **Settings** apply as soon as they're changed: download folder, downloads at once,
+  connections (tuned automatically or fixed),
   mirror discovery, torrent sharing ratio, speed limits, port, DHT, UPnP and network interface,
   theme (system, light, dark), and whether closing the window keeps the app in the system tray.
   Keeping it in the tray is on by default on Windows and macOS. It's off on Linux, where not
@@ -62,7 +71,8 @@ The UI is built with [Slint](https://slint.dev) and drawn by its software render
 repaints only what changed and needs no GPU driver. With a list of eight downloads it uses
 about 32 MB of memory. Slint is used under its
 [royalty-free license](https://github.com/slint-ui/slint/blob/master/LICENSES/LicenseRef-Slint-Royalty-free-2.0.md),
-which asks for the "About Slint" credit shown in Settings.
+which asks for the "About Slint" credit shown in Settings. The icons are from
+[Fluent UI System Icons](https://github.com/microsoft/fluentui-system-icons) (MIT).
 
 The list and settings are saved in the system's data folder (`%APPDATA%\DownloadManager` on
 Windows, `~/Library/Application Support/DownloadManager` on macOS,
@@ -72,6 +82,8 @@ On Linux the app needs the X11/Wayland keyboard and font libraries; on Debian or
 `sudo apt install libxkbcommon-x11-0 libfontconfig1`.
 
 ![The same, in the dark theme](docs/app-dark.png)
+
+![The settings page](docs/app-settings.png)
 
 ## Building and using the Rust engine
 
