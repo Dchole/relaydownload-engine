@@ -13,6 +13,7 @@ tokio-util = "0.7.20"
 
 # Pick the TLS backend; see crates/engine/Cargo.toml.
 [features]
-default = ["aws-lc"]
+default = ["aws-lc", "torrent"]
 aws-lc = ["dm-engine/aws-lc"]
 ring = ["dm-engine/ring"]
+torrent = ["dm-engine/torrent"]

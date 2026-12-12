@@ -1,26 +1,31 @@
 //! `dm`: command-line front end for the download engine.
 
+mod torrent;
+
 use clap::Parser;
 use dm_engine::{
-    build_client, download, plan, Checksum, Event, Options, Outcome, Progress, Request,
+    build_client, download, is_torrent, plan, Checksum, Event, Options, Outcome, Progress, Request,
     SourceStatus,
 };
 use std::io::Write;
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-/// Download a file over many connections, from one server or several mirrors.
+/// Download a file over many connections, from one server or several mirrors,
+/// or over BitTorrent.
 #[derive(Parser)]
 #[command(
     version,
     after_help = "Several URLs are mirrors of the same file. A .meta4 or .metalink path or URL \
-                  is read as a Metalink."
+                  is read as a Metalink. A magnet link, a .torrent file or URL, or an info hash \
+                  is downloaded over BitTorrent."
 )]
 struct Args {
-    /// URLs of the file, or a Metalink file or URL.
+    /// URLs of the file, a Metalink file or URL, or a torrent.
     #[arg(required_unless_present = "metalink")]
     urls: Vec<String>,
     /// A Metalink file or URL listing mirrors and checksums.
@@ -29,7 +34,8 @@ struct Args {
     /// Expected hash of the file, e.g. sha-256=9f86d08… (also sha-1, md5).
     #[arg(long, value_name = "ALGO=HEX")]
     checksum: Option<Checksum>,
-    /// Output file (default: the name from the Metalink or the server).
+    /// Output file (default: the name from the Metalink or the server). For
+    /// a torrent, the folder to save into (default: the current one).
     #[arg(short, long)]
     output: Option<PathBuf>,
     /// Connections per server, or "auto" to tune them while downloading.
@@ -53,6 +59,43 @@ struct Args {
     /// Also show connection-tuning decisions.
     #[arg(short, long)]
     verbose: bool,
+
+    /// List the torrent's files and exit.
+    #[arg(long, help_heading = "BitTorrent")]
+    list_files: bool,
+    /// Download only these files, numbered as --list-files shows them.
+    #[arg(long, value_parser = torrent::parse_files, value_name = "1,3,5-7", help_heading = "BitTorrent")]
+    files: Option<torrent::FileList>,
+    /// Keep uploading after the download, until Ctrl+C.
+    #[arg(long, help_heading = "BitTorrent")]
+    seed: bool,
+    /// Keep uploading until this many times the size is uploaded.
+    #[arg(long, value_name = "RATIO", help_heading = "BitTorrent")]
+    seed_ratio: Option<f64>,
+    /// Port for incoming peer connections (default: any free port).
+    #[arg(long, help_heading = "BitTorrent")]
+    port: Option<u16>,
+    /// Only use this network interface, e.g. a VPN's (Linux, macOS).
+    #[arg(long, value_name = "NAME", help_heading = "BitTorrent")]
+    interface: Option<String>,
+    /// Connect to this peer directly (repeatable).
+    #[arg(long, value_name = "IP:PORT", help_heading = "BitTorrent")]
+    peer: Vec<SocketAddr>,
+    /// Most peers to connect to at once.
+    #[arg(long, value_name = "N", help_heading = "BitTorrent")]
+    max_peers: Option<usize>,
+    /// Download speed limit, e.g. 2M.
+    #[arg(long, value_parser = torrent::parse_rate, value_name = "RATE", help_heading = "BitTorrent")]
+    down_limit: Option<u32>,
+    /// Upload speed limit, e.g. 500K.
+    #[arg(long, value_parser = torrent::parse_rate, value_name = "RATE", help_heading = "BitTorrent")]
+    up_limit: Option<u32>,
+    /// Don't find peers through the DHT.
+    #[arg(long, help_heading = "BitTorrent")]
+    no_dht: bool,
+    /// Don't ask the router to forward the port (UPnP).
+    #[arg(long, help_heading = "BitTorrent")]
+    no_upnp: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -89,6 +132,21 @@ fn note(msg: &str) {
 }
 
 async fn run(args: Args) -> anyhow::Result<ExitCode> {
+    let torrents = args.urls.iter().filter(|u| is_torrent(u)).count();
+    if torrents > 0 {
+        if torrents != 1 || args.urls.len() != 1 || args.metalink.is_some() {
+            anyhow::bail!("give one torrent at a time, without other URLs or a Metalink");
+        }
+        if let Some(r) = args.seed_ratio {
+            if !(r >= 0.0 && r.is_finite()) {
+                anyhow::bail!("--seed-ratio must be a number, 0 or more");
+            }
+        }
+        return run_torrent(&args).await;
+    }
+    if args.list_files || args.files.is_some() {
+        anyhow::bail!("--list-files and --files are for torrents");
+    }
     let timeout = Duration::from_secs(args.timeout);
     let client = build_client(timeout)?;
     let quiet = args.quiet;
@@ -271,6 +329,19 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
             Ok(ExitCode::from(130))
         }
     }
+}
+
+#[cfg(feature = "torrent")]
+async fn run_torrent(args: &Args) -> anyhow::Result<ExitCode> {
+    torrent::run(args, &args.urls[0]).await
+}
+
+#[cfg(not(feature = "torrent"))]
+async fn run_torrent(_: &Args) -> anyhow::Result<ExitCode> {
+    anyhow::bail!(
+        "this build of dm has no BitTorrent support (it was built without the \
+         `torrent` feature, e.g. with the ring TLS backend)"
+    )
 }
 
 fn describe_source(s: &SourceStatus, auto: bool) -> String {

@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 base64 = "0.23.1"
 futures-util = "0.3.34"
+librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"], optional = true }
 md-5 = "0.11.0"
 percent-encoding = "2.3.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "stream", "system-proxy"] }
@@ -25,9 +26,18 @@ tokio-util = "0.7.20"
 # enabling aws-lc's prebuilt assembly. `ring` is a fallback for machines that
 # cannot build aws-lc: --no-default-features --features ring.
 [features]
-default = ["aws-lc"]
+default = ["aws-lc", "torrent"]
 aws-lc = ["rustls/aws-lc-rs", "rustls/prefer-post-quantum"]
 ring = ["rustls/ring"]
+# BitTorrent (magnet links, .torrent files) through librqbit. Its piece
+# hashing uses aws-lc, so it needs the aws-lc backend: the ring fallback build
+# has no torrent support.
+torrent = ["aws-lc", "dep:librqbit"]
 
 [dev-dependencies]
-tokio = { version = "1.54.2", features = ["net", "io-util", "macros", "rt-multi-thread", "time"] }
+anyhow = "1.0.105"
+tokio = { version = "1.54.2", features = ["net", "io-util", "macros", "rt-multi-thread", "time", "signal"] }
+
+[[example]]
+name = "seed"
+required-features = ["torrent"]

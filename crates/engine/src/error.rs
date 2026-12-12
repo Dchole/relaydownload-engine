@@ -27,6 +27,8 @@ pub enum Error {
     PiecesDontFit(u64),
     #[error("{0}")]
     NoSources(String),
+    #[error("torrent: {0}")]
+    Torrent(String),
     #[error("bad metalink {0}")]
     Metalink(String),
     #[error("internal error: {0}")]

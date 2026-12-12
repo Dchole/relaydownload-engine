@@ -20,8 +20,11 @@
 //!   failing or sending damaged pieces is dropped.
 //! - **Connection tuning**: each source's connection count is tuned while
 //!   downloading, and kept under any limit it signals with HTTP 429/503.
+//! - **BitTorrent** (feature `torrent`): magnet links and `.torrent` files
+//!   through librqbit ([`download_torrent`]).
 //! - **Fallback** to a single stream when the server has no `Range` support.
 
+mod detect;
 mod download;
 mod error;
 mod fileio;
@@ -30,15 +33,23 @@ mod probe;
 mod schedule;
 mod sources;
 mod state;
+#[cfg(feature = "torrent")]
+mod torrent;
 mod tuning;
 mod verify;
 
+pub use detect::is_torrent;
 pub use download::{download, Event, Options, Outcome, Progress, SourceStatus, Summary};
 pub use error::{Error, Result};
 pub use probe::{probe, RemoteFile};
 /// The HTTP client library the engine uses, for callers that need its types.
 pub use reqwest;
 pub use sources::{plan, select_sources, Plan, Rejected, Request, Selection, Target};
+#[cfg(feature = "torrent")]
+pub use torrent::{
+    download_torrent, torrent_info, TorrentFile, TorrentInfo, TorrentOptions, TorrentOutcome,
+    TorrentProgress, TorrentState, TorrentSummary,
+};
 pub use verify::{Algorithm, Checksum, Checksums, Hasher, Pieces};
 
 use std::time::Duration;

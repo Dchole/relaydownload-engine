@@ -1,7 +1,8 @@
 # downloadmanager
 
 A download accelerator in the spirit of IDM and aria2: one file, many connections, from one
-server or several mirrors at once. (Working name; the project will be renamed.)
+server or several mirrors at once, and BitTorrent (magnet links and `.torrent` files).
+(Working name; the project will be renamed.)
 
 The engine is written in **Rust** (`crates/`). A Python **prototype** (`prototype/`) came first
 and is used to try ideas quickly; features are ported to Rust one at a time, each with tests.
@@ -26,6 +27,8 @@ and is used to try ideas quickly; features are ported to Rust one at a time, eac
 | Mirror checks before use (size, spot checks of the content) | ✓ | ✓ |
 | Failover: dropping mirrors that keep failing or send damaged pieces | ✓ | ✓ |
 | Automatic connection tuning per mirror, learned server limits (429/503) | ✓ | ✓ |
+| BitTorrent: magnet links, `.torrent` files and URLs, info hashes | — | ✓ |
+| BitTorrent: choosing files, seeding, speed limits, binding to a VPN interface | — | ✓ |
 
 ## Building and using the Rust engine
 
@@ -47,6 +50,8 @@ key exchange):
 ```bash
 cargo build --release -p dm --no-default-features --features ring
 ```
+
+That build has no BitTorrent support: the torrent library hashes pieces with aws-lc.
 
 On Windows, if the build stops with `fatal error C1056: cannot update the time date stamp
 field`, run it again. Usually antivirus software briefly locked a file the compiler had
@@ -106,6 +111,59 @@ Press Ctrl+C to pause; run the same command again to resume. Progress is kept in
 | `-q` | no progress output |
 | `-v` | also show connection-tuning decisions |
 
+### BitTorrent
+
+A magnet link, a `.torrent` file or URL, or a bare 40-character info hash is downloaded over
+BitTorrent (through [librqbit](https://github.com/ikatson/rqbit)). `-o` is then the folder to
+save into; a torrent with several files gets a sub-folder named after it.
+
+```bash
+target/release/dm "magnet:?xt=urn:btih:…"
+target/release/dm ubuntu.iso.torrent -o ~/Downloads
+
+# list the files, then download only some of them
+target/release/dm some.torrent --list-files
+target/release/dm some.torrent --files 1,3-5
+
+# keep uploading afterwards: until Ctrl+C, or until twice the size is uploaded
+target/release/dm some.torrent --seed
+target/release/dm some.torrent --seed-ratio 2
+```
+
+Peers come from the torrent's trackers, the DHT, local peer discovery and `--peer`. Every piece
+is checked against its hash as it arrives. File names are checked before anything is written:
+a torrent with a name that could escape the folder, or that Windows can't store (`CON`, `a:b`,
+a trailing dot…), is refused. Ctrl+C pauses; running the same command again checks the pieces
+already on disk and continues. Files you didn't choose are removed at the end, unless they were
+there before (they briefly hold the edges of pieces shared with files you chose).
+
+Peers see your IP address, as with any torrent client. To keep torrent traffic on a VPN, bind it
+to the VPN's interface with `--interface` (Linux and macOS); if the VPN goes down, the download
+stops instead of continuing over your normal connection.
+
+| Flag | Meaning |
+|---|---|
+| `--list-files` | list the files and exit |
+| `--files 1,3-5` | download only these files (numbers from `--list-files`) |
+| `--seed` | keep uploading after the download, until Ctrl+C |
+| `--seed-ratio R` | keep uploading until R times the size is uploaded |
+| `--down-limit RATE`, `--up-limit RATE` | speed limits, e.g. `2M`, `500K` (bytes per second) |
+| `--port N` | port for incoming connections (default: any free port; forwarded with UPnP) |
+| `--interface NAME` | only use this network interface, e.g. a VPN's |
+| `--peer IP:PORT` | connect to this peer directly (repeatable) |
+| `--max-peers N` | most peers at once |
+| `--no-dht`, `--no-upnp` | don't use the DHT; don't ask the router to forward the port |
+
+Not supported yet: web seeds (HTTP sources inside a torrent, BEP 19), which librqbit doesn't
+implement.
+
+To try it offline, seed a file or folder on localhost and download it from there:
+
+```bash
+cargo run -p dm-engine --example seed -- some/folder /tmp/seed   # prints the peer address
+target/release/dm /tmp/seed/seed.torrent --no-dht --no-upnp --peer 127.0.0.1:PORT
+```
+
 ### Tests
 
 ```bash
@@ -121,6 +179,9 @@ resume. With several servers they check that pieces come from every mirror, that
 different content or size are rejected, that a failing mirror and one sending damaged pieces
 are dropped, that mirrors, Metalinks and hashes the server advertises are found, that a
 server's connection limit is learned, and that tuning adds connections while that helps.
+The BitTorrent tests seed files from a local librqbit session and check downloads from a
+`.torrent` file and from a magnet link, choosing files, pause and resume, and refusing a torrent
+whose file names Windows can't store.
 `scripts/check.sh` runs everything CI checks (formatting, Clippy, tests, release build; add
 `--windows` to also cross-compile for Windows). The GitHub Actions workflow, which runs the
 same checks on Linux, Windows and macOS, is currently started by hand only.
@@ -144,6 +205,7 @@ will be measured properly once there is a test server fast enough to show them.
 ```
 crates/engine/   the download engine (library), with its tests in crates/engine/tests/
 crates/cli/      the `dm` command-line program
+vendor/          a patched dependency (librqbit's UDP tracker client, for machines without IPv6)
 prototype/       Python prototype, its test server and Metalink tool (see prototype/README.md)
 ```
 
