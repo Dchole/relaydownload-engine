@@ -36,7 +36,9 @@ It's written in **Rust** (`crates/`).
   AES-128 encrypted HLS, separate video and sound joined into one MP4 without ffmpeg (fragmented
   MP4), ffmpeg used when it's there for the rest, live streams recorded until stopped, resume
 - Speed limit shared by all connections and downloads, changeable while they run
-- Proxies (HTTP, HTTPS, SOCKS5) and site logins (HTTP Basic), kept out of every message and log
+- Proxies (HTTP, HTTPS, SOCKS5) and site logins (HTTP Basic), kept out of every message and log;
+  a program using the manager can keep their passwords in the system's password vault
+  (`Manager::open_with_vault`) instead of the settings file
 - Download queue: a limit on downloads at once, list kept between runs
 - Scheduler: downloads only in chosen hours and days, started by hand outside them
 - Batch links: `https://example.com/img[001-120].jpg` stands for 120 downloads

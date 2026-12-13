@@ -18,6 +18,7 @@ mod meter;
 mod schedule;
 mod settings;
 mod store;
+mod vault;
 
 pub use batch::{expand_batch, MAX_BATCH};
 pub use dm_engine::media::{find_ffmpeg, AudioTrack, StreamKind, Variant};
@@ -34,6 +35,7 @@ pub use dm_engine::{TorrentFile, TorrentInfo};
 pub use job::{AddRequest, Job, JobId, Kind, Live, MediaPick, Status};
 pub use schedule::{format_time, parse_time, Schedule};
 pub use settings::Settings;
+pub use vault::Vault;
 
 use dm_engine::reqwest::Client;
 use dm_engine::{
@@ -42,7 +44,7 @@ use dm_engine::{
 };
 use meter::Meter;
 use percent_encoding::percent_decode_str;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -67,6 +69,8 @@ struct Inner {
     queue_done: watch::Sender<u64>,
     /// Shared by every web and video download.
     limit: Arc<SpeedLimit>,
+    /// Where passwords are kept, if not in the settings file.
+    vault: Option<Arc<dyn Vault>>,
 }
 
 struct State {
@@ -81,6 +85,8 @@ struct State {
     /// A download ended (done or failed) since the queue last ran out.
     finished_any: bool,
     running: HashMap<JobId, Running>,
+    /// Names of the passwords the vault holds (left out of the file).
+    vaulted: HashSet<String>,
     /// The list or settings changed and must be saved soon.
     dirty: bool,
     /// Only progress changed; saved now and then.
@@ -136,11 +142,36 @@ impl Manager {
         default_download_dir: PathBuf,
         rt: Handle,
     ) -> std::io::Result<Manager> {
+        Self::open_with(data_dir, default_download_dir, rt, None)
+    }
+
+    /// As [`Manager::open`], keeping passwords (site logins, the proxy's) in
+    /// `vault` rather than in `settings.json`. Passwords found in the file
+    /// move into the vault.
+    pub fn open_with_vault(
+        data_dir: &Path,
+        default_download_dir: PathBuf,
+        rt: Handle,
+        vault: Arc<dyn Vault>,
+    ) -> std::io::Result<Manager> {
+        Self::open_with(data_dir, default_download_dir, rt, Some(vault))
+    }
+
+    fn open_with(
+        data_dir: &Path,
+        default_download_dir: PathBuf,
+        rt: Handle,
+        vault: Option<Arc<dyn Vault>>,
+    ) -> std::io::Result<Manager> {
         std::fs::create_dir_all(data_dir)?;
-        let settings = store::load_settings(data_dir).unwrap_or_else(|| Settings {
+        let mut settings = store::load_settings(data_dir).unwrap_or_else(|| Settings {
             download_dir: default_download_dir,
             ..Settings::default()
         });
+        let (vaulted, moved) = match &vault {
+            Some(v) => vault::fill(&mut settings, v.as_ref()),
+            None => Default::default(),
+        };
         let (mut jobs, next_id) = store::load_jobs(data_dir);
         for j in &mut jobs {
             if j.status.is_running() {
@@ -156,6 +187,7 @@ impl Manager {
                 rt,
                 data_dir: data_dir.to_owned(),
                 limit,
+                vault,
                 queue_done: watch::channel(0).0,
                 state: Mutex::new(State {
                     jobs,
@@ -165,7 +197,9 @@ impl Manager {
                     client,
                     finished_any: false,
                     running: HashMap::new(),
-                    dirty: false,
+                    vaulted,
+                    // Passwords that moved to the vault leave the file now.
+                    dirty: moved,
                     progress_dirty: false,
                     stopping: false,
                 }),
@@ -223,6 +257,13 @@ impl Manager {
     /// speed limit and schedule apply at once. Refused if the proxy isn't
     /// usable.
     pub fn set_settings(&self, settings: Settings) -> Result<(), String> {
+        let vaulted = self.inner.vault.as_ref().map(|v| {
+            let (old, held) = {
+                let st = self.lock();
+                (st.settings.clone(), st.vaulted.clone())
+            };
+            vault::sync(&old, &settings, &held, v.as_ref())
+        });
         let client = {
             let st = self.lock();
             let old = &st.settings;
@@ -240,6 +281,9 @@ impl Manager {
             }
             st.in_window = settings.schedule.allows_now();
             st.settings = settings;
+            if let Some(v) = vaulted {
+                st.vaulted = v;
+            }
             st.dirty = true;
         }
         self.notify();
@@ -531,7 +575,10 @@ impl Manager {
             let mut st = self.lock();
             st.dirty = false;
             st.progress_dirty = false;
-            (store::jobs_json(&st.jobs, st.next_id), st.settings.clone())
+            (
+                store::jobs_json(&st.jobs, st.next_id),
+                vault::strip(&st.settings, &st.vaulted),
+            )
         };
         store::save(&self.inner.data_dir, &jobs, &settings);
     }

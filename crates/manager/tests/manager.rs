@@ -516,3 +516,145 @@ async fn downloads_a_video_stream() {
     m.remove(id, true);
     assert!(!work.join("downloads").join("Live AC-DC.ts").exists());
 }
+
+/// A vault in memory; `broken` refuses everything.
+#[derive(Default)]
+struct MemoryVault {
+    secrets: std::sync::Mutex<std::collections::HashMap<String, String>>,
+    broken: bool,
+}
+
+impl dm_manager::Vault for MemoryVault {
+    fn get(&self, name: &str) -> Result<Option<String>, String> {
+        if self.broken {
+            return Err("no vault".into());
+        }
+        Ok(self.secrets.lock().unwrap().get(name).cloned())
+    }
+    fn set(&self, name: &str, secret: &str) -> Result<(), String> {
+        if self.broken {
+            return Err("no vault".into());
+        }
+        self.secrets
+            .lock()
+            .unwrap()
+            .insert(name.into(), secret.into());
+        Ok(())
+    }
+    fn delete(&self, name: &str) -> Result<(), String> {
+        self.secrets.lock().unwrap().remove(name);
+        Ok(())
+    }
+}
+
+fn open_vaulted(work: &Path, vault: Arc<MemoryVault>) -> Manager {
+    Manager::open_with_vault(
+        &work.join("data"),
+        work.join("downloads"),
+        Handle::current(),
+        vault,
+    )
+    .unwrap()
+}
+
+fn settings_file(work: &Path) -> String {
+    std::fs::read_to_string(work.join("data/settings.json")).unwrap()
+}
+
+fn login(site: &str, user: &str, password: &str) -> dm_manager::Login {
+    dm_manager::Login {
+        site: site.into(),
+        username: user.into(),
+        password: password.into(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn passwords_live_in_the_vault() {
+    let work = temp_dir("vault");
+    let vault = Arc::new(MemoryVault::default());
+    let m = open_vaulted(&work, vault.clone());
+    m.set_settings(Settings {
+        logins: vec![
+            login("example.com", "ann", "hunter2"),
+            login("x.org", "bob", "pw-b"),
+        ],
+        proxy: Some("socks5://ann:s3cret@127.0.0.1:1080".into()),
+        ..m.settings()
+    })
+    .unwrap();
+    m.save_now();
+    let file = settings_file(&work);
+    for secret in ["hunter2", "pw-b", "s3cret"] {
+        assert!(!file.contains(secret), "{secret} in {file}");
+    }
+    assert!(file.contains("socks5://ann@127.0.0.1:1080"), "{file}");
+    assert_eq!(vault.secrets.lock().unwrap().len(), 3);
+    drop(m);
+
+    // Back with their passwords.
+    let m = open_vaulted(&work, vault.clone());
+    let s = m.settings();
+    assert_eq!(s.logins[0].password, "hunter2");
+    assert_eq!(s.logins[1].password, "pw-b");
+    assert_eq!(
+        s.proxy.as_deref(),
+        Some("socks5://ann:s3cret@127.0.0.1:1080")
+    );
+
+    // A login removed and a password changed: the vault follows.
+    m.set_settings(Settings {
+        logins: vec![login("example.com", "ann", "new-pw")],
+        proxy: None,
+        ..m.settings()
+    })
+    .unwrap();
+    let names: Vec<String> = vault.secrets.lock().unwrap().keys().cloned().collect();
+    assert_eq!(names, ["login example.com ann"]);
+    assert_eq!(
+        vault.secrets.lock().unwrap()["login example.com ann"],
+        "new-pw"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn passwords_move_out_of_the_file() {
+    let work = temp_dir("vault-move");
+    // Saved before there was a vault.
+    let m = open(&work);
+    m.set_settings(Settings {
+        logins: vec![login("example.com", "ann", "hunter2")],
+        ..m.settings()
+    })
+    .unwrap();
+    m.save_now();
+    drop(m);
+    assert!(settings_file(&work).contains("hunter2"));
+
+    let vault = Arc::new(MemoryVault::default());
+    let m = open_vaulted(&work, vault.clone());
+    assert_eq!(m.settings().logins[0].password, "hunter2");
+    m.save_now();
+    assert!(!settings_file(&work).contains("hunter2"));
+    assert_eq!(
+        vault.secrets.lock().unwrap()["login example.com ann"],
+        "hunter2"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn without_a_working_vault_passwords_stay_in_the_file() {
+    let work = temp_dir("vault-broken");
+    let vault = Arc::new(MemoryVault {
+        broken: true,
+        ..Default::default()
+    });
+    let m = open_vaulted(&work, vault);
+    m.set_settings(Settings {
+        logins: vec![login("example.com", "ann", "hunter2")],
+        ..m.settings()
+    })
+    .unwrap();
+    m.save_now();
+    assert!(settings_file(&work).contains("hunter2"));
+}
