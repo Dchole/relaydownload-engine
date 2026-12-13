@@ -33,6 +33,7 @@ and is used to try ideas quickly; features are ported to Rust one at a time, eac
 | BitTorrent: choosing files, seeding, speed limits, binding to a VPN interface | — | ✓ |
 | Download queue: a limit on downloads at once, list kept between runs | — | ✓ |
 | Desktop app (Windows, macOS, Linux), light and dark themes, system tray | — | ✓ |
+| Runs in the background, starts at sign-in, local control API for other programs | — | ✓ |
 
 ## The desktop app
 
@@ -63,9 +64,8 @@ match the theme.
 - **Settings** apply as soon as they're changed: download folder, downloads at once,
   connections (tuned automatically or fixed),
   mirror discovery, torrent sharing ratio, speed limits, port, DHT, UPnP and network interface,
-  theme (system, light, dark), and whether closing the window keeps the app in the system tray.
-  Keeping it in the tray is on by default on Windows and macOS. It's off on Linux, where not
-  every desktop has a tray (GNOME needs an extension).
+  theme (system, light, dark), whether closing the window keeps the app running in the
+  background, and whether it starts when you sign in.
 - Finished torrents keep **sharing** until they've uploaded as much as they downloaded (a
   ratio of 1.0), as torrent clients do; the ratio can be changed or sharing turned off in
   Settings, and **Pause** on a sharing torrent stops it.
@@ -87,6 +87,62 @@ On Linux the app needs the X11/Wayland keyboard and font libraries; on Debian or
 ![The same, in the dark theme](docs/app-dark.png)
 
 ![The settings page](docs/app-settings.png)
+
+### Running in the background
+
+Only one copy of the app runs at a time. Opening it again brings the window back; opening it
+with links (`dm-app URL…`) offers them in the add dialog of the copy that's running. If the
+dialog is already open, the new links wait their turn and the dialog's title says how many are
+waiting.
+
+With **Keep running in the background when the window is closed** on, closing the window
+leaves downloads going; the tray icon or opening the app again brings it back. This is on by
+default on Windows and macOS. It's off on Linux, where not every desktop has a tray (GNOME
+needs an extension) and nothing would show that the app is still running.
+
+**Start when you sign in** starts it in the background (`--background`, no window). It's a
+`Run` entry in the registry on Windows, a LaunchAgent on macOS, and an XDG autostart entry
+(`~/.config/autostart/DownloadManager.desktop`) on Linux.
+
+```bash
+dm-app --background        # start without a window
+dm-app https://example.com/file.iso
+dm-app --quit              # quit the running app; downloads resume on the next start
+```
+
+#### The local API
+
+While it runs, the app listens for other programs on this computer, such as the browser
+extension to come. It's a named pipe on Windows (`\\.\pipe\DownloadManager-<user>-<id>`,
+open only to the same user) and a Unix socket at `dm.sock` in the data folder on macOS and
+Linux (readable only by its owner). Each request is one line of JSON, and so is each answer:
+
+```text
+→ {"cmd":"ping"}
+← {"ok":true,"version":"0.1.0","pid":4111}
+→ {"cmd":"add","sources":["https://example.com/a.iso"],"dir":"/home/me/ISOs","paused":false}
+← {"ok":true,"id":12}
+→ {"cmd":"pause","id":12}
+← {"ok":true}
+→ {"cmd":"pause","id":999}
+← {"ok":false,"error":"no download 999"}
+```
+
+| Request | What it does |
+|---|---|
+| `{"cmd":"ping"}` | Answers with the app's version and process id |
+| `{"cmd":"show"}` | Brings the window to the front |
+| `{"cmd":"add","sources":[…]}` | Adds a download; several sources are mirrors of one file. Optional: `dir`, `paused`, and `ask: true` to show the add dialog instead |
+| `{"cmd":"list"}` | Lists downloads, newest first: `id`, `name`, `status`, `size`, `downloaded`, `speed`, `path`, `error` |
+| `{"cmd":"pause","id":N}`, `{"cmd":"resume","id":N}` | Pauses or resumes a download |
+| `{"cmd":"remove","id":N,"delete_files":false}` | Removes a download, and its files if asked |
+| `{"cmd":"quit"}` | Quits the app |
+
+The `dm-ipc` crate has the protocol and a client; its `dmctl` example sends one request:
+
+```bash
+cargo run -p dm-ipc --example dmctl -- '{"cmd":"list"}'
+```
 
 ## Building and using the Rust engine
 
@@ -244,6 +300,9 @@ The download manager's tests check the queue's limit on downloads at once, free 
 for downloads with the same name, pause and resume, that downloads running at exit resume on the
 next start, removing a running download and its files, reporting and retrying failures, and a
 torrent job from a magnet link.
+The local API's tests send requests from many clients at once, check that bad and oversized
+requests get an error, and on macOS and Linux that the socket is private and that one left
+behind by a crash is replaced.
 The BitTorrent tests seed files from a local librqbit session and check downloads from a
 `.torrent` file and from a magnet link, choosing files, pause and resume, and refusing a torrent
 whose file names Windows can't store.
@@ -269,7 +328,8 @@ will be measured properly once there is a test server fast enough to show them.
 
 ```
 crates/engine/   the download engine (library), with its tests in crates/engine/tests/
-crates/manager/  the download list and queue that front ends share (later: the background service)
+crates/manager/  the download list and queue that front ends share
+crates/ipc/      the local API: protocol, server and client (examples/dmctl.rs)
 crates/app/      the desktop app (Slint): ui/ holds the .slint files and icons
 crates/cli/      the `dm` command-line program
 docs/            screenshots
@@ -279,8 +339,7 @@ prototype/       Python prototype, its test server and Metalink tool (see protot
 
 ## Roadmap
 
-1. A background service with a local control API, so other programs (and a second copy of
-   the app) can add and control downloads.
-2. A browser extension that hands downloads to it.
+1. A browser extension that hands downloads to the app through the local API.
+2. A Windows installer, and notifications from the system when downloads finish.
 3. Video from web pages (HLS/DASH streams and site extractors), scheduling, and a speed limit
    for web downloads.

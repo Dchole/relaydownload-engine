@@ -1,0 +1,342 @@
+//! The running app's local API: how a second launch, the browser extension's
+//! native host and other programs reach the one running instance.
+//!
+//! The transport is a local socket that only the user can open: a named pipe
+//! on Windows (its ACL grants only the owner and SYSTEM), a socket file on
+//! Unix (mode 0600, normally in the app's data folder). Each message is one
+//! line of JSON; a connection may send several requests, each answered in
+//! order.
+//!
+//! ```text
+//! → {"cmd":"add","sources":["https://example.com/a.zip"],"ask":true}
+//! ← {"ok":true}
+//! → {"cmd":"list"}
+//! ← {"ok":true,"jobs":[{"id":3,"name":"a.zip","status":"downloading",…}]}
+//! ```
+
+use interprocess::local_socket::tokio::{prelude::*, Stream};
+use interprocess::local_socket::{GenericFilePath, GenericNamespaced, ListenerOptions, Name};
+use serde::{Deserialize, Serialize};
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+/// The longest request line accepted, so a bad client can't fill memory.
+const MAX_LINE: usize = 1 << 20;
+
+/// A request to the running app.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum Request {
+    /// Is it running? Answers with its version and process id.
+    Ping,
+    /// Bring the window to the front.
+    Show,
+    /// Add a download.
+    Add(AddLinks),
+    /// The downloads, newest first.
+    List,
+    Pause {
+        id: u64,
+    },
+    Resume {
+        id: u64,
+    },
+    Remove {
+        id: u64,
+        #[serde(default)]
+        delete_files: bool,
+    },
+    /// Quit the app (pausing what is running; it resumes on the next start).
+    Quit,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AddLinks {
+    /// Links to one file (several are mirrors), or one torrent.
+    pub sources: Vec<String>,
+    /// Folder; the default download folder if not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dir: Option<PathBuf>,
+    /// Add it paused.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub paused: bool,
+    /// Open the add dialog with these links for the user to confirm,
+    /// instead of adding right away.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub ask: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !b
+}
+
+/// The answer to a request.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Response {
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// For `ping`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<u32>,
+    /// For `add` without `ask`: the new download.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<u64>,
+    /// For `list`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs: Option<Vec<JobInfo>>,
+}
+
+impl Response {
+    pub fn ok() -> Response {
+        Response {
+            ok: true,
+            ..Response::default()
+        }
+    }
+
+    pub fn error(message: impl Into<String>) -> Response {
+        Response {
+            ok: false,
+            error: Some(message.into()),
+            ..Response::default()
+        }
+    }
+}
+
+/// A download, as `list` reports it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobInfo {
+    pub id: u64,
+    pub name: String,
+    /// queued, starting, downloading, seeding, paused, completed, failed
+    pub status: String,
+    /// Bytes, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    pub downloaded: u64,
+    /// Bytes per second.
+    pub speed: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// Where the running instance listens. Derived from the data folder, so
+/// each data folder (`DM_DATA_DIR`) has its own instance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Endpoint {
+    /// A named pipe, `\\.\pipe\<name>` (Windows).
+    Pipe(String),
+    /// A socket file (Unix).
+    Socket(PathBuf),
+}
+
+impl Endpoint {
+    pub fn for_data_dir(data_dir: &Path) -> Endpoint {
+        let key = fnv(data_dir.to_string_lossy().as_bytes());
+        if cfg!(windows) {
+            let user: String = std::env::var("USERNAME")
+                .unwrap_or_default()
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect();
+            Endpoint::Pipe(format!("DownloadManager-{user}-{key:016x}"))
+        } else {
+            let path = data_dir.join("dm.sock");
+            // Socket paths are limited to about 100 bytes.
+            if path.as_os_str().len() < 100 {
+                Endpoint::Socket(path)
+            } else {
+                Endpoint::Socket(std::env::temp_dir().join(format!("dm-{key:016x}.sock")))
+            }
+        }
+    }
+
+    fn name(&self) -> io::Result<Name<'_>> {
+        match self {
+            Endpoint::Pipe(n) => n.as_str().to_ns_name::<GenericNamespaced>(),
+            Endpoint::Socket(p) => p.as_path().to_fs_name::<GenericFilePath>(),
+        }
+    }
+}
+
+fn fnv(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// A connection to the running instance.
+pub struct Client {
+    stream: BufReader<Stream>,
+}
+
+impl Client {
+    /// Connect to the running instance; fails if there is none.
+    pub async fn connect(endpoint: &Endpoint) -> io::Result<Client> {
+        let stream =
+            tokio::time::timeout(Duration::from_secs(2), Stream::connect(endpoint.name()?))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connecting timed out"))??;
+        Ok(Client {
+            stream: BufReader::new(stream),
+        })
+    }
+
+    /// Send a request and wait for its answer.
+    pub async fn send(&mut self, request: &Request) -> io::Result<Response> {
+        let mut line = serde_json::to_string(request).map_err(io::Error::other)?;
+        line.push('\n');
+        self.stream.write_all(line.as_bytes()).await?;
+        self.stream.flush().await?;
+        let mut answer = String::new();
+        let read =
+            tokio::time::timeout(Duration::from_secs(10), self.stream.read_line(&mut answer))
+                .await
+                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer"))??;
+        if read == 0 {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        serde_json::from_str(&answer).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+/// Listen on `endpoint` and answer requests with `handler` until the
+/// returned task is dropped or the runtime stops. Call this only after
+/// [`Client::connect`] found no running instance: on Unix a leftover socket
+/// file (from a crash) is replaced.
+pub fn serve<F, Fut>(endpoint: &Endpoint, handler: F) -> io::Result<tokio::task::JoinHandle<()>>
+where
+    F: Fn(Request) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Response> + Send + 'static,
+{
+    let options = ListenerOptions::new()
+        .name(endpoint.name()?)
+        .try_overwrite(true);
+    #[cfg(windows)]
+    let options = {
+        use interprocess::os::windows::local_socket::ListenerOptionsExt;
+        use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+        // Only the pipe's owner (this user) and SYSTEM may open it.
+        let sddl: Vec<u16> = "D:P(A;;GA;;;OW)(A;;GA;;;SY)"
+            .encode_utf16()
+            .chain([0])
+            .collect();
+        let sddl = widestring::U16CStr::from_slice(&sddl).map_err(io::Error::other)?;
+        options.security_descriptor(SecurityDescriptor::deserialize(sddl)?)
+    };
+    let listener = options.create_tokio()?;
+    #[cfg(unix)]
+    if let Endpoint::Socket(path) = endpoint {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+
+    let handler = Arc::new(handler);
+    Ok(tokio::spawn(async move {
+        loop {
+            let stream = match listener.accept().await {
+                Ok(s) => s,
+                Err(_) => {
+                    // E.g. too many open files: wait instead of spinning.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    continue;
+                }
+            };
+            let handler = handler.clone();
+            tokio::spawn(async move {
+                let _ = answer(stream, &*handler).await;
+            });
+        }
+    }))
+}
+
+async fn answer<F, Fut>(stream: Stream, handler: &F) -> io::Result<()>
+where
+    F: Fn(Request) -> Fut,
+    Fut: Future<Output = Response>,
+{
+    let mut stream = BufReader::new(stream);
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = (&mut stream)
+            .take(MAX_LINE as u64 + 1)
+            .read_until(b'\n', &mut line)
+            .await?;
+        if read == 0 {
+            return Ok(());
+        }
+        if line.len() > MAX_LINE {
+            let _ = write_line(&mut stream, &Response::error("request too long")).await;
+            return Ok(());
+        }
+        let response = match serde_json::from_slice::<Request>(&line) {
+            Ok(request) => handler(request).await,
+            Err(e) => Response::error(format!("bad request: {e}")),
+        };
+        write_line(&mut stream, &response).await?;
+    }
+}
+
+async fn write_line(send: &mut BufReader<Stream>, response: &Response) -> io::Result<()> {
+    let mut text = serde_json::to_string(response).map_err(io::Error::other)?;
+    text.push('\n');
+    send.write_all(text.as_bytes()).await?;
+    send.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wire_format() {
+        let r: Request =
+            serde_json::from_str(r#"{"cmd":"add","sources":["https://x.org/a"],"ask":true}"#)
+                .unwrap();
+        assert_eq!(
+            r,
+            Request::Add(AddLinks {
+                sources: vec!["https://x.org/a".into()],
+                ask: true,
+                ..AddLinks::default()
+            })
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::Remove {
+                id: 4,
+                delete_files: false
+            })
+            .unwrap(),
+            r#"{"cmd":"remove","id":4,"delete_files":false}"#
+        );
+        assert_eq!(
+            serde_json::to_string(&Response::ok()).unwrap(),
+            r#"{"ok":true}"#
+        );
+        assert!(serde_json::from_str::<Request>(r#"{"cmd":"format_disk"}"#).is_err());
+    }
+
+    #[test]
+    fn endpoints_differ_by_data_dir() {
+        let a = Endpoint::for_data_dir(Path::new("/home/a/.local/share/DownloadManager"));
+        let b = Endpoint::for_data_dir(Path::new("/home/b/.local/share/DownloadManager"));
+        assert_ne!(a, b);
+        if cfg!(unix) {
+            let long = Path::new("/x").join("y".repeat(120));
+            let Endpoint::Socket(p) = Endpoint::for_data_dir(&long) else {
+                panic!()
+            };
+            assert!(p.as_os_str().len() < 100, "{}", p.display());
+        }
+    }
+}
