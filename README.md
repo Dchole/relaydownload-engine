@@ -38,7 +38,8 @@ It's written in **Rust** (`crates/`).
 - Speed limit shared by all connections and downloads, changeable while they run
 - Proxies (HTTP, HTTPS, SOCKS5) and site logins (HTTP Basic), kept out of every message and log;
   a program using the manager can keep their passwords in the system's password vault
-  (`Manager::open_with_vault`) instead of the settings file
+  (`Manager::open_with_vault`) instead of the settings file, written in the background so a
+  slow or locked vault never holds up the caller
 - Download queue: a limit on downloads at once, list kept between runs
 - Scheduler: downloads only in chosen hours and days, started by hand outside them
 - Batch links: `https://example.com/img[001-120].jpg` stands for 120 downloads

@@ -7,7 +7,7 @@ use common::{serve, test_data, ServerOptions};
 use dm_manager::{AddRequest, Job, JobId, Kind, Manager, Schedule, Settings, Status};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
 fn temp_dir(name: &str) -> PathBuf {
@@ -522,6 +522,8 @@ async fn downloads_a_video_stream() {
 struct MemoryVault {
     secrets: std::sync::Mutex<std::collections::HashMap<String, String>>,
     broken: bool,
+    /// Each write takes this long, like a vault waiting to be unlocked.
+    slow: Duration,
 }
 
 impl dm_manager::Vault for MemoryVault {
@@ -532,6 +534,7 @@ impl dm_manager::Vault for MemoryVault {
         Ok(self.secrets.lock().unwrap().get(name).cloned())
     }
     fn set(&self, name: &str, secret: &str) -> Result<(), String> {
+        std::thread::sleep(self.slow);
         if self.broken {
             return Err("no vault".into());
         }
@@ -609,6 +612,7 @@ async fn passwords_live_in_the_vault() {
         ..m.settings()
     })
     .unwrap();
+    m.save_now();
     let names: Vec<String> = vault.secrets.lock().unwrap().keys().cloned().collect();
     assert_eq!(names, ["login example.com ann"]);
     assert_eq!(
@@ -657,4 +661,31 @@ async fn without_a_working_vault_passwords_stay_in_the_file() {
     .unwrap();
     m.save_now();
     assert!(settings_file(&work).contains("hunter2"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_slow_vault_does_not_hold_up_the_caller() {
+    let work = temp_dir("vault-slow");
+    let vault = Arc::new(MemoryVault {
+        slow: Duration::from_millis(800),
+        ..Default::default()
+    });
+    let m = open_vaulted(&work, vault.clone());
+    let started = Instant::now();
+    // Typed one letter at a time: only the last one needs writing.
+    for pw in ["h", "hu", "hunter2"] {
+        m.set_settings(Settings {
+            logins: vec![login("example.com", "ann", pw)],
+            ..m.settings()
+        })
+        .unwrap();
+    }
+    assert!(started.elapsed() < Duration::from_millis(400));
+    m.save_now();
+    assert!(started.elapsed() < Duration::from_millis(2500));
+    assert!(!settings_file(&work).contains("hunter2"));
+    assert_eq!(
+        vault.secrets.lock().unwrap()["login example.com ann"],
+        "hunter2"
+    );
 }

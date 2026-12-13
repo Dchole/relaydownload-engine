@@ -46,7 +46,7 @@ use meter::Meter;
 use percent_encoding::percent_decode_str;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::runtime::Handle;
 use tokio::sync::watch;
@@ -70,7 +70,40 @@ struct Inner {
     /// Shared by every web and video download.
     limit: Arc<SpeedLimit>,
     /// Where passwords are kept, if not in the settings file.
-    vault: Option<Arc<dyn Vault>>,
+    vault: Option<VaultWriter>,
+}
+
+/// Writes passwords to the vault away from the caller's thread: a system
+/// vault can be slow, or wait for the user to unlock it. Only the latest
+/// settings are written when several arrive while it's busy.
+struct VaultWriter {
+    vault: Arc<dyn Vault>,
+    queue: Mutex<VaultQueue>,
+    idle: Condvar,
+}
+
+struct VaultQueue {
+    /// The settings the vault holds the passwords of.
+    written: Settings,
+    next: Option<Settings>,
+    busy: bool,
+}
+
+impl VaultWriter {
+    fn lock(&self) -> MutexGuard<'_, VaultQueue> {
+        self.queue.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn busy(&self) -> bool {
+        self.lock().busy
+    }
+
+    fn wait(&self) {
+        let mut q = self.lock();
+        while q.busy {
+            q = self.idle.wait(q).unwrap_or_else(|e| e.into_inner());
+        }
+    }
 }
 
 struct State {
@@ -182,6 +215,15 @@ impl Manager {
         // rather than letting them bypass it.
         let client = client_for(&settings, None);
         let limit = Arc::new(SpeedLimit::new(settings.speed_limit.unwrap_or(0)));
+        let vault = vault.map(|vault| VaultWriter {
+            vault,
+            queue: Mutex::new(VaultQueue {
+                written: settings.clone(),
+                next: None,
+                busy: false,
+            }),
+            idle: Condvar::new(),
+        });
         let manager = Manager {
             inner: Arc::new(Inner {
                 rt,
@@ -257,13 +299,6 @@ impl Manager {
     /// speed limit and schedule apply at once. Refused if the proxy isn't
     /// usable.
     pub fn set_settings(&self, settings: Settings) -> Result<(), String> {
-        let vaulted = self.inner.vault.as_ref().map(|v| {
-            let (old, held) = {
-                let st = self.lock();
-                (st.settings.clone(), st.vaulted.clone())
-            };
-            vault::sync(&old, &settings, &held, v.as_ref())
-        });
         let client = {
             let st = self.lock();
             let old = &st.settings;
@@ -280,12 +315,10 @@ impl Manager {
                 st.client = c;
             }
             st.in_window = settings.schedule.allows_now();
-            st.settings = settings;
-            if let Some(v) = vaulted {
-                st.vaulted = v;
-            }
+            st.settings = settings.clone();
             st.dirty = true;
         }
+        self.write_vault(settings);
         self.notify();
         self.keep_to_schedule();
         self.schedule();
@@ -569,8 +602,53 @@ impl Manager {
         self.save_now();
     }
 
-    /// Write the list and settings now.
+    /// Passwords go to the vault in the background; the file is written
+    /// once they're there, so it never misses one the vault refused.
+    fn write_vault(&self, settings: Settings) {
+        let Some(w) = &self.inner.vault else { return };
+        {
+            let mut q = w.lock();
+            q.next = Some(settings);
+            if q.busy {
+                return;
+            }
+            q.busy = true;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        self.inner.rt.spawn_blocking(move || loop {
+            let Some(inner) = weak.upgrade() else { return };
+            let w = inner.vault.as_ref().expect("a vault to write to");
+            let (old, new) = {
+                let mut q = w.lock();
+                match q.next.take() {
+                    Some(new) => (q.written.clone(), new),
+                    None => {
+                        q.busy = false;
+                        w.idle.notify_all();
+                        return;
+                    }
+                }
+            };
+            let held = inner
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .vaulted
+                .clone();
+            let held = vault::sync(&old, &new, &held, w.vault.as_ref());
+            w.lock().written = new;
+            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.vaulted = held;
+            st.dirty = true;
+        });
+    }
+
+    /// Write the list and settings now (after any passwords on their way
+    /// to the vault).
     pub fn save_now(&self) {
+        if let Some(w) = &self.inner.vault {
+            w.wait();
+        }
         let (jobs, settings) = {
             let mut st = self.lock();
             st.dirty = false;
@@ -603,7 +681,12 @@ impl Manager {
                     m.keep_to_schedule();
                     m.schedule();
                 }
-                if dirty || (progress && last_progress_save.elapsed() >= Duration::from_secs(5)) {
+                // Not while passwords are on their way to the vault.
+                let vault_busy = m.inner.vault.as_ref().is_some_and(VaultWriter::busy);
+                if !vault_busy
+                    && (dirty
+                        || (progress && last_progress_save.elapsed() >= Duration::from_secs(5)))
+                {
                     m.save_now();
                     last_progress_save = Instant::now();
                 }
