@@ -35,6 +35,10 @@ It's written in **Rust** (`crates/`).
 - Video streams: HLS (`.m3u8`) and DASH (`.mpd`), choice of quality and sound track,
   AES-128 encrypted HLS, separate video and sound joined into one MP4 without ffmpeg (fragmented
   MP4), ffmpeg used when it's there for the rest, live streams recorded until stopped, resume
+- Web pages: telling a page from a file, and finding what a page offers to download (its
+  `<video>` or `<audio>`, media in its sharing tags or player settings, and the documents,
+  archives, programs and full-size pictures it links to), with sizes asked by `HEAD`
+  (`dm_engine::inspect`)
 - Speed limit shared by all connections and downloads, changeable while they run
 - Proxies (HTTP, HTTPS, SOCKS5) and site logins (HTTP Basic), kept out of every message and log;
   a program using the manager can keep their passwords in the system's password vault

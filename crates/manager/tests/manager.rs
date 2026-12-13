@@ -82,6 +82,26 @@ async fn downloads_and_remembers_the_list() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_name_asked_for_replaces_the_servers() {
+    let work = temp_dir("named");
+    let data = Arc::new(test_data(200_000, 9));
+    let server = serve(data.clone(), ServerOptions::default()).await;
+    let m = open(&work);
+    let id = m
+        .add(AddRequest {
+            sources: vec![server.url.clone()],
+            name: Some("Lecture 4 – notes.html".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let job = wait_for(&m, id, 30, completed).await;
+    let path = work.join("downloads").join("Lecture 4 – notes.html");
+    assert_eq!(job.path.as_deref(), Some(path.as_path()));
+    assert_eq!(job.name.as_deref(), Some("Lecture 4 – notes.html"));
+    assert_eq!(std::fs::read(&path).unwrap(), *data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn queue_runs_a_limited_number_at_once() {
     let work = temp_dir("queue");
     let data = Arc::new(test_data(1_000_000, 2));

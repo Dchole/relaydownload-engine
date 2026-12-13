@@ -76,6 +76,10 @@ pub struct Job {
     /// Display name, once known.
     #[serde(default)]
     pub name: Option<String>,
+    /// The file name asked for when it was added, instead of the server's
+    /// (web downloads; a stream's name is in `name`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
     /// The file (or a torrent's folder) once known. A resumed download keeps
     /// writing to the same place.
     #[serde(default)]

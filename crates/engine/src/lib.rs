@@ -41,6 +41,7 @@ mod fileio;
 mod limit;
 pub mod media;
 pub mod metalink;
+pub mod page;
 mod probe;
 mod schedule;
 mod sources;
@@ -60,6 +61,7 @@ pub use media::{
     download_media, is_stream_type, is_stream_url, media_info, stream_name, MediaChoice, MediaInfo,
     MediaOptions, MediaOutcome, MediaProgress, MediaStage, MediaSummary, Quality,
 };
+pub use page::{inspect, is_web_page, unsupported_site, Found, FoundKind, Inspection, Page};
 pub use probe::{probe, sanitize_filename, RemoteFile};
 /// The HTTP client library the engine uses, for callers that need its types.
 pub use reqwest;

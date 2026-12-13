@@ -27,8 +27,9 @@ pub use dm_engine::media::{find_ffmpeg, AudioTrack, StreamKind, Variant};
 pub use dm_engine::reqwest;
 pub use dm_engine::reqwest::Url;
 pub use dm_engine::{
-    is_stream_type, is_stream_url, is_torrent, stream_name, BrowserContext, Cookie, Login,
-    MediaChoice, MediaInfo, Quality, SourceStatus,
+    is_stream_type, is_stream_url, is_torrent, stream_name, unsupported_site, BrowserContext,
+    Cookie, Found, FoundKind, Inspection, Login, MediaChoice, MediaInfo, Page, Quality,
+    SourceStatus,
 };
 #[cfg(feature = "torrent")]
 pub use dm_engine::{TorrentFile, TorrentInfo};
@@ -343,6 +344,40 @@ impl Manager {
             .map_err(|e| e.to_string())
     }
 
+    /// What a link is: a file, or a web page and what's on it to download
+    /// (with the proxy, site logins and the browser's cookies, as a download
+    /// of it would be fetched).
+    pub async fn inspect(
+        &self,
+        url: &str,
+        browser: Option<&BrowserContext>,
+    ) -> Result<Inspection, String> {
+        let settings = self.settings();
+        let client = match browser.filter(|b| !b.is_empty()) {
+            Some(b) => client_for(&settings, Some(b))?,
+            None => self.lock().client.clone()?,
+        };
+        dm_engine::inspect(&client, &with_login(url.trim(), &settings.logins))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Whether a link is a web page rather than a file (its headers only).
+    pub async fn is_web_page(
+        &self,
+        url: &str,
+        browser: Option<&BrowserContext>,
+    ) -> Result<bool, String> {
+        let settings = self.settings();
+        let client = match browser.filter(|b| !b.is_empty()) {
+            Some(b) => client_for(&settings, Some(b))?,
+            None => self.lock().client.clone()?,
+        };
+        dm_engine::is_web_page(&client, &with_login(url.trim(), &settings.logins))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// The HTTP client downloads use (with the proxy from the settings), for
     /// a front end's own requests, such as checking for updates.
     pub fn client(&self) -> Result<Client, String> {
@@ -427,10 +462,14 @@ impl Manager {
                 .as_deref()
                 .and_then(safe_name)
                 .or_else(|| guess_name(kind, &sources[0]));
+            let file_name = name
+                .clone()
+                .filter(|_| kind == Kind::Http && req.name.is_some());
             st.jobs.push(Job {
                 id,
                 kind,
                 name,
+                file_name,
                 sources,
                 checksum,
                 browser: req
@@ -1029,7 +1068,10 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
         };
         let path = j
             .path
-            .get_or_insert_with(|| unique_path(&j.dir, &plan.name, &taken))
+            .get_or_insert_with(|| {
+                let name = j.file_name.as_deref().unwrap_or(&plan.name);
+                unique_path(&j.dir, name, &taken)
+            })
             .clone();
         j.name = path.file_name().map(|n| n.to_string_lossy().into_owned());
         j.total = plan.target.file.size;
