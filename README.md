@@ -270,6 +270,11 @@ prototype/       Python prototype, its test server and Metalink tool (see protot
 1. Video from web pages (HLS/DASH streams and site extractors), scheduling, and a speed limit
    for web downloads.
 
+## Supporting the project
+
+If the engine or `dm` is useful to you, you can support its development at
+[buymeacoffee.com/dchole](https://buymeacoffee.com/dchole).
+
 ## License
 
 The code in this repository is licensed under either of the [Apache License, Version
