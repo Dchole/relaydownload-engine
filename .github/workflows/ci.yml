@@ -39,3 +39,25 @@ jobs:
             target/release/dm
             target/release/dm.exe
           if-no-files-found: error
+
+  windows-installer:
+    name: Windows installer
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Install NSIS
+        run: choco install nsis -y --no-progress
+      - name: Build the installer
+        shell: bash
+        env:
+          TARGET: x86_64-pc-windows-msvc
+        run: |
+          export PATH="$PATH:/c/Program Files (x86)/NSIS"
+          scripts/windows-installer.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DownloadManager-setup
+          path: target/installer/*.exe
+          if-no-files-found: error

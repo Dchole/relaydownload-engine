@@ -35,13 +35,33 @@ and is used to try ideas quickly; features are ported to Rust one at a time, eac
 | Desktop app (Windows, macOS, Linux), light and dark themes, system tray | — | ✓ |
 | Runs in the background, starts at sign-in, local control API for other programs | — | ✓ |
 | Browser extension (Chrome, Edge, Firefox): catches downloads, keeps your sign-in | — | ✓ |
+| Windows installer (per user, no admin rights) | — | ✓ |
 
 ## The desktop app
 
 ```bash
-cargo build --release -p dm-app
+cargo build --release -p dm-app -p dm-native-host
 target/release/dm-app            # dm-app.exe on Windows
 ```
+
+### Installing on Windows
+
+`scripts/windows-installer.sh` builds `target/installer/DownloadManager-<version>-setup.exe`
+with [NSIS](https://nsis.sourceforge.io) (`apt install nsis` on Linux, where it
+cross-compiles with MinGW; on Windows, run it from Git Bash with
+`TARGET=x86_64-pc-windows-msvc`). The GitHub workflow builds it too, as an artifact.
+
+The installer works like VS Code's user installer: it installs for you only, into
+`%LOCALAPPDATA%\Programs\DownloadManager`, with no administrator rights and no UAC prompt.
+It adds the app to the Start menu and to **Settings › Apps**, and registers the browser
+extension's helper. Options: a desktop shortcut, opening magnet links and `.torrent` files
+with the app, and starting when you sign in (all off by default). Installing a new version
+over an old one closes the running app first; its downloads resume when it starts again.
+Uninstalling keeps the files you downloaded, and keeps the download list and settings unless
+you tick the box to remove them. `/S` installs or uninstalls silently, with the defaults.
+
+The installer isn't signed yet, so Windows SmartScreen warns about it the first time
+(**More info › Run anyway**).
 
 It's designed to look and behave like a Windows 11 app: the Fluent design language, Fluent
 System Icons, a navigation pane, a command bar, a File Explorer-style details list, content
@@ -357,7 +377,7 @@ The BitTorrent tests seed files from a local librqbit session and check download
 `.torrent` file and from a magnet link, choosing files, pause and resume, and refusing a torrent
 whose file names Windows can't store.
 `scripts/check.sh` runs everything CI checks (formatting, Clippy, tests, release build; add
-`--windows` to also cross-compile for Windows). The GitHub Actions workflow, which runs the
+`--windows` to also cross-compile for Windows, and build the installer if NSIS is there). The GitHub Actions workflow, which runs the
 same checks on Linux, Windows and macOS, is currently started by hand only.
 
 ### Compared with the prototype
@@ -383,6 +403,8 @@ crates/ipc/      the local API: protocol, server and client (examples/dmctl.rs)
 crates/native-host/  dm-native-host, which connects the browser extension to the app
 crates/app/      the desktop app (Slint): ui/ holds the .slint files and icons
 crates/cli/      the `dm` command-line program
+installer/windows/  the Windows installer (NSIS script); crates/app/windows/ has the icon,
+                 manifest and version details built into the .exe files
 extension/       the browser extension (Chrome, Edge, Firefox; Manifest V3)
 docs/            screenshots
 vendor/          a patched dependency (librqbit's UDP tracker client, for machines without IPv6)
@@ -391,7 +413,7 @@ prototype/       Python prototype, its test server and Metalink tool (see protot
 
 ## Roadmap
 
-1. A Windows installer (which also registers the extension's helper), notifications from
-   the system when downloads finish, and the extension in the Chrome, Edge and Firefox stores.
+1. Notifications from the system when downloads finish, a signed installer, and the extension
+   in the Chrome, Edge and Firefox stores.
 2. Video from web pages (HLS/DASH streams and site extractors), scheduling, and a speed limit
    for web downloads.
