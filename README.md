@@ -9,33 +9,30 @@ list and queue, the protocol of the app's local API, and `dm`, the command-line 
 **Download Manager**, the desktop app built on them (with its browser extension, notifications
 and installer), is a separate paid product.
 
-The engine is written in **Rust** (`crates/`). A Python **prototype** (`prototype/`) came first
-and is used to try ideas quickly; features are ported to Rust one at a time, each with tests.
+It's written in **Rust** (`crates/`).
 
-## Status
+## Features
 
-| Feature | Python prototype | Rust engine |
-|---|---|---|
-| Parallel connections with HTTP `Range` | ✓ | ✓ |
-| Dynamic segmentation (idle connections take half of the largest segment) | ✓ | ✓ |
-| Preallocated file, each connection writes at its own offset | ✓ | ✓ |
-| Pause / resume | ✓ | ✓ |
-| Retries with backoff | ✓ | ✓ |
-| Single-stream fallback when the server has no `Range` support | ✓ | ✓ |
-| Connection reuse (keep-alive, HTTP/2) | — | ✓ |
-| Staggered connection start (avoids overflowing small servers' accept queues) | — | ✓ |
-| Metalink files (v3 and v4): URL, size, whole-file and piece hashes | ✓ | ✓ |
-| Per-piece checksum verification and repair | ✓ | ✓ |
-| Whole-file checksum (from a Metalink or `--checksum`) | ✓ | ✓ |
-| Several mirrors at once, each with its own connections | ✓ | ✓ |
-| Mirror discovery (`Link: rel=duplicate`, linked Metalink, `Digest` header) | ✓ | ✓ |
-| Mirror checks before use (size, spot checks of the content) | ✓ | ✓ |
-| Failover: dropping mirrors that keep failing or send damaged pieces | ✓ | ✓ |
-| Automatic connection tuning per mirror, learned server limits (429/503) | ✓ | ✓ |
-| BitTorrent: magnet links, `.torrent` files and URLs, info hashes | — | ✓ |
-| BitTorrent: choosing files, seeding, speed limits, binding to a VPN interface | — | ✓ |
-| Download queue: a limit on downloads at once, list kept between runs | — | ✓ |
-| Local API for other programs to control the app (protocol and client) | — | ✓ |
+- Parallel connections with HTTP `Range`
+- Dynamic segmentation (idle connections take half of the largest segment)
+- Preallocated file, each connection writes at its own offset
+- Pause / resume
+- Retries with backoff
+- Single-stream fallback when the server has no `Range` support
+- Connection reuse (keep-alive, HTTP/2)
+- Staggered connection start (avoids overflowing small servers' accept queues)
+- Metalink files (v3 and v4): URL, size, whole-file and piece hashes
+- Per-piece checksum verification and repair
+- Whole-file checksum (from a Metalink or `--checksum`)
+- Several mirrors at once, each with its own connections
+- Mirror discovery (`Link: rel=duplicate`, linked Metalink, `Digest` header)
+- Mirror checks before use (size, spot checks of the content)
+- Failover: dropping mirrors that keep failing or send damaged pieces
+- Automatic connection tuning per mirror, learned server limits (429/503)
+- BitTorrent: magnet links, `.torrent` files and URLs, info hashes
+- BitTorrent: choosing files, seeding, speed limits, binding to a VPN interface
+- Download queue: a limit on downloads at once, list kept between runs
+- Local API for other programs to control the app (protocol and client)
 
 ## The local API
 
@@ -240,20 +237,6 @@ whose file names Windows can't store.
 `--windows` to also cross-compile for Windows). The GitHub Actions workflow, which runs the
 same checks on Linux, Windows and macOS, is currently started by hand only.
 
-### Compared with the prototype
-
-114 MiB from a local server that limits each connection to 2 MB/s (`prototype/testserver.py`),
-best of three runs, release build:
-
-| | Time, 16 connections | CPU time |
-|---|---|---|
-| Python prototype | 4.0 s | 0.48 s |
-| Rust `dm` | 4.2 s | 0.32 s |
-
-At these speeds both are limited by the server, so times are close; Rust uses about a third less
-CPU. The bigger differences are expected at high speeds and with many downloads at once, which
-will be measured properly once there is a test server fast enough to show them.
-
 ## Repository layout
 
 ```
@@ -262,7 +245,6 @@ crates/manager/  the download list and queue that front ends share
 crates/ipc/      the local API: protocol, server and client (examples/dmctl.rs)
 crates/cli/      the `dm` command-line program
 vendor/          a patched dependency (librqbit's UDP tracker client, for machines without IPv6)
-prototype/       Python prototype, its test server and Metalink tool (see prototype/README.md)
 ```
 
 ## Roadmap

@@ -1,7 +1,2 @@
-__pycache__/
-*.pyc
 *.part
-*.pydm
-*.pydm.tmp
-*.corrupt
 /target
