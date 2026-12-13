@@ -24,13 +24,22 @@
 //!   through librqbit ([`download_torrent`]).
 //! - **Browser downloads**: the browser's cookies, referrer and user agent
 //!   ([`build_browser_client`]), each cookie sent only where its site allows.
+//! - **Streaming video**: HLS and DASH, with a choice of quality, joined
+//!   into one file ([`media`]).
+//! - **Speed limit** shared by every connection of every download that holds
+//!   it, adjustable while they run ([`SpeedLimit`]).
+//! - **Proxies** (HTTP, HTTPS, SOCKS5) and **site logins** (HTTP Basic auth,
+//!   [`Login`]); see [`ClientOptions`].
 //! - **Fallback** to a single stream when the server has no `Range` support.
 
+mod auth;
 mod browser;
 mod detect;
 mod download;
 mod error;
 mod fileio;
+mod limit;
+pub mod media;
 pub mod metalink;
 mod probe;
 mod schedule;
@@ -41,10 +50,16 @@ mod torrent;
 mod tuning;
 mod verify;
 
+pub use auth::{redact, with_credentials, with_login, Login};
 pub use browser::{build_browser_client, BrowserContext, Cookie};
 pub use detect::is_torrent;
 pub use download::{download, Event, Options, Outcome, Progress, SourceStatus, Summary};
 pub use error::{Error, Result};
+pub use limit::SpeedLimit;
+pub use media::{
+    download_media, is_stream_type, is_stream_url, media_info, MediaChoice, MediaInfo,
+    MediaOptions, MediaOutcome, MediaProgress, MediaSummary, Quality,
+};
 pub use probe::{probe, RemoteFile};
 /// The HTTP client library the engine uses, for callers that need its types.
 pub use reqwest;
@@ -64,15 +79,61 @@ pub const USER_AGENT: &str = concat!("dm/", env!("CARGO_PKG_VERSION"));
 /// An HTTP client set up for downloading: keep-alive pool, HTTP/2 when the
 /// server offers it, the system's trusted certificates and proxy settings.
 pub fn build_client(connect_timeout: Duration) -> Result<reqwest::Client> {
-    // reqwest is built without a bundled crypto backend; install the one this
-    // build was compiled with. Ignore the error if one is already installed.
-    let _ = crypto_provider().install_default();
-    Ok(client_builder(connect_timeout)
-        .user_agent(USER_AGENT)
-        .build()?)
+    build_client_with(&ClientOptions {
+        connect_timeout,
+        ..ClientOptions::default()
+    })
+}
+
+/// How to build the HTTP client.
+#[derive(Debug, Clone, Default)]
+pub struct ClientOptions {
+    pub connect_timeout: Duration,
+    /// `http://host:port`, `https://…`, `socks5://…` (with an optional
+    /// `user:pass@`), or "direct" for none. `None`: the system's settings.
+    pub proxy: Option<String>,
+    /// The browser's cookies, referrer and user agent.
+    pub browser: Option<BrowserContext>,
+}
+
+/// An HTTP client with these options.
+pub fn build_client_with(opts: &ClientOptions) -> Result<reqwest::Client> {
+    let mut builder = match &opts.browser {
+        Some(ctx) => browser::builder(opts.connect_timeout, ctx),
+        None => client_builder(opts.connect_timeout).user_agent(USER_AGENT),
+    };
+    if let Some(proxy) = opts
+        .proxy
+        .as_deref()
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+    {
+        builder = match proxy {
+            "direct" | "none" => builder.no_proxy(),
+            url => builder.proxy(parse_proxy(url)?),
+        };
+    }
+    Ok(builder.build()?)
+}
+
+/// Check a proxy setting: `http://`, `https://`, `socks5://` or `socks5h://`.
+pub fn parse_proxy(url: &str) -> Result<reqwest::Proxy> {
+    let scheme = url.split_once("://").map(|(s, _)| s.to_ascii_lowercase());
+    match scheme.as_deref() {
+        Some("http" | "https" | "socks5" | "socks5h") => {}
+        _ => {
+            return Err(Error::Proxy(format!(
+                "{url:?} isn't a proxy address; use http://host:port or socks5://host:port"
+            )))
+        }
+    }
+    reqwest::Proxy::all(url).map_err(|e| Error::Proxy(format!("{url:?}: {e}")))
 }
 
 fn client_builder(connect_timeout: Duration) -> reqwest::ClientBuilder {
+    // reqwest is built without a bundled crypto backend; install the one this
+    // build was compiled with. Ignore the error if one is already installed.
+    let _ = crypto_provider().install_default();
     reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .pool_max_idle_per_host(64)

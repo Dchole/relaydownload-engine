@@ -8,8 +8,10 @@
 //! segments from a shared [`Schedule`]; a source that keeps failing, or keeps
 //! sending damaged pieces, is dropped and its connections move to the others.
 
+use crate::auth::redact;
 use crate::error::{Error, Result};
 use crate::fileio::write_at;
+use crate::limit::SpeedLimit;
 use crate::probe::parse_content_range;
 use crate::schedule::Schedule;
 use crate::sources::Target;
@@ -66,6 +68,8 @@ pub struct Options {
     pub connect_stagger: Duration,
     /// Where to report [`Event`]s, if anywhere.
     pub events: Option<mpsc::UnboundedSender<Event>>,
+    /// A speed limit, possibly shared with other downloads.
+    pub limit: Option<Arc<SpeedLimit>>,
 }
 
 impl Default for Options {
@@ -81,6 +85,7 @@ impl Default for Options {
             checkpoint_every: Duration::from_secs(1),
             connect_stagger: Duration::from_millis(20),
             events: None,
+            limit: None,
         }
     }
 }
@@ -182,14 +187,23 @@ pub async fn download(
     }
 }
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut s = OsString::from(path.as_os_str());
     s.push(suffix);
     PathBuf::from(s)
 }
 
-fn emit(opts: &Options, event: Event) {
+fn emit(opts: &Options, mut event: Event) {
     if let Some(tx) = &opts.events {
+        // Never show a login that is part of a URL.
+        match &mut event {
+            Event::PieceFailed { sources, .. } => {
+                sources.iter_mut().for_each(|u| *u = redact(u));
+            }
+            Event::SourceDropped { url, .. }
+            | Event::ConnectionLimit { url, .. }
+            | Event::Tuned { url, .. } => *url = redact(url),
+        }
         let _ = tx.send(event);
     }
 }
@@ -306,7 +320,7 @@ impl Src {
 
     fn status(&self) -> SourceStatus {
         SourceStatus {
-            url: self.url.clone(),
+            url: redact(&self.url),
             downloaded: self.bytes,
             connections: self.workers,
             peak_connections: self.peak,
@@ -1041,6 +1055,12 @@ async fn fetch(sh: &Shared, seg: usize, src: usize) -> Result<Fetched> {
             };
         };
         let chunk = chunk?;
+        if let Some(limit) = &sh.opts.limit {
+            tokio::select! {
+                _ = limit.take(chunk.len()) => {}
+                _ = sh.stop.cancelled() => return Ok(Fetched::Done),
+            }
+        }
         let (finished, complete) = {
             let mut b = sh.book.lock().unwrap();
             if !b.alive(src) {
@@ -1130,6 +1150,9 @@ async fn single_stream(
         };
         let Some(chunk) = next else { break };
         let chunk = chunk?;
+        if let Some(limit) = &opts.limit {
+            limit.take(chunk.len()).await;
+        }
         file.write_all(&chunk)?;
         if let Some(h) = &mut whole {
             h.update(&chunk);

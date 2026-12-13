@@ -31,6 +31,10 @@ pub enum Error {
     Torrent(String),
     #[error("bad metalink {0}")]
     Metalink(String),
+    #[error("proxy: {0}")]
+    Proxy(String),
+    #[error("{0}")]
+    Media(String),
     #[error("internal error: {0}")]
     Internal(String),
 }

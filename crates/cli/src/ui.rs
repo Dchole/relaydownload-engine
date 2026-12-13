@@ -132,6 +132,17 @@ pub fn end_status() {
     }
 }
 
+/// Remove the status line, e.g. before an error.
+pub fn clear_status() {
+    let mut shown = SHOWN.lock().unwrap();
+    if *shown > 0 {
+        let mut err = anstream::stderr().lock();
+        let _ = write!(err, "\r{:w$}\r", "", w = *shown);
+        let _ = err.flush();
+        *shown = 0;
+    }
+}
+
 /// Print a message above the status line (it's drawn again on the next
 /// update).
 pub fn note(text: impl Display) {

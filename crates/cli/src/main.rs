@@ -1,16 +1,18 @@
 //! `dm`: command-line front end for the download engine.
 
+mod media;
 mod torrent;
 mod ui;
 
 use clap::Parser;
 use dm_engine::{
-    build_client, download, is_torrent, plan, Checksum, Event, Options, Outcome, Progress, Request,
-    SourceStatus,
+    build_client_with, download, is_torrent, plan, with_credentials, Checksum, ClientOptions,
+    Event, Options, Outcome, Progress, Request, SourceStatus, SpeedLimit,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -22,8 +24,9 @@ use ui::{paint, Part, BAD, BOLD, DIM};
 #[command(
     version,
     after_help = "Several URLs are mirrors of the same file. A .meta4 or .metalink path or URL \
-                  is read as a Metalink. A magnet link, a .torrent file or URL, or an info hash \
-                  is downloaded over BitTorrent."
+                  is read as a Metalink. A .m3u8 (HLS) or .mpd (DASH) link is a video stream. \
+                  A magnet link, a .torrent file or URL, or an info hash is downloaded over \
+                  BitTorrent."
 )]
 struct Args {
     /// URLs of the file, a Metalink file or URL, or a torrent.
@@ -54,6 +57,16 @@ struct Args {
     /// Seconds without data before a connection is retried.
     #[arg(short, long, default_value_t = 30)]
     timeout: u64,
+    /// Speed limit over all connections, e.g. 2M or 500K (bytes per second).
+    #[arg(long, value_parser = torrent::parse_rate, value_name = "RATE")]
+    limit: Option<u32>,
+    /// Proxy: http://host:port, socks5://host:port (user:pass@ allowed), or
+    /// "direct" to ignore the system's proxy settings.
+    #[arg(long, value_name = "URL")]
+    proxy: Option<String>,
+    /// User name and password for sites that ask for one (HTTP Basic auth).
+    #[arg(short, long, value_name = "USER:PASSWORD")]
+    user: Option<String>,
     /// No progress output.
     #[arg(short, long)]
     quiet: bool,
@@ -63,6 +76,22 @@ struct Args {
     /// When to use colours ("auto": in a terminal, unless NO_COLOR is set).
     #[arg(long, value_name = "WHEN", default_value = "auto")]
     color: clap::ColorChoice,
+
+    /// List a video stream's qualities and audio tracks, and exit.
+    #[arg(long, help_heading = "Video streams (HLS, DASH)")]
+    list_formats: bool,
+    /// Quality: best (the default), worst, or the best up to a height, e.g. 720p.
+    #[arg(long, value_name = "Q", help_heading = "Video streams (HLS, DASH)")]
+    quality: Option<dm_engine::Quality>,
+    /// Exactly this quality, by the id --list-formats shows (VIDEO+AUDIO for both).
+    #[arg(long, value_name = "ID", help_heading = "Video streams (HLS, DASH)")]
+    format: Option<String>,
+    /// Preferred audio language, e.g. en or de.
+    #[arg(long, value_name = "LANG", help_heading = "Video streams (HLS, DASH)")]
+    audio_lang: Option<String>,
+    /// ffmpeg to join what can't be joined natively (default: found on PATH).
+    #[arg(long, value_name = "PATH", help_heading = "Video streams (HLS, DASH)")]
+    ffmpeg: Option<PathBuf>,
 
     /// List the torrent's files and exit.
     #[arg(long, help_heading = "BitTorrent")]
@@ -139,7 +168,7 @@ async fn main() -> ExitCode {
     match run(args).await {
         Ok(code) => code,
         Err(e) => {
-            ui::end_status();
+            ui::clear_status();
             anstream::eprintln!("{} {e:#}", paint(BAD, "error:"));
             ExitCode::FAILURE
         }
@@ -162,14 +191,42 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     if args.list_files || args.files.is_some() {
         anyhow::bail!("--list-files and --files are for torrents");
     }
+    let stream = args.urls.len() == 1 && dm_engine::is_stream_url(&args.urls[0]);
+    if !stream && (args.list_formats || args.quality.is_some() || args.format.is_some()) {
+        anyhow::bail!(
+            "--list-formats, --quality and --format are for video streams (.m3u8 or .mpd links)"
+        );
+    }
     let timeout = Duration::from_secs(args.timeout);
-    let client = build_client(timeout)?;
+    if let Some(p) = &args.proxy {
+        if p != "direct" && p != "none" {
+            dm_engine::parse_proxy(p)?;
+        }
+    }
+    let client = build_client_with(&ClientOptions {
+        connect_timeout: timeout,
+        proxy: args.proxy.clone(),
+        browser: None,
+    })?;
+    let urls: Vec<String> = match &args.user {
+        Some(user) => {
+            let (name, password) = user.split_once(':').unwrap_or((user, ""));
+            args.urls
+                .iter()
+                .map(|u| with_credentials(u, name, password))
+                .collect()
+        }
+        None => args.urls.clone(),
+    };
+    if stream {
+        return media::run(&args, client, &urls[0]).await;
+    }
     let quiet = args.quiet;
 
     let plan = plan(
         &client,
         &Request {
-            urls: args.urls.clone(),
+            urls,
             metalink: args.metalink.clone(),
             checksum: args.checksum.clone(),
             discover: !args.no_discover,
@@ -249,6 +306,7 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
         max_connections: args.max_connections.max(1),
         read_timeout: timeout,
         events: Some(events_tx),
+        limit: args.limit.map(|r| Arc::new(SpeedLimit::new(r.into()))),
         ..Options::default()
     };
     let verbose = args.verbose;

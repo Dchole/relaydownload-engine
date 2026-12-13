@@ -79,7 +79,7 @@ pub async fn select_sources(
             Ok(info) => infos.push((url.clone(), info)),
             Err(e) => {
                 rejected.push(Rejected {
-                    url: url.clone(),
+                    url: crate::auth::redact(url),
                     reason: format!("unreachable ({})", short_error(&e)),
                 });
                 first_error.get_or_insert(e);
@@ -184,7 +184,8 @@ fn unreachable(e: &Error) -> String {
         _ => None,
     };
     match status {
-        Some(s @ (401 | 403)) => format!(
+        Some(401) => "the site asks for a user name and password (HTTP 401)".into(),
+        Some(s @ 403) => format!(
             "the server refused access (HTTP {s}); the link may need a sign-in, \
              or may have expired"
         ),

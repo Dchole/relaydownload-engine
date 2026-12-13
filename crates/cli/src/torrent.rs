@@ -39,7 +39,8 @@ mod download {
             peers: args.peer.clone(),
             interface: args.interface.clone(),
             max_peers: args.max_peers,
-            download_limit: args.down_limit,
+            download_limit: args.down_limit.or(args.limit),
+            proxy: args.proxy.clone(),
             upload_limit: args.up_limit,
             ..TorrentOptions::default()
         };

@@ -42,7 +42,8 @@ pub async fn probe(client: &Client, url: &str) -> Result<RemoteFile> {
     if !status.is_success() {
         return Err(Error::Status(status.as_u16()));
     }
-    let final_url = resp.url().clone();
+    let mut final_url = resp.url().clone();
+    crate::auth::carry_login(url, &mut final_url);
     let headers = resp.headers();
     let text = |name| {
         headers

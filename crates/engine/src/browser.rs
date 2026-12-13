@@ -61,6 +61,10 @@ pub fn build_browser_client(
     connect_timeout: Duration,
     ctx: &BrowserContext,
 ) -> Result<reqwest::Client> {
+    Ok(builder(connect_timeout, ctx).build()?)
+}
+
+pub(crate) fn builder(connect_timeout: Duration, ctx: &BrowserContext) -> reqwest::ClientBuilder {
     let jar = Jar::default();
     for c in &ctx.cookies {
         if let Some((line, url)) = set_cookie(c) {
@@ -78,12 +82,10 @@ pub fn build_browser_client(
         .as_deref()
         .and_then(|a| HeaderValue::from_str(a).ok())
         .unwrap_or_else(|| HeaderValue::from_static(crate::USER_AGENT));
-    let _ = crate::crypto_provider().install_default();
-    Ok(crate::client_builder(connect_timeout)
+    crate::client_builder(connect_timeout)
         .user_agent(agent)
         .default_headers(headers)
         .cookie_provider(Arc::new(jar))
-        .build()?)
 }
 
 fn is_web_url(s: &str) -> bool {

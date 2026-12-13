@@ -51,6 +51,9 @@ pub struct TorrentOptions {
     /// Bytes per second, `None` for no limit.
     pub download_limit: Option<u32>,
     pub upload_limit: Option<u32>,
+    /// Connect to peers through this SOCKS5 proxy (`socks5://host:port`).
+    /// HTTP proxies can't carry peer connections and are ignored here.
+    pub proxy: Option<String>,
 }
 
 impl Default for TorrentOptions {
@@ -70,6 +73,7 @@ impl Default for TorrentOptions {
             max_peers: None,
             download_limit: None,
             upload_limit: None,
+            proxy: None,
         }
     }
 }
@@ -190,6 +194,10 @@ async fn new_session(opts: &TorrentOptions, cancel: &CancellationToken) -> Resul
             download_bps: opts.download_limit.and_then(NonZeroU32::new),
             upload_bps: opts.upload_limit.and_then(NonZeroU32::new),
         },
+        connect: socks_proxy(opts.proxy.as_deref()).map(|url| librqbit::ConnectionOptions {
+            proxy_url: Some(url),
+            ..Default::default()
+        }),
         cancellation_token: Some(cancel.child_token()),
         client_name_and_version: Some(concat!("dm/", env!("CARGO_PKG_VERSION")).to_owned()),
         ..Default::default()
@@ -197,6 +205,16 @@ async fn new_session(opts: &TorrentOptions, cancel: &CancellationToken) -> Resul
     Session::new_with_opts(opts.out_dir.clone(), session_opts)
         .await
         .map_err(torrent_error)
+}
+
+/// A SOCKS5 proxy setting as librqbit takes it (`socks5h` is the same to it).
+fn socks_proxy(proxy: Option<&str>) -> Option<String> {
+    let p = proxy?.trim();
+    let lower = p.to_ascii_lowercase();
+    if lower.starts_with("socks5h://") {
+        return Some(format!("socks5://{}", &p["socks5h://".len()..]));
+    }
+    lower.starts_with("socks5://").then(|| p.to_owned())
 }
 
 /// The source as librqbit takes it: magnet links and URLs as they are,
