@@ -21,10 +21,17 @@ mod download {
         let quiet = args.quiet;
         let mut opts = TorrentOptions {
             out_dir: args.output.clone().unwrap_or_else(|| PathBuf::from(".")),
-            seed_ratio: match (args.seed_ratio, args.seed) {
-                (Some(r), _) => Some(r),
-                (None, true) => Some(f64::INFINITY),
-                (None, false) => None,
+            // Share until as much is uploaded as was downloaded, as torrent
+            // clients do, unless told otherwise.
+            seed_ratio: if args.no_seed {
+                None
+            } else if args.seed {
+                Some(f64::INFINITY)
+            } else {
+                match args.seed_ratio.unwrap_or(1.0) {
+                    r if r > 0.0 => Some(r),
+                    _ => None,
+                }
             },
             listen_port: args.port,
             upnp: !args.no_upnp,

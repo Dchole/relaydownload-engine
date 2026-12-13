@@ -66,12 +66,21 @@ struct Args {
     /// Download only these files, numbered as --list-files shows them.
     #[arg(long, value_parser = torrent::parse_files, value_name = "1,3,5-7", help_heading = "BitTorrent")]
     files: Option<torrent::FileList>,
-    /// Keep uploading after the download, until Ctrl+C.
-    #[arg(long, help_heading = "BitTorrent")]
+    /// Keep uploading after the download until Ctrl+C, whatever the ratio.
+    #[arg(long, help_heading = "BitTorrent", conflicts_with_all = ["seed_ratio", "no_seed"])]
     seed: bool,
-    /// Keep uploading until this many times the size is uploaded.
-    #[arg(long, value_name = "RATIO", help_heading = "BitTorrent")]
+    /// After the download, keep uploading until this many times the size is
+    /// uploaded (default: 1, as much as was downloaded; 0 stops right away).
+    #[arg(
+        long,
+        value_name = "RATIO",
+        help_heading = "BitTorrent",
+        conflicts_with = "no_seed"
+    )]
     seed_ratio: Option<f64>,
+    /// Stop when the download is done, without sharing it.
+    #[arg(long, help_heading = "BitTorrent")]
+    no_seed: bool,
     /// Port for incoming peer connections (default: any free port).
     #[arg(long, help_heading = "BitTorrent")]
     port: Option<u16>,

@@ -183,10 +183,11 @@ target/release/dm ubuntu.iso.torrent -o ~/Downloads
 target/release/dm some.torrent --list-files
 target/release/dm some.torrent --files 1,3-5
 
-# the command line stops when the download is done, unless asked to keep uploading:
-# until Ctrl+C, or until twice the size is uploaded
+# after downloading, it keeps sharing until as much is uploaded as was downloaded
+# (Ctrl+C stops it); or share until Ctrl+C, until twice the size, or not at all
 target/release/dm some.torrent --seed
 target/release/dm some.torrent --seed-ratio 2
+target/release/dm some.torrent --no-seed
 ```
 
 Peers come from the torrent's trackers, the DHT, local peer discovery and `--peer`. Every piece
@@ -204,8 +205,9 @@ stops instead of continuing over your normal connection.
 |---|---|
 | `--list-files` | list the files and exit |
 | `--files 1,3-5` | download only these files (numbers from `--list-files`) |
-| `--seed` | keep uploading after the download, until Ctrl+C |
-| `--seed-ratio R` | keep uploading until R times the size is uploaded |
+| `--seed` | keep uploading after the download until Ctrl+C, whatever the ratio |
+| `--seed-ratio R` | keep uploading until R times the size is uploaded (default 1; 0 stops at once) |
+| `--no-seed` | stop when the download is done |
 | `--down-limit RATE`, `--up-limit RATE` | speed limits, e.g. `2M`, `500K` (bytes per second) |
 | `--port N` | port for incoming connections (default: any free port; forwarded with UPnP) |
 | `--interface NAME` | only use this network interface, e.g. a VPN's |
