@@ -20,11 +20,14 @@ mod settings;
 mod store;
 
 pub use batch::{expand_batch, MAX_BATCH};
-pub use dm_engine::media::{AudioTrack, StreamKind, Variant};
+pub use dm_engine::media::{find_ffmpeg, AudioTrack, StreamKind, Variant};
+/// The HTTP client library, for front ends that fetch something of their
+/// own through [`Manager::client`].
+pub use dm_engine::reqwest;
 pub use dm_engine::reqwest::Url;
 pub use dm_engine::{
-    is_stream_type, is_stream_url, is_torrent, BrowserContext, Cookie, Login, MediaChoice,
-    MediaInfo, SourceStatus,
+    is_stream_type, is_stream_url, is_torrent, stream_name, BrowserContext, Cookie, Login,
+    MediaChoice, MediaInfo, Quality, SourceStatus,
 };
 #[cfg(feature = "torrent")]
 pub use dm_engine::{TorrentFile, TorrentInfo};
@@ -261,6 +264,12 @@ impl Manager {
         dm_engine::media_info(&client, &with_login(url.trim(), &settings.logins))
             .await
             .map_err(|e| e.to_string())
+    }
+
+    /// The HTTP client downloads use (with the proxy from the settings), for
+    /// a front end's own requests, such as checking for updates.
+    pub fn client(&self) -> Result<Client, String> {
+        self.lock().client.clone()
     }
 
     /// Start a download now, whatever the schedule and however many are
