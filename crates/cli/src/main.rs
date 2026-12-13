@@ -1,19 +1,20 @@
 //! `dm`: command-line front end for the download engine.
 
 mod torrent;
+mod ui;
 
 use clap::Parser;
 use dm_engine::{
     build_client, download, is_torrent, plan, Checksum, Event, Options, Outcome, Progress, Request,
     SourceStatus,
 };
-use std::io::Write;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
+use ui::{paint, Part, BAD, BOLD, DIM};
 
 /// Download a file over many connections, from one server or several mirrors,
 /// or over BitTorrent.
@@ -59,6 +60,9 @@ struct Args {
     /// Also show connection-tuning decisions.
     #[arg(short, long)]
     verbose: bool,
+    /// When to use colours ("auto": in a terminal, unless NO_COLOR is set).
+    #[arg(long, value_name = "WHEN", default_value = "auto")]
+    color: clap::ColorChoice,
 
     /// List the torrent's files and exit.
     #[arg(long, help_heading = "BitTorrent")]
@@ -125,19 +129,21 @@ fn parse_connections(s: &str) -> Result<Connections, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    match run(Args::parse()).await {
+    let args = Args::parse();
+    match args.color {
+        clap::ColorChoice::Auto => anstream::ColorChoice::Auto,
+        clap::ColorChoice::Always => anstream::ColorChoice::Always,
+        clap::ColorChoice::Never => anstream::ColorChoice::Never,
+    }
+    .write_global();
+    match run(args).await {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("\nError: {e:#}");
+            ui::end_status();
+            anstream::eprintln!("{} {e:#}", paint(BAD, "error:"));
             ExitCode::FAILURE
         }
     }
-}
-
-/// Print a line above the progress bar.
-fn note(msg: &str) {
-    let mut err = std::io::stderr().lock();
-    let _ = writeln!(err, "\r\x1b[K{msg}");
 }
 
 async fn run(args: Args) -> anyhow::Result<ExitCode> {
@@ -172,36 +178,43 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     )
     .await?;
     let target = &plan.target;
-    if !quiet {
-        for n in &plan.notes {
-            note(n);
-        }
-        if plan.candidates.len() > 1 {
-            note(&format!("Checking {} sources:", plan.candidates.len()));
-            for s in &target.sources {
-                note(&format!("  ok    {s}"));
-            }
-            for r in &plan.rejected {
-                note(&format!("  no    {}  ({})", r.url, r.reason));
-            }
-        }
-    }
     let out = args
         .output
         .clone()
         .unwrap_or_else(|| PathBuf::from(&plan.name));
+    let name = out
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| plan.name.clone());
     if !quiet {
-        println!(
-            "File: {}  size: {}  ranges: {}  sources: {}",
-            out.display(),
-            target
-                .file
-                .size
-                .map(|s| human(s as f64))
-                .unwrap_or_else(|| "unknown".into()),
-            if target.file.ranges { "yes" } else { "no" },
-            target.sources.len(),
-        );
+        for n in &plan.notes {
+            ui::note(n);
+        }
+        let size = match target.file.size {
+            Some(s) => ui::size(s),
+            None => "size unknown".into(),
+        };
+        let from = match target.sources.as_slice() {
+            [one] => host(one),
+            many => format!("{} mirrors", many.len()),
+        };
+        ui::note(format!(
+            "Downloading {} ({size}) from {from}",
+            paint(BOLD, &name)
+        ));
+        if plan.candidates.len() > 1 {
+            for s in &target.sources {
+                ui::note(format!("  {} {s}", ui::ok_mark()));
+            }
+            for r in &plan.rejected {
+                ui::note(format!(
+                    "  {} {}  {}",
+                    ui::fail_mark(),
+                    r.url,
+                    paint(DIM, &r.reason)
+                ));
+            }
+        }
         let mut checks = Vec::new();
         if let Some(w) = &target.checksums.whole {
             checks.push(format!("{} of the whole file", w.algorithm));
@@ -211,11 +224,17 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
                 "{} {} piece hashes ({} each)",
                 p.count(),
                 p.algorithm,
-                human(p.length as f64)
+                ui::size(p.length)
             ));
         }
         if !checks.is_empty() {
-            println!("Checking: {}", checks.join(", "));
+            ui::note(paint(DIM, format!("  Checksums: {}", checks.join(", "))));
+        }
+        if !target.file.ranges {
+            ui::warn(
+                "the server can't send parts of the file: one connection, and an \
+                 interrupted download starts over",
+            );
         }
     }
 
@@ -239,17 +258,20 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
                 continue;
             }
             match e {
-                Event::PieceFailed { index, sources } => note(&format!(
-                    "Piece {index} failed its hash check (data from {}); fetching it again",
+                Event::PieceFailed { index, sources } => ui::warn(format!(
+                    "piece {index} failed its hash check (data from {}); downloading it again",
                     if sources.is_empty() {
                         "an earlier session".to_owned()
                     } else {
                         sources.join(", ")
                     }
                 )),
-                Event::SourceDropped { url, reason } => note(&format!("Dropping {url}: {reason}")),
-                Event::ConnectionLimit { url, limit } => note(&format!(
-                    "{url} refused a connection; using at most {limit}"
+                Event::SourceDropped { url, reason } => {
+                    ui::warn(format!("stopped using {url}: {reason}"))
+                }
+                Event::ConnectionLimit { url, limit } => ui::warn(format!(
+                    "{} refused a connection; using at most {limit}",
+                    host(&url)
                 )),
                 Event::Tuned {
                     url,
@@ -257,9 +279,13 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
                     to,
                     speed,
                     reason,
-                } if verbose => note(&format!(
-                    "Tuning {url}: {from} -> {to} connections ({}/s at {from}; {reason})",
-                    human(speed)
+                } if verbose => ui::note(paint(
+                    DIM,
+                    format!(
+                        "  {}: {from} -> {to} connections ({} at {from}; {reason})",
+                        host(&url),
+                        ui::speed(speed)
+                    ),
                 )),
                 Event::Tuned { .. } => {}
             }
@@ -280,15 +306,14 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
             (client.clone(), target.clone(), out.clone(), cancel.clone());
         tokio::spawn(async move { download(&client, &target, &out, &opts, cancel, tx).await })
     };
-    let started = Instant::now();
     if !quiet {
+        let mut view = ProgressView::new(name.clone());
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         while !job.is_finished() {
             tick.tick().await;
-            print_progress(&rx.borrow(), started.elapsed());
+            view.show(&rx.borrow());
         }
-        print_progress(&rx.borrow(), started.elapsed());
-        eprintln!();
+        ui::end_status();
     }
     let result = job.await?;
     let _ = printer.await; // the job's end closes the events channel
@@ -296,34 +321,34 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     match result? {
         Outcome::Completed(s) => {
             if !quiet {
-                let secs = s.elapsed.as_secs_f64().max(1e-9);
-                println!(
-                    "Done: {} in {:.2}s ({}/s){}",
-                    human(s.transferred as f64),
-                    secs,
-                    human(s.transferred as f64 / secs),
-                    if s.resumed_from > 0 {
-                        format!(", resumed from {}", human(s.resumed_from as f64))
-                    } else {
-                        String::new()
-                    },
+                let mut line = format!(
+                    "{} Done: {}, {} in {} ({})",
+                    ui::ok_mark(),
+                    paint(BOLD, &name),
+                    ui::size(s.transferred),
+                    ui::took(s.elapsed),
+                    ui::speed(s.transferred as f64 / s.elapsed.as_secs_f64().max(1e-9)),
                 );
+                if s.resumed_from > 0 {
+                    line += &format!(", resumed from {}", ui::size(s.resumed_from));
+                }
+                anstream::println!("{line}");
                 if s.verified {
-                    print!("Checksums match.");
+                    let mut line = format!("  {} Checksums match", ui::ok_mark());
                     if s.pieces_repaired > 0 {
-                        print!(
-                            " {} damaged piece(s) were downloaded again.",
-                            s.pieces_repaired
+                        line += &format!(
+                            " ({} damaged {} downloaded again)",
+                            s.pieces_repaired,
+                            plural(s.pieces_repaired, "piece", "pieces")
                         );
                     }
-                    println!();
+                    anstream::println!("{line}");
                 }
                 if s.sources.len() > 1 || verbose {
-                    for src in &s.sources {
-                        println!(
-                            "  {}",
-                            describe_source(src, matches!(args.connections, Connections::Auto))
-                        );
+                    let auto = matches!(args.connections, Connections::Auto);
+                    let names = source_names(&s.sources);
+                    for (src, name) in s.sources.iter().zip(names) {
+                        anstream::println!("  {}", describe_source(src, &name, auto));
                     }
                 }
             }
@@ -331,12 +356,113 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
         }
         Outcome::Paused { resumable } => {
             if resumable {
-                eprintln!("Paused. Run the same command again to resume.");
+                ui::note("Paused. Run the same command again to resume.");
             } else {
-                eprintln!("Stopped. This server can't resume, so the next run starts over.");
+                ui::warn("stopped. This server can't resume, so the next run starts over.");
             }
             Ok(ExitCode::from(130))
         }
+    }
+}
+
+/// The status line of an HTTP download.
+struct ProgressView {
+    name: String,
+    look: ui::Look,
+    rate: ui::Rate,
+    milestones: ui::Milestones,
+}
+
+impl ProgressView {
+    fn new(name: String) -> ProgressView {
+        ProgressView {
+            name,
+            look: ui::Look::stderr(),
+            rate: ui::Rate::default(),
+            milestones: ui::Milestones::new(),
+        }
+    }
+
+    fn show(&mut self, p: &Progress) {
+        let speed = self.rate.update(Instant::now(), p.downloaded);
+        let total = p.total.filter(|&t| t > 0);
+        let frac = total.map(|t| p.downloaded as f64 / t as f64);
+        let mut parts = Vec::new();
+        match total {
+            Some(t) => {
+                let pct = ui::steady(percent(frac.unwrap_or(0.0)), 5, true);
+                parts.push(Part::new(9, paint(BOLD, pct)));
+                let widest = ui::sizes(t, t).chars().count();
+                parts.push(Part::new(
+                    6,
+                    ui::steady(ui::sizes(p.downloaded, t), widest, true),
+                ));
+            }
+            None => parts.push(Part::new(9, ui::size(p.downloaded))),
+        }
+        parts.push(Part::new(8, ui::steady(ui::speed(speed), 11, true)));
+        if let Some(t) = total {
+            let left = ui::left(t.saturating_sub(p.downloaded), speed);
+            parts.push(Part::new(7, ui::steady(left, 12, false)));
+        }
+        let live = p.sources.iter().filter(|s| s.dropped.is_none()).count();
+        if live > 1 {
+            parts.push(Part::new(3, paint(DIM, format!("{live} mirrors"))));
+        }
+        if p.active_connections > 0 {
+            parts.push(Part::new(
+                2,
+                paint(
+                    DIM,
+                    format!(
+                        "{} {}",
+                        p.active_connections,
+                        plural(p.active_connections, "connection", "connections")
+                    ),
+                ),
+            ));
+        }
+        if ui::live() {
+            if p.total.is_none() && p.downloaded == 0 {
+                let line = format!("{}  {}", paint(BOLD, &self.name), paint(DIM, "connecting…"));
+                ui::status(&line);
+            } else {
+                ui::status(&ui::fit(&self.name, frac, parts, ui::width(), self.look));
+            }
+        } else if self.milestones.due(frac) {
+            // A log: one plain line, no bar.
+            ui::note(ui::fit(&self.name, None, parts, 200, self.look));
+        }
+    }
+}
+
+/// "58%", with a decimal near the ends so 0% and 100% mean exactly that.
+fn percent(frac: f64) -> String {
+    let pct = frac.clamp(0.0, 1.0) * 100.0;
+    if pct > 0.0 && pct < 1.0 || pct > 99.0 && pct < 100.0 {
+        format!("{:.1}%", (pct * 10.0).floor() / 10.0)
+    } else {
+        format!("{:.0}%", pct.floor())
+    }
+}
+
+fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
+    if n == 1 {
+        one
+    } else {
+        many
+    }
+}
+
+/// The host of a URL, for short messages: "mirror.example.org".
+fn host(url: &str) -> String {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let host = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    let host = host.rsplit_once('@').map_or(host, |(_, h)| h);
+    if host.is_empty() {
+        url.to_owned()
+    } else {
+        host.to_owned()
     }
 }
 
@@ -353,71 +479,72 @@ async fn run_torrent(_: &Args) -> anyhow::Result<ExitCode> {
     )
 }
 
-fn describe_source(s: &SourceStatus, auto: bool) -> String {
-    let mut line = format!("{:>10}  {}", human(s.downloaded as f64), s.url);
+/// What to call each source: its host if they're all different, else its URL.
+fn source_names(sources: &[SourceStatus]) -> Vec<String> {
+    let hosts: Vec<String> = sources.iter().map(|s| host(&s.url)).collect();
+    let mut unique = hosts.clone();
+    unique.sort();
+    unique.dedup();
+    if unique.len() == hosts.len() {
+        hosts
+    } else {
+        sources.iter().map(|s| s.url.clone()).collect()
+    }
+}
+
+fn describe_source(s: &SourceStatus, name: &str, auto: bool) -> String {
+    let mut extra = Vec::new();
     if auto {
-        line.push_str(&format!("  peak {} connection(s)", s.peak_connections));
+        extra.push(format!(
+            "up to {} {}",
+            s.peak_connections,
+            plural(s.peak_connections, "connection", "connections")
+        ));
     }
     if let Some(limit) = s.limit {
-        line.push_str(&format!(", server limit {limit}"));
+        extra.push(format!("server limit {limit}"));
     }
     if s.bad_pieces > 0 {
-        line.push_str(&format!("  {} bad piece(s)", s.bad_pieces));
+        extra.push(format!(
+            "{} bad {}",
+            s.bad_pieces,
+            plural(s.bad_pieces as usize, "piece", "pieces")
+        ));
     }
-    if let Some(reason) = &s.dropped {
-        line.push_str(&format!("  (dropped: {reason})"));
+    let mark = match &s.dropped {
+        Some(reason) => {
+            extra.push(format!("dropped: {reason}"));
+            ui::warn_mark()
+        }
+        None => " ".into(),
+    };
+    let mut line = format!("{mark} {:>10}  {name}", ui::size(s.downloaded));
+    if !extra.is_empty() {
+        line += &format!("  {}", paint(DIM, extra.join(", ")));
     }
     line
 }
 
-fn print_progress(p: &Progress, elapsed: Duration) {
-    if p.total.is_none() && p.downloaded == 0 {
-        return; // nothing published yet
-    }
-    let session = p.downloaded.saturating_sub(p.resumed_from) as f64;
-    let speed = session / elapsed.as_secs_f64().max(1e-9);
-    let mut line = match p.total {
-        Some(total) if total > 0 => {
-            let frac = p.downloaded as f64 / total as f64;
-            let eta = if speed > 0.0 {
-                total.saturating_sub(p.downloaded) as f64 / speed
-            } else {
-                0.0
-            };
-            format!(
-                "[{:<30}] {:>6.1}% {}/{} {}/s ETA {:>4.0}s conns {}",
-                "#".repeat((frac * 30.0) as usize),
-                frac * 100.0,
-                human(p.downloaded as f64),
-                human(total as f64),
-                human(speed),
-                eta,
-                p.active_connections,
-            )
-        }
-        _ => format!("{} {}/s", human(p.downloaded as f64), human(speed)),
-    };
-    let live = p.sources.iter().filter(|s| s.dropped.is_none()).count();
-    if p.sources.len() > 1 {
-        line.push_str(&format!(" sources {live}"));
-    }
-    if p.pieces_total > 0 {
-        line.push_str(&format!(
-            " verified {}/{}",
-            p.pieces_verified, p.pieces_total
-        ));
-    }
-    let mut err = std::io::stderr().lock();
-    let _ = write!(err, "\r\x1b[K{line}");
-    let _ = err.flush();
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn human(mut n: f64) -> String {
-    for unit in ["B", "KiB", "MiB", "GiB"] {
-        if n < 1024.0 {
-            return format!("{n:.1} {unit}");
-        }
-        n /= 1024.0;
+    #[test]
+    fn percentages() {
+        assert_eq!(percent(0.0), "0%");
+        assert_eq!(percent(0.004), "0.4%");
+        assert_eq!(percent(0.587), "58%");
+        assert_eq!(percent(0.9996), "99.9%");
+        assert_eq!(percent(1.0), "100%");
     }
-    format!("{n:.1} TiB")
+
+    #[test]
+    fn hosts() {
+        assert_eq!(
+            host("https://mirror.example.org/pub/x.iso"),
+            "mirror.example.org"
+        );
+        assert_eq!(host("http://user:pw@127.0.0.1:8771/a?b"), "127.0.0.1:8771");
+        assert_eq!(host("weird"), "weird");
+    }
 }

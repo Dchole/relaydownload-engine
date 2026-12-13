@@ -114,6 +114,27 @@ target/release/dm file.iso.meta4
 target/release/dm --checksum sha-256=9f86d081884c7d65... https://example.com/file.iso
 ```
 
+What it looks like with two mirrors (the status line is redrawn in place):
+
+```text
+Downloading ubuntu.iso (28.6 MiB) from 2 mirrors
+  ✓ https://a.example/ubuntu.iso
+  ✓ https://b.example/ubuntu.iso
+  Checksums: sha-256 of the whole file
+ubuntu.iso  ━━━━━━━━━━━━━━━━╸━━━━━━━━━━━   58%  16.8 / 28.6 MiB   22.3 MiB/s  1m 12s left
+✓ Done: ubuntu.iso, 28.6 MiB in 1.1s (27.0 MiB/s)
+  ✓ Checksums match
+      14.3 MiB  a.example  up to 16 connections
+      14.3 MiB  b.example  up to 16 connections
+```
+
+The status line always fits the window: on a narrow one the connection and mirror counts go
+first, then the name and the bar, and the percentage, speed and time left stay. The speed is
+measured over the last five seconds. Progress and messages go to standard error and the result
+to standard output. When standard error isn't a terminal (a log, CI), there is no status line,
+just a plain line at every 10%. Colours are on only in a terminal that supports them; set
+`NO_COLOR`, or pass `--color never`, to turn them off.
+
 **Mirrors.** Sources come from the URLs given, from a Metalink, and from the server itself:
 mirrors it lists in `Link: <…>; rel=duplicate` headers (RFC 6249), a Metalink it links with
 `rel=describedby`, and the file's hash from a `Digest` or `Repr-Digest` header. Before any is
@@ -148,6 +169,7 @@ Press Ctrl+C to pause; run the same command again to resume. Progress is kept in
 | `-t SECONDS` | retry a connection that sends nothing for this long (default 30) |
 | `-q` | no progress output |
 | `-v` | also show connection-tuning decisions |
+| `--color WHEN` | `auto` (the default), `always` or `never` |
 
 ### BitTorrent
 

@@ -5,12 +5,12 @@ pub use download::run;
 
 #[cfg(feature = "torrent")]
 mod download {
-    use crate::{human, note, Args};
+    use crate::ui::{self, paint, Part, BOLD, DIM};
+    use crate::Args;
     use dm_engine::{
         download_torrent, torrent_info, TorrentInfo, TorrentOptions, TorrentOutcome,
         TorrentProgress, TorrentState,
     };
-    use std::io::Write;
     use std::path::PathBuf;
     use std::process::ExitCode;
     use std::time::{Duration, Instant};
@@ -54,7 +54,7 @@ mod download {
 
         if args.list_files {
             if !quiet && !source.to_ascii_lowercase().ends_with(".torrent") {
-                eprintln!("Getting the file list from peers…");
+                ui::note("Getting the file list from peers…");
             }
             let info = torrent_info(source, &opts, cancel).await?;
             print_files(&info);
@@ -71,129 +71,232 @@ mod download {
         };
         let magnet = !source.to_ascii_lowercase().ends_with(".torrent");
         if !quiet {
-            let started = Instant::now();
-            let mut named = false;
+            let mut view = View::new(magnet);
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             while !job.is_finished() {
                 tick.tick().await;
                 let p = rx.borrow().clone();
-                if !named && p.state != TorrentState::Metadata {
-                    named = true;
-                    note(&format!(
-                        "Torrent: {}  size: {}",
-                        p.name.as_deref().unwrap_or("(no name)"),
-                        human(p.total as f64)
-                    ));
-                }
-                print_progress(&p, started.elapsed(), magnet);
+                view.show(&p);
             }
-            eprintln!();
+            ui::end_status();
         }
 
         match job.await?? {
             TorrentOutcome::Completed(s) => {
                 if !quiet {
-                    let secs = s.elapsed.as_secs_f64().max(1e-9);
-                    println!(
-                        "Done: {} in {:.2}s ({}/s). Every piece matched its hash.",
-                        human(s.transferred as f64),
-                        secs,
-                        human(s.transferred as f64 / secs),
+                    let name = s.info.name.as_deref().unwrap_or("the torrent");
+                    anstream::println!(
+                        "{} Done: {}, {} in {} ({})",
+                        ui::ok_mark(),
+                        paint(BOLD, name),
+                        ui::size(s.transferred),
+                        ui::took(s.elapsed),
+                        ui::speed(s.transferred as f64 / s.elapsed.as_secs_f64().max(1e-9)),
                     );
+                    anstream::println!("  {} Every piece matched its hash", ui::ok_mark());
                     let on_disk = s.size.saturating_sub(s.transferred);
                     if on_disk > 0 {
-                        println!("{} was already on disk.", human(on_disk as f64));
+                        anstream::println!(
+                            "  {}",
+                            paint(DIM, format!("{} was already on disk", ui::size(on_disk)))
+                        );
                     }
-                    println!(
-                        "Saved {} file(s) in {}",
+                    anstream::println!(
+                        "  Saved {} {} in {}",
                         s.files.len(),
+                        if s.files.len() == 1 { "file" } else { "files" },
                         s.info.folder.display()
                     );
                     if s.seeded || s.uploaded > 0 {
-                        println!(
-                            "Uploaded {} (ratio {:.2})",
-                            human(s.uploaded as f64),
-                            s.uploaded as f64 / s.size.max(1) as f64
+                        anstream::println!(
+                            "  {}",
+                            paint(
+                                DIM,
+                                format!(
+                                    "Uploaded {} (ratio {:.2})",
+                                    ui::size(s.uploaded),
+                                    s.uploaded as f64 / s.size.max(1) as f64
+                                )
+                            )
                         );
                     }
                 }
                 Ok(ExitCode::SUCCESS)
             }
             TorrentOutcome::Paused => {
-                eprintln!("Paused. Run the same command again to resume.");
+                ui::note("Paused. Run the same command again to resume.");
                 Ok(ExitCode::from(130))
             }
         }
     }
 
     fn print_files(info: &TorrentInfo) {
-        println!(
-            "{}  ({} file(s), {})",
-            info.name.as_deref().unwrap_or("(no name)"),
-            info.files.len(),
-            human(info.size() as f64)
+        let count = info.files.len();
+        anstream::println!(
+            "{}  {}",
+            paint(BOLD, info.name.as_deref().unwrap_or("(no name)")),
+            paint(
+                DIM,
+                format!(
+                    "{count} {}, {}",
+                    if count == 1 { "file" } else { "files" },
+                    ui::size(info.size())
+                )
+            )
         );
-        println!("Info hash: {}", info.info_hash);
-        println!("Saves to: {}", info.folder.display());
+        anstream::println!("{}", paint(DIM, format!("Info hash: {}", info.info_hash)));
+        anstream::println!(
+            "{}",
+            paint(DIM, format!("Saves to: {}", info.folder.display()))
+        );
         for f in &info.files {
-            println!(
-                "{:>5}  {:>10}  {}",
-                f.index + 1,
-                human(f.size as f64),
+            anstream::println!(
+                "{}  {:>10}  {}",
+                paint(BOLD, format!("{:>5}", f.index + 1)),
+                ui::size(f.size),
                 f.path.display()
             );
         }
-        println!("Pick files with --files, e.g. --files 1,3-5");
+        anstream::println!(
+            "{}",
+            paint(DIM, "Pick files with --files, e.g. --files 1,3-5")
+        );
     }
 
-    fn print_progress(p: &TorrentProgress, elapsed: Duration, magnet: bool) {
-        let peers = if p.seeders > 0 {
-            format!("peers {} ({} seeds)", p.peers, p.seeders)
-        } else {
-            format!("peers {}", p.peers)
-        };
-        let line = match p.state {
-            TorrentState::Metadata if magnet => format!(
-                "Getting metadata from peers… {:.0}s, {} peer(s) known",
-                elapsed.as_secs_f64(),
-                p.known_peers
-            ),
-            TorrentState::Metadata => "Reading the torrent…".to_owned(),
-            TorrentState::Checking => format!(
-                "Checking pieces already on disk… {}/{}",
-                human(p.downloaded as f64),
-                human(p.total as f64)
-            ),
-            TorrentState::Downloading | TorrentState::Paused => {
-                let frac = p.downloaded as f64 / p.total.max(1) as f64;
-                let eta = if p.download_speed > 0 {
-                    format!(
-                        "{:>4.0}s",
-                        p.total.saturating_sub(p.downloaded) as f64 / p.download_speed as f64
-                    )
-                } else {
-                    "   ?".into()
-                };
-                format!(
-                    "[{:<30}] {:>6.1}% {}/{} down {}/s up {}/s ETA {eta} {peers}",
-                    "#".repeat((frac * 30.0) as usize),
-                    frac * 100.0,
-                    human(p.downloaded as f64),
-                    human(p.total as f64),
-                    human(p.download_speed as f64),
-                    human(p.upload_speed as f64),
-                )
+    /// "1 peer", "3 peers".
+    fn count(n: u32, one: &str, many: &str) -> String {
+        format!("{n} {}", if n == 1 { one } else { many })
+    }
+
+    /// The status line of a torrent.
+    struct View {
+        magnet: bool,
+        look: ui::Look,
+        started: Instant,
+        named: bool,
+        state: Option<TorrentState>,
+        milestones: ui::Milestones,
+    }
+
+    impl View {
+        fn new(magnet: bool) -> View {
+            View {
+                magnet,
+                look: ui::Look::stderr(),
+                started: Instant::now(),
+                named: false,
+                state: None,
+                milestones: ui::Milestones::new(),
             }
-            TorrentState::Seeding => format!(
-                "Seeding (Ctrl+C to stop): uploaded {} ratio {:.2} up {}/s {peers}",
-                human(p.uploaded as f64),
-                p.uploaded as f64 / p.total.max(1) as f64,
-                human(p.upload_speed as f64),
-            ),
-        };
-        let mut err = std::io::stderr().lock();
-        let _ = write!(err, "\r\x1b[K{line}");
-        let _ = err.flush();
+        }
+
+        fn show(&mut self, p: &TorrentProgress) {
+            let name = p.name.as_deref().unwrap_or("torrent");
+            if !self.named && p.state != TorrentState::Metadata {
+                self.named = true;
+                ui::note(format!(
+                    "Downloading {} ({}) over BitTorrent",
+                    paint(BOLD, name),
+                    ui::size(p.total)
+                ));
+            }
+            if self.state != Some(p.state) {
+                // Each stage gets its own lines in a log.
+                self.state = Some(p.state);
+                self.milestones = ui::Milestones::new();
+                if !ui::live() && p.state == TorrentState::Seeding {
+                    ui::note(
+                        "Seeding: sharing the download until the ratio is reached (Ctrl+C to stop)",
+                    );
+                }
+            }
+            let (down, up) = ui::arrows();
+            let mut peers = count(p.peers, "peer", "peers");
+            if p.seeders > 0 {
+                peers += &format!(" ({})", count(p.seeders, "seed", "seeds"));
+            }
+            let frac = p.downloaded as f64 / p.total.max(1) as f64;
+            let pct = ui::steady(format!("{:.0}%", (frac * 100.0).floor()), 4, true);
+            let widest = ui::sizes(p.total, p.total).chars().count();
+            let sizes = ui::steady(ui::sizes(p.downloaded, p.total), widest, true);
+            let (line, log, due_frac) = match p.state {
+                TorrentState::Metadata => {
+                    let text = if self.magnet {
+                        format!(
+                            "Getting the torrent's details from peers… {}, {} {} found",
+                            ui::duration(self.started.elapsed()),
+                            p.known_peers,
+                            if p.known_peers == 1 { "peer" } else { "peers" }
+                        )
+                    } else {
+                        "Reading the torrent…".to_owned()
+                    };
+                    (text.clone(), text, None)
+                }
+                TorrentState::Checking => {
+                    let parts = vec![
+                        Part::new(9, paint(DIM, "checking what's on disk")),
+                        Part::new(8, paint(BOLD, pct)),
+                        Part::new(6, sizes),
+                    ];
+                    let log = ui::fit(name, None, parts.clone(), 200, self.look);
+                    (
+                        ui::fit(name, Some(frac), parts, ui::width(), self.look),
+                        log,
+                        Some(frac),
+                    )
+                }
+                TorrentState::Downloading | TorrentState::Paused => {
+                    let speed = p.download_speed as f64;
+                    let left = ui::left(p.total.saturating_sub(p.downloaded), speed);
+                    let up_speed = ui::steady(ui::speed(p.upload_speed as f64), 11, true);
+                    let parts = vec![
+                        Part::new(9, paint(BOLD, pct)),
+                        Part::new(6, sizes),
+                        Part::new(
+                            8,
+                            format!("{down} {}", ui::steady(ui::speed(speed), 11, true)),
+                        ),
+                        Part::new(7, ui::steady(left, 12, false)),
+                        Part::new(3, paint(DIM, format!("{up} {up_speed}"))),
+                        Part::new(2, paint(DIM, peers)),
+                    ];
+                    let log = ui::fit(name, None, parts.clone(), 200, self.look);
+                    (
+                        ui::fit(name, Some(frac), parts, ui::width(), self.look),
+                        log,
+                        Some(frac),
+                    )
+                }
+                TorrentState::Seeding => {
+                    let parts = vec![
+                        Part::new(9, paint(ui::GOOD, "seeding")),
+                        Part::new(8, format!("{up} {}", ui::speed(p.upload_speed as f64))),
+                        Part::new(
+                            7,
+                            format!(
+                                "uploaded {} (ratio {:.2})",
+                                ui::size(p.uploaded),
+                                p.uploaded as f64 / p.total.max(1) as f64
+                            ),
+                        ),
+                        Part::new(3, paint(DIM, peers)),
+                        Part::new(2, paint(DIM, "Ctrl+C to stop")),
+                    ];
+                    let log = ui::fit(name, None, parts.clone(), 200, self.look);
+                    (
+                        ui::fit(name, None, parts, ui::width(), self.look),
+                        log,
+                        None,
+                    )
+                }
+            };
+            if ui::live() {
+                ui::status(&line);
+            } else if self.milestones.due(due_frac) {
+                ui::note(log);
+            }
+        }
     }
 }
 
