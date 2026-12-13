@@ -34,6 +34,7 @@ and is used to try ideas quickly; features are ported to Rust one at a time, eac
 | Download queue: a limit on downloads at once, list kept between runs | — | ✓ |
 | Desktop app (Windows, macOS, Linux), light and dark themes, system tray | — | ✓ |
 | Runs in the background, starts at sign-in, local control API for other programs | — | ✓ |
+| Notifications when downloads finish or fail, with Open, Show in folder and Try again (Windows, Linux) | — | ✓ |
 | Browser extension (Chrome, Edge, Firefox): catches downloads, keeps your sign-in | — | ✓ |
 | Windows installer (per user, no admin rights) | — | ✓ |
 
@@ -57,8 +58,9 @@ It adds the app to the Start menu and to **Settings › Apps**, and registers th
 extension's helper. Options: a desktop shortcut, opening magnet links and `.torrent` files
 with the app, and starting when you sign in (all off by default). Installing a new version
 over an old one closes the running app first; its downloads resume when it starts again.
-Uninstalling keeps the files you downloaded, and keeps the download list and settings unless
-you tick the box to remove them. `/S` installs or uninstalls silently, with the defaults.
+Uninstalling removes all it added, including the app's registration for notifications. It
+keeps the files you downloaded, and keeps the download list and settings unless you tick the
+box to remove them. `/S` installs or uninstalls silently, with the defaults.
 
 The installer isn't signed yet, so Windows SmartScreen warns about it the first time
 (**More info › Run anyway**).
@@ -108,6 +110,24 @@ On Linux the app needs the X11/Wayland keyboard and font libraries; on Debian or
 ![The same, in the dark theme](docs/app-dark.png)
 
 ![The settings page](docs/app-settings.png)
+
+### Notifications
+
+When a download finishes or fails while the window is closed or behind other windows, the
+system says so: a toast on Windows, the desktop's notification on Linux (GNOME, KDE and the
+others that follow the freedesktop.org specification). A finished download's notification has
+**Open** and **Show in folder**, a failed one's has **Try again**, and clicking one opens the
+app with that download selected. Downloads that end within a second of each other share one
+notification ("3 downloads finished"). A torrent's comes when it's downloaded, as it starts
+sharing. While the window is in front, the bar above the list says it instead. **Notify me
+when downloads finish or fail** in Settings turns them off.
+
+On Windows the app registers itself for toasts under `HKEY_CURRENT_USER\Software\Classes`
+each time it starts: its name and icon, and a COM class that receives clicks. Toasts in the
+notification center keep working after the app quits; a click starts it again, in the
+background. On Linux, the app takes back its notifications when it quits, since their buttons
+would no longer do anything. macOS will get notifications along with an app bundle: the
+system only shows notifications from one.
 
 ### Running in the background
 
@@ -413,7 +433,7 @@ prototype/       Python prototype, its test server and Metalink tool (see protot
 
 ## Roadmap
 
-1. Notifications from the system when downloads finish, a signed installer, and the extension
-   in the Chrome, Edge and Firefox stores.
+1. A signed installer, the extension in the Chrome, Edge and Firefox stores, and an app
+   bundle for macOS (with notifications).
 2. Video from web pages (HLS/DASH streams and site extractors), scheduling, and a speed limit
    for web downloads.

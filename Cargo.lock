@@ -1546,7 +1546,10 @@ dependencies = [
  "slint-build",
  "tokio",
  "tokio-util",
+ "windows",
+ "windows-core",
  "windows-sys 0.61.2",
+ "zbus",
 ]
 
 [[package]]
