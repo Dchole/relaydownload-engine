@@ -78,6 +78,24 @@ pub struct AddLinks {
     /// sign-in work. Each is sent only to the hosts its domain allows.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cookies: Vec<Cookie>,
+    /// Each link is a download of its own (from "download all links", a
+    /// list or a batch pattern), not mirrors of one file. With `ask`, the
+    /// user picks which.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub separate: bool,
+    /// The link is a video stream (HLS or DASH), as the browser saw from
+    /// its type. Links ending in `.m3u8` or `.mpd` are anyway. With `ask`,
+    /// the user picks the quality.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub stream: bool,
+    /// For a stream: "best", "worst" or a height such as "720p" (the
+    /// app's setting if not given).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<String>,
+    /// A name for the file, such as the page's title for a video (without
+    /// an extension for a stream: it depends on what is inside).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// A cookie as the browser holds it.
@@ -119,6 +137,9 @@ pub struct Response {
     /// For `add` without `ask`: the new download.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<u64>,
+    /// For `add` of `separate` links without `ask`: the new downloads.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ids: Option<Vec<u64>>,
     /// For `list`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<Vec<JobInfo>>,
@@ -364,6 +385,23 @@ mod tests {
             r#"{"ok":true}"#
         );
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"format_disk"}"#).is_err());
+        // A video from the browser, and every link of a page.
+        let r: Request = serde_json::from_str(
+            r#"{"cmd":"add","sources":["https://x.org/v"],"stream":true,"name":"Talk","ask":true}"#,
+        )
+        .unwrap();
+        let Request::Add(add) = r else { panic!() };
+        assert!(add.stream && !add.separate);
+        assert_eq!(add.name.as_deref(), Some("Talk"));
+        let all = AddLinks {
+            sources: vec!["https://x.org/1".into(), "https://x.org/2".into()],
+            separate: true,
+            ..AddLinks::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&Request::Add(all)).unwrap(),
+            r#"{"cmd":"add","sources":["https://x.org/1","https://x.org/2"],"separate":true}"#
+        );
     }
 
     #[test]

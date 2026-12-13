@@ -63,7 +63,8 @@ async fn downloads_a_torrent() {
         dht: false,
         upnp: false,
         ..m.settings()
-    });
+    })
+    .unwrap();
     let id = m
         .add(AddRequest {
             sources: vec![magnet],

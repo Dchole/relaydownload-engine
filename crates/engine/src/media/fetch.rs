@@ -68,17 +68,21 @@ pub struct MediaProgress {
     pub segments_done: usize,
     /// `None` for a live stream.
     pub segments_total: Option<usize>,
-    /// Seconds of video fetched (of the longest track).
+    /// Seconds of video fetched (of the track furthest behind).
     pub seconds_done: f64,
     pub seconds_total: Option<f64>,
     pub resumed_from: u64,
+    /// How much is done, 0.0 to 1.0 (`None` for a live stream): the share
+    /// of each track's length that is in, weighted by its bandwidth, or of
+    /// the estimated size if that is further, since sizes aren't known in
+    /// advance.
+    pub done: Option<f64>,
 }
 
 impl MediaProgress {
-    /// 0.0 to 1.0, by segments: sizes aren't known in advance.
+    /// 0.0 to 1.0, if known.
     pub fn fraction(&self) -> Option<f64> {
-        let total = self.segments_total.filter(|t| *t > 0)?;
-        Some((self.segments_done as f64 / total as f64).min(1.0))
+        self.done
     }
 }
 
@@ -123,6 +127,8 @@ struct Shared {
     slots: Semaphore,
     downloaded: AtomicU64,
     segments_done: AtomicUsize,
+    /// Each track's length in seconds.
+    lengths: Vec<f64>,
     keys: tokio::sync::Mutex<HashMap<String, [u8; 16]>>,
     state: Mutex<(State, Instant)>,
     state_path: PathBuf,
@@ -190,21 +196,40 @@ pub async fn download_media(
             })
             .sum()
     });
-    let seconds_total = (!live).then(|| {
-        tracks
-            .iter()
-            .map(|t| match &t.source {
-                Source::Segments { segs, .. } => segs.iter().map(|s| s.duration).sum(),
-                Source::Whole(_) => info.duration.unwrap_or(0.0),
-            })
-            .fold(0.0, f64::max)
-    });
+    // Each track's length, and its weight in the progress: its bandwidth.
+    let lengths: Vec<f64> = tracks
+        .iter()
+        .map(|t| match &t.source {
+            Source::Segments { segs, .. } => segs.iter().map(|s| s.duration).sum(),
+            Source::Whole(_) => info.duration.unwrap_or(0.0),
+        })
+        .collect();
+    let weights: Vec<f64> = tracks
+        .iter()
+        .map(|t| {
+            let bandwidth = match t.role {
+                Role::Video => choice
+                    .video
+                    .as_ref()
+                    .and_then(|id| info.variants.iter().find(|v| &v.id == id))
+                    .map(|v| v.bandwidth),
+                Role::Audio => choice
+                    .audio
+                    .as_ref()
+                    .and_then(|id| info.audio.iter().find(|a| &a.id == id))
+                    .map(|a| a.bandwidth),
+            };
+            bandwidth.filter(|b| *b > 0).map_or(1.0, |b| b as f64)
+        })
+        .collect();
+    let seconds_total = (!live).then(|| lengths.iter().copied().fold(0.0, f64::max));
     let sh = Arc::new(Shared {
         client: client.clone(),
         opts: opts.clone(),
         slots: Semaphore::new(opts.connections.max(1)),
         downloaded: AtomicU64::new(resumed_from),
         segments_done: AtomicUsize::new(state.tracks.iter().map(|t| t.written).sum()),
+        lengths: lengths.clone(),
         keys: Default::default(),
         state: Mutex::new((state.clone(), Instant::now())),
         state_path: state_path.clone(),
@@ -218,7 +243,7 @@ pub async fn download_media(
         let progress = progress.clone();
         tokio::spawn(async move {
             loop {
-                let seconds_done = sh
+                let seconds: Vec<f64> = sh
                     .state
                     .lock()
                     .unwrap()
@@ -226,7 +251,24 @@ pub async fn download_media(
                     .tracks
                     .iter()
                     .map(|t| t.seconds)
-                    .fold(0.0, f64::max);
+                    .collect();
+                // The track that is furthest behind: all are needed.
+                let seconds_done = seconds.iter().copied().reduce(f64::min).unwrap_or(0.0);
+                let (mut done, mut all) = (0.0, 0.0);
+                for ((s, len), w) in seconds.iter().zip(&lengths).zip(&weights) {
+                    if *len > 0.0 {
+                        done += w * (s / len).min(1.0);
+                        all += w;
+                    }
+                }
+                // Segments count once written, in order, while several are
+                // fetched at once: until they are, go by the bytes in and
+                // the estimated size (short of the end, which it can miss).
+                let by_bytes = estimated_total
+                    .filter(|t| *t > 0)
+                    .map(|t| (sh.downloaded.load(Ordering::Relaxed) as f64 / t as f64).min(0.99));
+                let fraction =
+                    (!live && all > 0.0).then(|| (done / all).max(by_bytes.unwrap_or(0.0)));
                 progress.send_modify(|p| {
                     if p.stage == MediaStage::Starting {
                         p.stage = if live {
@@ -242,6 +284,7 @@ pub async fn download_media(
                     p.seconds_done = seconds_done;
                     p.seconds_total = seconds_total;
                     p.resumed_from = resumed_from;
+                    p.done = fraction;
                 });
                 tokio::time::sleep(Duration::from_millis(250)).await;
             }
@@ -606,14 +649,22 @@ async fn run_whole(
     // Fold its progress into ours.
     let forward = {
         let sh = sh.clone();
+        let length = sh.lengths[index];
         tokio::spawn(async move {
             let mut last = 0u64;
             while rx.changed().await.is_ok() {
-                let now = rx.borrow().downloaded;
+                let (now, total) = {
+                    let p = rx.borrow();
+                    (p.downloaded, p.total)
+                };
                 if now > last {
                     sh.downloaded.fetch_add(now - last, Ordering::Relaxed);
                     let mut s = sh.state.lock().unwrap();
                     s.0.tracks[index].bytes = now;
+                    // Its length in, by the share of its bytes.
+                    if let Some(t) = total.filter(|t| *t > 0) {
+                        s.0.tracks[index].seconds = length * (now as f64 / t as f64).min(1.0);
+                    }
                     last = now;
                 }
             }

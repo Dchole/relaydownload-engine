@@ -245,7 +245,7 @@ fn filename_from_disposition(value: &str) -> Option<String> {
 
 /// Make a server-supplied name safe: no directories, no characters Windows
 /// rejects, no reserved device names. `None` if nothing usable is left.
-pub(crate) fn sanitize_filename(name: &str) -> Option<String> {
+pub fn sanitize_filename(name: &str) -> Option<String> {
     let base = name.rsplit(['/', '\\']).next().unwrap_or("");
     let cleaned: String = base
         .chars()

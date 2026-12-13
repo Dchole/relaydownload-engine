@@ -1,7 +1,8 @@
 # downloadmanager
 
 A download accelerator in the spirit of IDM and aria2: one file, many connections, from one
-server or several mirrors at once, and BitTorrent (magnet links and `.torrent` files).
+server or several mirrors at once, video streams (HLS and DASH), and BitTorrent (magnet links
+and `.torrent` files).
 (Working name; the project will be renamed.)
 
 This repository is the open part, under MIT or Apache-2.0: the download engine, the download
@@ -31,7 +32,14 @@ It's written in **Rust** (`crates/`).
 - Automatic connection tuning per mirror, learned server limits (429/503)
 - BitTorrent: magnet links, `.torrent` files and URLs, info hashes
 - BitTorrent: choosing files, seeding, speed limits, binding to a VPN interface
+- Video streams: HLS (`.m3u8`) and DASH (`.mpd`), choice of quality and sound track,
+  AES-128 encrypted HLS, separate video and sound joined into one MP4 without ffmpeg (fragmented
+  MP4), ffmpeg used when it's there for the rest, live streams recorded until stopped, resume
+- Speed limit shared by all connections and downloads, changeable while they run
+- Proxies (HTTP, HTTPS, SOCKS5) and site logins (HTTP Basic), kept out of every message and log
 - Download queue: a limit on downloads at once, list kept between runs
+- Scheduler: downloads only in chosen hours and days, started by hand outside them
+- Batch links: `https://example.com/img[001-120].jpg` stands for 120 downloads
 - Local API for other programs to control the app (protocol and client)
 
 ## The local API
@@ -56,7 +64,7 @@ Linux (readable only by its owner). Each request is one line of JSON, and so is 
 |---|---|
 | `{"cmd":"ping"}` | Answers with the app's version and process id |
 | `{"cmd":"show"}` | Brings the window to the front |
-| `{"cmd":"add","sources":[…]}` | Adds a download; several sources are mirrors of one file. Optional: `dir`, `paused`, `ask: true` to show the add dialog instead, and what a browser would send: `referrer`, `user_agent`, and `cookies` (each `{name, value, domain, host_only, path, secure}`) |
+| `{"cmd":"add","sources":[…]}` | Adds a download; several sources are mirrors of one file. Optional: `dir`, `paused`, `ask: true` to show the add dialog instead, `name`, and what a browser would send: `referrer`, `user_agent`, and `cookies` (each `{name, value, domain, host_only, path, secure}`). `separate: true`: each source is a download of its own (answered with `ids`). `stream: true`: the source is a video stream, downloaded at `quality` (`best`, `worst`, `720p`…) |
 | `{"cmd":"list"}` | Lists downloads, newest first: `id`, `name`, `status`, `size`, `downloaded`, `speed`, `path`, `error` |
 | `{"cmd":"pause","id":N}`, `{"cmd":"resume","id":N}` | Pauses or resumes a download |
 | `{"cmd":"remove","id":N,"delete_files":false}` | Removes a download, and its files if asked |
@@ -167,9 +175,46 @@ Press Ctrl+C to pause; run the same command again to resume. Progress is kept in
 | `--checksum ALGO=HEX` | expected hash of the whole file: `sha-256`, `sha-1` or `md5` |
 | `--no-discover` | ignore mirrors and Metalinks the server advertises |
 | `-t SECONDS` | retry a connection that sends nothing for this long (default 30) |
+| `--limit RATE` | speed limit over all connections, e.g. `2M` or `500K` bytes per second |
+| `--proxy URL` | `http://host:port`, `https://…` or `socks5://…` (with `user:password@` if needed); `direct` ignores the system's proxy |
+| `-u USER:PASSWORD` | user name and password for a site that asks for them |
 | `-q` | no progress output |
 | `-v` | also show connection-tuning decisions |
 | `--color WHEN` | `auto` (the default), `always` or `never` |
+
+### Video streams
+
+A link to an HLS playlist (`.m3u8`) or a DASH manifest (`.mpd`) is downloaded as a video: every
+part of the stream over several connections at once, then one file. Video and sound that come
+separately are joined into one MP4 when they are fragmented MP4 (as most are today); for
+anything else, such as HLS in transport-stream parts with separate sound, ffmpeg is used if it
+is beside `dm` or on the `PATH`, and they are kept as two files if not. A single transport
+stream is turned into an MP4 with ffmpeg when there is one, and kept as `.ts` otherwise.
+
+```bash
+# what it offers
+target/release/dm --list-formats https://example.com/talk/master.m3u8
+
+# the best quality up to 720 lines, with English sound if there is a choice
+target/release/dm --quality 720p --audio-lang en https://example.com/talk/master.m3u8
+
+# exactly these, by the ids --list-formats shows
+target/release/dm --format 3+a1 https://example.com/talk/manifest.mpd
+```
+
+```text
+Downloading talk (HLS video, 12m 41s)
+  720p · 3.1 Mb/s, audio English (en)
+talk  ━━━━━━━━━━━━━━━━━╸━━━━━━━━━━   64%  187.0 MiB of ~290 MiB   18.4 MiB/s  6s left   8m 07s / 12m 41s
+✓ Done: talk.mp4, 291.2 MiB in 16.0s (18.2 MiB/s)
+  Video and audio joined
+```
+
+HLS encrypted with AES-128 (keys fetched from the server, as a player does) works; streams
+protected with DRM (Widevine, FairPlay, PlayReady, SAMPLE-AES) are refused, as they must be. A
+live stream is recorded from where it is until it ends or Ctrl+C. Ctrl+C pauses any other
+stream; the same command resumes it, from `<name>.video.part`, `<name>.audio.part` and
+`<name>.media.dmstate`. `--limit`, `--proxy` and `-u` apply to streams too.
 
 ### BitTorrent
 
@@ -244,8 +289,14 @@ are dropped, that mirrors, Metalinks and hashes the server advertises are found,
 server's connection limit is learned, and that tuning adds connections while that helps.
 The download manager's tests check the queue's limit on downloads at once, free file names
 for downloads with the same name, pause and resume, that downloads running at exit resume on the
-next start, removing a running download and its files, reporting and retrying failures, and a
-torrent job from a magnet link.
+next start, removing a running download and its files, reporting and retrying failures, a
+torrent job from a magnet link, a video stream job, that the schedule holds the queue (and
+sends running downloads back to it when it ends) while a download started by hand runs, that
+one speed limit covers all downloads and can be lifted while they run, and that an unusable
+proxy is refused.
+The stream tests (in the engine's unit tests) parse HLS master and media playlists (byte
+ranges, keys, initialization sections) and DASH manifests (templates with numbers and
+timelines, segment lists, several periods) and join two fragmented MP4 tracks into one file.
 The local API's tests send requests from many clients at once, check that bad and oversized
 requests get an error, and on macOS and Linux that the socket is private and that one left
 behind by a crash is replaced.
@@ -271,8 +322,8 @@ vendor/          a patched dependency (librqbit's UDP tracker client, for machin
 
 ## Roadmap
 
-1. Video from web pages (HLS/DASH streams and site extractors), scheduling, and a speed limit
-   for web downloads.
+1. Video sites that need their own extractors (pages that don't expose an HLS or DASH stream).
+2. FTP and SFTP links.
 
 ## Supporting the project
 

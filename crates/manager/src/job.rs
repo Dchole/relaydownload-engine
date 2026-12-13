@@ -1,6 +1,6 @@
 //! What the manager keeps about each download.
 
-use dm_engine::{BrowserContext, SourceStatus};
+use dm_engine::{BrowserContext, MediaChoice, SourceStatus};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -11,6 +11,22 @@ pub type JobId = u64;
 pub enum Kind {
     Http,
     Torrent,
+    /// A video stream (HLS or DASH), saved as one file.
+    Media,
+}
+
+/// Which quality and sound of a video stream to download.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MediaPick {
+    /// The quality and audio track by id, as [`dm_engine::MediaInfo`]
+    /// lists them. If the stream no longer has them (or none are given),
+    /// `quality` and `language` choose. Only a sound track: just the sound.
+    pub choice: MediaChoice,
+    /// "best", "worst" or a height such as "720p"; `None` for the setting.
+    pub quality: Option<String>,
+    /// Sound language to prefer, such as "en"; `None` for the setting.
+    pub language: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -70,6 +86,9 @@ pub struct Job {
     /// A torrent's chosen files (indexes), `None` for all.
     #[serde(default)]
     pub torrent_files: Option<Vec<usize>>,
+    /// A video stream's chosen quality and sound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaPick>,
     pub status: Status,
     #[serde(default)]
     pub error: Option<String>,
@@ -89,6 +108,10 @@ pub struct Job {
     /// Being removed; hidden from lists.
     #[serde(skip)]
     pub(crate) removing: bool,
+    /// Started by hand: runs outside the schedule and beyond the limit on
+    /// downloads at once.
+    #[serde(skip)]
+    pub forced: bool,
 }
 
 impl Job {
@@ -144,6 +167,14 @@ pub struct AddRequest {
     pub torrent_files: Option<Vec<usize>>,
     /// Add it paused instead of queued.
     pub paused: bool,
-    /// Cookies, referrer and user agent to send (web downloads only).
+    /// Cookies, referrer and user agent to send (web downloads and video
+    /// streams).
     pub browser: Option<BrowserContext>,
+    /// The file's name, instead of the one the server gives (for a video
+    /// stream, without the extension: it depends on what is inside).
+    pub name: Option<String>,
+    /// Download a video stream (HLS or DASH) with this quality and sound.
+    /// Links ending in `.m3u8` or `.mpd` are streams anyway; this is for
+    /// streams detected otherwise, and for choosing the quality.
+    pub media: Option<MediaPick>,
 }

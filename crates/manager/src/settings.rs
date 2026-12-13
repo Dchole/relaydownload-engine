@@ -1,3 +1,5 @@
+use crate::schedule::Schedule;
+use dm_engine::Login;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -31,6 +33,27 @@ pub struct Settings {
     pub torrent_up_limit: Option<u32>,
     /// Only use this network interface for torrents (e.g. a VPN's).
     pub torrent_interface: Option<String>,
+    /// Bytes per second over all web and video downloads together, `None`
+    /// for no limit. Changes apply at once, to running downloads too.
+    /// Torrents without a limit of their own get it as theirs.
+    pub speed_limit: Option<u64>,
+    /// Proxy for every connection: `http://host:port`, `https://…` or
+    /// `socks5://…` (with an optional `user:password@`); "direct" for none.
+    /// `None`: the system's proxy settings. Torrents can only use SOCKS5, and connect directly otherwise.
+    pub proxy: Option<String>,
+    /// User names and passwords for sites that ask for them.
+    pub logins: Vec<Login>,
+    /// Hours and days when downloads may run.
+    pub schedule: Schedule,
+    /// Quality of video streams when not chosen: "best", "worst" or a
+    /// height such as "720p".
+    pub video_quality: String,
+    /// Language of the sound to prefer in videos that have several, such
+    /// as "en"; `None` for the stream's default.
+    pub audio_language: Option<String>,
+    /// ffmpeg, for joining what can't be joined natively; `None` looks
+    /// beside the program, then on the `PATH`.
+    pub ffmpeg: Option<PathBuf>,
 }
 
 impl Default for Settings {
@@ -50,6 +73,13 @@ impl Default for Settings {
             torrent_down_limit: None,
             torrent_up_limit: None,
             torrent_interface: None,
+            speed_limit: None,
+            proxy: None,
+            logins: Vec::new(),
+            schedule: Schedule::default(),
+            video_quality: "best".into(),
+            audio_language: None,
+            ffmpeg: None,
         }
     }
 }

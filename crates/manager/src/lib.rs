@@ -6,22 +6,37 @@
 //!   (a torrent that is only seeding doesn't count).
 //! - The list and the settings are saved in a data folder and restored on
 //!   start; downloads that were running are queued again and resume.
+//! - Video streams (HLS, DASH) are downloads too, at the quality chosen.
+//! - A [`Schedule`] can keep downloads to certain hours; one speed limit is
+//!   shared by all of them; a proxy and site logins apply to every link.
 //! - Every method is synchronous and cheap, so a UI thread can call it; the
 //!   work runs on the Tokio runtime handed to [`Manager::open`].
 
+mod batch;
 mod job;
 mod meter;
+mod schedule;
 mod settings;
 mod store;
 
+pub use batch::{expand_batch, MAX_BATCH};
+pub use dm_engine::media::{AudioTrack, StreamKind, Variant};
 pub use dm_engine::reqwest::Url;
-pub use dm_engine::{is_torrent, BrowserContext, Cookie, SourceStatus};
+pub use dm_engine::{
+    is_stream_type, is_stream_url, is_torrent, BrowserContext, Cookie, Login, MediaChoice,
+    MediaInfo, SourceStatus,
+};
 #[cfg(feature = "torrent")]
 pub use dm_engine::{TorrentFile, TorrentInfo};
-pub use job::{AddRequest, Job, JobId, Kind, Live, Status};
+pub use job::{AddRequest, Job, JobId, Kind, Live, MediaPick, Status};
+pub use schedule::{format_time, parse_time, Schedule};
 pub use settings::Settings;
 
-use dm_engine::{download, plan, Checksum, Options, Outcome, Progress, Request};
+use dm_engine::reqwest::Client;
+use dm_engine::{
+    download, plan, with_login, Checksum, ClientOptions, Options, Outcome, Progress, Request,
+    SpeedLimit,
+};
 use meter::Meter;
 use percent_encoding::percent_decode_str;
 use std::collections::HashMap;
@@ -40,18 +55,28 @@ pub struct Manager {
 }
 
 struct Inner {
-    client: dm_engine::reqwest::Client,
     rt: Handle,
     data_dir: PathBuf,
     state: Mutex<State>,
     /// Bumped on every change, for front ends to redraw.
     changed: watch::Sender<u64>,
+    /// Bumped each time the queue runs out (see [`Manager::queue_done`]).
+    queue_done: watch::Sender<u64>,
+    /// Shared by every web and video download.
+    limit: Arc<SpeedLimit>,
 }
 
 struct State {
     jobs: Vec<Job>,
     next_id: JobId,
     settings: Settings,
+    /// For links without browser cookies; an error if the proxy setting
+    /// is unusable.
+    client: Result<Client, String>,
+    /// The schedule allows downloads now (as of the last check).
+    in_window: bool,
+    /// A download ended (done or failed) since the queue last ran out.
+    finished_any: bool,
     running: HashMap<JobId, Running>,
     /// The list or settings changed and must be saved soon.
     dirty: bool,
@@ -84,6 +109,15 @@ enum Ended {
     Failed(String),
 }
 
+fn client_for(settings: &Settings, browser: Option<&BrowserContext>) -> Result<Client, String> {
+    dm_engine::build_client_with(&ClientOptions {
+        connect_timeout: Duration::from_secs(settings.timeout_secs.max(1)),
+        proxy: settings.proxy.clone().filter(|p| !p.trim().is_empty()),
+        browser: browser.cloned(),
+    })
+    .map_err(|e| e.to_string())
+}
+
 fn now_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -110,17 +144,23 @@ impl Manager {
                 j.status = Status::Queued; // it was running when we stopped
             }
         }
-        let client = dm_engine::build_client(Duration::from_secs(settings.timeout_secs.max(1)))
-            .map_err(std::io::Error::other)?;
+        // A proxy that can't be used fails the downloads (with the reason),
+        // rather than letting them bypass it.
+        let client = client_for(&settings, None);
+        let limit = Arc::new(SpeedLimit::new(settings.speed_limit.unwrap_or(0)));
         let manager = Manager {
             inner: Arc::new(Inner {
-                client,
                 rt,
                 data_dir: data_dir.to_owned(),
+                limit,
+                queue_done: watch::channel(0).0,
                 state: Mutex::new(State {
                     jobs,
                     next_id,
+                    in_window: settings.schedule.allows_now(),
                     settings,
+                    client,
+                    finished_any: false,
                     running: HashMap::new(),
                     dirty: false,
                     progress_dirty: false,
@@ -169,13 +209,73 @@ impl Manager {
         self.lock().settings.clone()
     }
 
-    /// Takes effect for downloads started from now on (and the queue limit
-    /// at once).
-    pub fn set_settings(&self, settings: Settings) {
+    /// A receiver that changes each time the queue runs out: the last
+    /// download has ended (done or failed) and none waits to start. For
+    /// "when the downloads are done" actions such as shutting down.
+    pub fn queue_done(&self) -> watch::Receiver<u64> {
+        self.inner.queue_done.subscribe()
+    }
+
+    /// Takes effect for downloads started from now on; the queue limit,
+    /// speed limit and schedule apply at once. Refused if the proxy isn't
+    /// usable.
+    pub fn set_settings(&self, settings: Settings) -> Result<(), String> {
+        let client = {
+            let st = self.lock();
+            let old = &st.settings;
+            (old.proxy != settings.proxy || old.timeout_secs != settings.timeout_secs)
+                .then(|| client_for(&settings, None))
+        };
+        if let Some(Err(e)) = &client {
+            return Err(e.clone());
+        }
+        self.inner.limit.set_rate(settings.speed_limit.unwrap_or(0));
         {
             let mut st = self.lock();
+            if let Some(c) = client {
+                st.client = c;
+            }
+            st.in_window = settings.schedule.allows_now();
             st.settings = settings;
             st.dirty = true;
+        }
+        self.notify();
+        self.keep_to_schedule();
+        self.schedule();
+        Ok(())
+    }
+
+    /// What a video stream offers (qualities, sound tracks), for choosing
+    /// before adding it. Uses the proxy and site logins from the settings,
+    /// and the browser's cookies if given.
+    pub async fn media_info(
+        &self,
+        url: &str,
+        browser: Option<&BrowserContext>,
+    ) -> Result<MediaInfo, String> {
+        let settings = self.settings();
+        let client = match browser.filter(|b| !b.is_empty()) {
+            Some(b) => client_for(&settings, Some(b))?,
+            None => self.lock().client.clone()?,
+        };
+        dm_engine::media_info(&client, &with_login(url.trim(), &settings.logins))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// Start a download now, whatever the schedule and however many are
+    /// running.
+    pub fn start_now(&self, id: JobId) {
+        {
+            let mut st = self.lock();
+            if let Some(j) = st.jobs.iter_mut().find(|j| j.id == id && !j.removing) {
+                j.forced = true;
+                if matches!(j.status, Status::Paused | Status::Failed | Status::Queued) {
+                    j.status = Status::Queued;
+                    j.error = None;
+                    st.dirty = true;
+                }
+            }
         }
         self.notify();
         self.schedule();
@@ -193,16 +293,22 @@ impl Manager {
             return Err("Enter a link to download.".into());
         }
         let torrents = sources.iter().filter(|s| is_torrent(s)).count();
+        let stream = req.media.is_some() || sources.iter().any(|s| is_stream_url(s));
         let kind = match torrents {
+            0 if stream && sources.len() == 1 => Kind::Media,
+            0 if stream => {
+                return Err("Add one video stream at a time, without other links.".into())
+            }
             0 => Kind::Http,
             1 if sources.len() == 1 => Kind::Torrent,
             _ => return Err("Add one torrent at a time, without other links.".into()),
         };
-        if kind == Kind::Http {
+        if kind != Kind::Torrent {
             for s in &sources {
                 let lower = s.to_ascii_lowercase();
                 let web = lower.starts_with("http://") || lower.starts_with("https://");
-                let metalink = lower.ends_with(".meta4") || lower.ends_with(".metalink");
+                let metalink = kind == Kind::Http
+                    && (lower.ends_with(".meta4") || lower.ends_with(".metalink"));
                 if !web && !metalink {
                     return Err(format!("Not a web link: {s}"));
                 }
@@ -230,17 +336,25 @@ impl Manager {
             let id = st.next_id;
             st.next_id += 1;
             let dir = req.dir.unwrap_or_else(|| st.settings.download_dir.clone());
+            let name = req
+                .name
+                .as_deref()
+                .and_then(safe_name)
+                .or_else(|| guess_name(kind, &sources[0]));
             st.jobs.push(Job {
                 id,
                 kind,
-                name: guess_name(kind, &sources[0]),
+                name,
                 sources,
                 checksum,
-                browser: req.browser.filter(|b| kind == Kind::Http && !b.is_empty()),
+                browser: req
+                    .browser
+                    .filter(|b| kind != Kind::Torrent && !b.is_empty()),
                 dir,
                 path: None,
                 files: Vec::new(),
                 torrent_files: req.torrent_files,
+                media: (kind == Kind::Media).then(|| req.media.unwrap_or_default()),
                 status: if req.paused {
                     Status::Paused
                 } else {
@@ -254,6 +368,7 @@ impl Manager {
                 finished: None,
                 live: Live::default(),
                 removing: false,
+                forced: false,
             });
             st.dirty = true;
             id
@@ -421,10 +536,17 @@ impl Manager {
                 tick.tick().await;
                 let Some(inner) = weak.upgrade() else { break };
                 let m = Manager { inner };
-                let (dirty, progress) = {
-                    let st = m.lock();
-                    (st.dirty, st.progress_dirty)
+                let (dirty, progress, window) = {
+                    let mut st = m.lock();
+                    let now = st.settings.schedule.allows_now();
+                    let changed = now != st.in_window;
+                    st.in_window = now;
+                    (st.dirty, st.progress_dirty, changed)
                 };
+                if window {
+                    m.keep_to_schedule();
+                    m.schedule();
+                }
                 if dirty || (progress && last_progress_save.elapsed() >= Duration::from_secs(5)) {
                     m.save_now();
                     last_progress_save = Instant::now();
@@ -433,7 +555,26 @@ impl Manager {
         });
     }
 
-    /// Start queued downloads while there are free slots.
+    /// Outside the schedule's hours, send running downloads back to the
+    /// queue (except those started by hand); they go on when it allows.
+    fn keep_to_schedule(&self) {
+        let mut st = self.lock();
+        if st.in_window || st.stopping {
+            return;
+        }
+        let State { jobs, running, .. } = &mut *st;
+        for j in jobs.iter().filter(|j| j.status.is_active() && !j.forced) {
+            if let Some(r) = running.get_mut(&j.id) {
+                if r.after == After::Pause {
+                    r.after = After::Requeue;
+                }
+                r.cancel.cancel();
+            }
+        }
+    }
+
+    /// Start queued downloads while there are free slots (and the schedule
+    /// allows); downloads started by hand go first, whatever the limits.
     fn schedule(&self) {
         let mut st = self.lock();
         if st.stopping {
@@ -445,14 +586,25 @@ impl Manager {
             .filter(|j| !j.removing && j.status.is_active())
             .count();
         let max = st.settings.max_active.max(1);
-        while active < max {
-            let Some(j) = st
+        let in_window = st.in_window;
+        loop {
+            let next = st
                 .jobs
-                .iter_mut()
-                .find(|j| j.status == Status::Queued && !j.removing)
-            else {
+                .iter()
+                .position(|j| j.status == Status::Queued && !j.removing && j.forced)
+                .or_else(|| {
+                    (in_window && active < max)
+                        .then(|| {
+                            st.jobs
+                                .iter()
+                                .position(|j| j.status == Status::Queued && !j.removing)
+                        })
+                        .flatten()
+                });
+            let Some(i) = next else {
                 break;
             };
+            let j = &mut st.jobs[i];
             j.status = Status::Starting;
             j.error = None;
             j.live = Live::default();
@@ -464,6 +616,7 @@ impl Manager {
                 let ended = match kind {
                     Kind::Http => run_http(&m, id, &token).await,
                     Kind::Torrent => run_torrent(&m, id, &token).await,
+                    Kind::Media => run_media(&m, id, &token).await,
                 };
                 m.finish(id, ended);
             });
@@ -478,8 +631,22 @@ impl Manager {
             st.dirty = true;
             active += 1;
         }
+        // The queue has run out: nothing running or waiting to start.
+        let done = st.finished_any
+            && !st
+                .jobs
+                .iter()
+                .any(|j| !j.removing && (j.status.is_active() || j.status == Status::Queued));
+        if done {
+            st.finished_any = false;
+        }
         drop(st);
         self.notify();
+        if done {
+            self.inner
+                .queue_done
+                .send_modify(|v| *v = v.wrapping_add(1));
+        }
     }
 
     fn finish(&self, id: JobId, ended: Ended) {
@@ -501,6 +668,11 @@ impl Manager {
                 j.live.peers = 0;
                 j.live.seeders = 0;
                 j.live.detail.clear();
+                j.forced = false;
+                if matches!(ended, Ended::Completed | Ended::Failed(_)) {
+                    st.finished_any = true;
+                }
+                let j = &mut st.jobs[i];
                 match ended {
                     Ended::Completed => {
                         j.status = Status::Completed;
@@ -527,6 +699,15 @@ impl Manager {
         }
         self.notify();
         self.schedule();
+    }
+
+    /// The client for a job: its own when it carries the browser's cookies,
+    /// otherwise the shared one.
+    fn client_for(&self, job: &Job, settings: &Settings) -> Result<Client, String> {
+        match &job.browser {
+            Some(b) => client_for(settings, Some(b)),
+            None => self.lock().client.clone(),
+        }
     }
 
     /// Change a job; returns `None` if it is gone. Reschedules when it stops
@@ -563,6 +744,7 @@ fn guess_name(kind: Kind, source: &str) -> Option<String> {
             .split(['?', '&'])
             .find_map(|p| p.strip_prefix("dn="))
             .map(|n| decode(&n.replace('+', " "))),
+        Kind::Media => Some(dm_engine::stream_name(source)),
         Kind::Http => {
             let path = source.split(['?', '#']).next()?;
             let (_, rest) = path.split_once("://")?;
@@ -571,6 +753,11 @@ fn guess_name(kind: Kind, source: &str) -> Option<String> {
             Some(decode(last))
         }
     }
+}
+
+/// A name given for a file, made safe ("AC/DC: Live" → "AC-DC Live").
+fn safe_name(name: &str) -> Option<String> {
+    dm_engine::sanitize_filename(&name.replace(['/', '\\'], "-"))
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -612,6 +799,21 @@ fn delete_files_of(job: &Job) {
                 }
             }
         }
+        Kind::Media => {
+            if let Some(p) = &job.path {
+                for f in [
+                    p.clone(),
+                    with_suffix(p, ".video.part"),
+                    with_suffix(p, ".audio.part"),
+                    with_suffix(p, ".media.dmstate"),
+                ] {
+                    let _ = std::fs::remove_file(f);
+                }
+            }
+            for f in &job.files {
+                let _ = std::fs::remove_file(f);
+            }
+        }
         Kind::Torrent => {
             for f in &job.files {
                 let _ = std::fs::remove_file(f);
@@ -650,20 +852,19 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
         }
     });
     let request = Request {
-        urls: job.sources.clone(),
+        urls: job
+            .sources
+            .iter()
+            .map(|u| with_login(u, &settings.logins))
+            .collect(),
         metalink: None,
         checksum,
         discover: settings.discover_mirrors,
         timeout,
     };
-    // A download from the browser gets a client of its own, with the
-    // browser's cookies; the others share one.
-    let client = match &job.browser {
-        Some(b) => match dm_engine::build_browser_client(timeout, b) {
-            Ok(c) => c,
-            Err(e) => return Ended::Failed(e.to_string()),
-        },
-        None => m.inner.client.clone(),
+    let client = match m.client_for(&job, &settings) {
+        Ok(c) => c,
+        Err(e) => return Ended::Failed(e),
     };
     let plan = tokio::select! {
         r = plan(&client, &request) => match r {
@@ -714,6 +915,7 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
         max_per_source: settings.max_per_server.max(1),
         max_connections: settings.max_connections.max(1),
         read_timeout: timeout,
+        limit: Some(m.inner.limit.clone()),
         ..Options::default()
     };
     let (tx, rx) = watch::channel(Progress::default());
@@ -757,6 +959,203 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
     }
 }
 
+async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
+    use dm_engine::{download_media, MediaOptions, MediaOutcome, MediaProgress, MediaStage};
+
+    let Some(job) = m.job(id) else {
+        return Ended::Stopped;
+    };
+    let settings = m.settings();
+    let timeout = Duration::from_secs(settings.timeout_secs.max(1));
+    let client = match m.client_for(&job, &settings) {
+        Ok(c) => c,
+        Err(e) => return Ended::Failed(e),
+    };
+    m.edit(id, |j| j.live.detail = "Reading the stream".into());
+    let url = with_login(&job.sources[0], &settings.logins);
+    let info = tokio::select! {
+        r = dm_engine::media_info(&client, &url) => match r {
+            Ok(i) => i,
+            Err(e) => return Ended::Failed(e.to_string()),
+        },
+        _ = cancel.cancelled() => return Ended::Stopped,
+    };
+    let pick = job.media.clone().unwrap_or_default();
+    let choice = choose(&info, &pick, &settings);
+    if let Err(e) = std::fs::create_dir_all(&job.dir) {
+        return Ended::Failed(format!("can't create {}: {e}", job.dir.display()));
+    }
+    // The base of the file names (the extension comes from what is inside);
+    // chosen once, so a resumed download finds its parts.
+    let out = {
+        let mut st = m.lock();
+        let taken: Vec<PathBuf> = st
+            .jobs
+            .iter()
+            .filter(|j| j.id != id)
+            .filter_map(|j| j.path.clone())
+            .collect();
+        let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) else {
+            return Ended::Stopped;
+        };
+        let stem = j
+            .name
+            .clone()
+            .unwrap_or_else(|| dm_engine::stream_name(&j.sources[0]));
+        let out = j
+            .path
+            .get_or_insert_with(|| unique_path(&j.dir, &stem, &taken))
+            .clone();
+        j.total = (!info.live).then(|| info.estimate(&choice)).flatten();
+        j.live.notes = describe(&info, &choice);
+        j.live.detail.clear();
+        st.dirty = true;
+        out
+    };
+    m.notify();
+
+    let opts = MediaOptions {
+        connections: settings
+            .connections
+            .unwrap_or(MediaOptions::default().connections)
+            .clamp(1, settings.max_connections.max(1)),
+        read_timeout: timeout,
+        limit: Some(m.inner.limit.clone()),
+        ffmpeg: settings.ffmpeg.clone(),
+        ..MediaOptions::default()
+    };
+    let (tx, rx) = watch::channel(MediaProgress::default());
+    let mut task = {
+        let (cancel, out) = (cancel.clone(), out.clone());
+        m.inner.rt.spawn(async move {
+            download_media(&client, &info, &choice, &out, &opts, cancel, tx).await
+        })
+    };
+    let mut meter = Meter::default();
+    let apply = |meter: &mut Meter| {
+        let p = rx.borrow().clone();
+        m.edit(id, |j| {
+            j.downloaded = p.downloaded;
+            j.live.speed = meter.update(p.downloaded.saturating_sub(p.resumed_from));
+            let (status, detail) = match p.stage {
+                MediaStage::Starting => (Status::Starting, String::new()),
+                MediaStage::Downloading => (Status::Downloading, String::new()),
+                MediaStage::Recording => (
+                    Status::Downloading,
+                    format!("Recording live: {}", clock(p.seconds_done)),
+                ),
+                MediaStage::Joining => (Status::Downloading, "Joining video and sound".into()),
+            };
+            j.status = status;
+            j.live.detail = detail;
+            // Sizes are estimates until the end: from the stream's
+            // bandwidth, then from how much of its length is in.
+            if p.stage != MediaStage::Recording {
+                j.total = match p.fraction() {
+                    Some(f) if f > 0.02 => {
+                        Some(((p.downloaded as f64 / f) as u64).max(p.downloaded))
+                    }
+                    _ => p.estimated_total.or(j.total),
+                };
+            }
+        });
+    };
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    let result = loop {
+        tokio::select! {
+            r = &mut task => break r,
+            _ = tick.tick() => apply(&mut meter),
+        }
+    };
+    apply(&mut meter);
+    match result {
+        Ok(Ok(MediaOutcome::Completed(s))) => {
+            m.edit(id, |j| {
+                j.name = s.path.file_name().map(|n| n.to_string_lossy().into_owned());
+                j.path = Some(s.path.clone());
+                j.files = s.other_files.clone();
+                j.total = Some(s.size);
+                j.downloaded = s.size;
+                if !s.other_files.is_empty() {
+                    j.live.notes.push(
+                        "Video and sound are separate files: ffmpeg is needed to join them.".into(),
+                    );
+                }
+            });
+            Ended::Completed
+        }
+        Ok(Ok(MediaOutcome::Paused)) => Ended::Stopped,
+        Ok(Err(e)) => Ended::Failed(e.to_string()),
+        Err(e) => Ended::Failed(format!("internal error: {e}")),
+    }
+}
+
+/// The quality and sound to download: the ones picked, if the stream still
+/// has them, else by quality and language.
+fn choose(info: &MediaInfo, pick: &MediaPick, settings: &Settings) -> MediaChoice {
+    let quality = pick
+        .quality
+        .as_deref()
+        .unwrap_or(&settings.video_quality)
+        .parse()
+        .unwrap_or(dm_engine::Quality::Best);
+    let language = pick
+        .language
+        .as_deref()
+        .or(settings.audio_language.as_deref());
+    let auto = info.choose(quality, language);
+    let has_video = |id: &String| info.variants.iter().any(|v| &v.id == id);
+    let has_audio = |id: &String| info.audio.iter().any(|a| &a.id == id);
+    match (&pick.choice.video, &pick.choice.audio) {
+        (Some(v), a) if has_video(v) => MediaChoice {
+            video: Some(v.clone()),
+            audio: match a {
+                Some(a) if has_audio(a) => Some(a.clone()),
+                _ => auto.audio,
+            },
+        },
+        // Only the sound.
+        (None, Some(a)) if has_audio(a) => MediaChoice {
+            video: None,
+            audio: Some(a.clone()),
+        },
+        _ => auto,
+    }
+}
+
+/// Lines for the details: what was chosen.
+fn describe(info: &MediaInfo, choice: &MediaChoice) -> Vec<String> {
+    let mut notes = Vec::new();
+    if let Some(v) = choice
+        .video
+        .as_ref()
+        .and_then(|id| info.variants.iter().find(|v| &v.id == id))
+    {
+        notes.push(format!("Video: {}", v.label()));
+    }
+    if let Some(a) = choice
+        .audio
+        .as_ref()
+        .and_then(|id| info.audio.iter().find(|a| &a.id == id))
+    {
+        notes.push(format!("Sound: {}", a.label()));
+    }
+    if info.live {
+        notes.push("Live stream: recorded until paused".into());
+    }
+    notes
+}
+
+/// Seconds as "1:02:03" or "2:03".
+fn clock(secs: f64) -> String {
+    let s = secs.max(0.0) as u64;
+    if s >= 3600 {
+        format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
+    } else {
+        format!("{}:{:02}", s / 60, s % 60)
+    }
+}
+
 #[cfg(feature = "torrent")]
 fn torrent_options(s: &Settings) -> dm_engine::TorrentOptions {
     dm_engine::TorrentOptions {
@@ -766,8 +1165,11 @@ fn torrent_options(s: &Settings) -> dm_engine::TorrentOptions {
         upnp: s.upnp,
         dht: s.dht,
         interface: s.torrent_interface.clone(),
-        download_limit: s.torrent_down_limit,
+        download_limit: s
+            .torrent_down_limit
+            .or(s.speed_limit.map(|l| l.clamp(1, u32::MAX as u64) as u32)),
         upload_limit: s.torrent_up_limit,
+        proxy: s.proxy.clone().filter(|p| !p.trim().is_empty()),
         ..Default::default()
     }
 }

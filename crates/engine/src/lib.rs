@@ -57,10 +57,10 @@ pub use download::{download, Event, Options, Outcome, Progress, SourceStatus, Su
 pub use error::{Error, Result};
 pub use limit::SpeedLimit;
 pub use media::{
-    download_media, is_stream_type, is_stream_url, media_info, MediaChoice, MediaInfo,
-    MediaOptions, MediaOutcome, MediaProgress, MediaSummary, Quality,
+    download_media, is_stream_type, is_stream_url, media_info, stream_name, MediaChoice, MediaInfo,
+    MediaOptions, MediaOutcome, MediaProgress, MediaStage, MediaSummary, Quality,
 };
-pub use probe::{probe, RemoteFile};
+pub use probe::{probe, sanitize_filename, RemoteFile};
 /// The HTTP client library the engine uses, for callers that need its types.
 pub use reqwest;
 pub use sources::{plan, select_sources, Plan, Rejected, Request, Selection, Target};

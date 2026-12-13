@@ -207,6 +207,67 @@ impl MediaInfo {
     }
 }
 
+/// A file name from the stream's address: "show" from
+/// ".../show/master.m3u8", "lecture-3" from ".../lecture-3.mpd".
+pub fn stream_name(url: &str) -> String {
+    const GENERIC: [&str; 10] = [
+        "master",
+        "index",
+        "playlist",
+        "manifest",
+        "chunklist",
+        "prog_index",
+        "video",
+        "stream",
+        "main",
+        "mpd",
+    ];
+    let path = url.split(['?', '#']).next().unwrap_or(url);
+    let path = path.split_once("://").map_or(path, |(_, p)| p);
+    let segments: Vec<&str> = path.split('/').skip(1).filter(|s| !s.is_empty()).collect();
+    for seg in segments.iter().rev() {
+        let stem = seg.rsplit_once('.').map_or(*seg, |(s, _)| s);
+        let decoded = percent_decode(stem);
+        let clean: String = decoded
+            .chars()
+            .map(|c| {
+                if c.is_alphanumeric() || " -_.()".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let clean = clean.trim_matches(['.', ' ', '_']).to_owned();
+        if !clean.is_empty()
+            && !GENERIC.contains(&clean.to_ascii_lowercase().as_str())
+            && clean.len() <= 120
+        {
+            return clean;
+        }
+    }
+    "video".into()
+}
+
+fn percent_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 3 <= bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+            if let Ok(b) = u8::from_str_radix(hex, 16) {
+                out.push(b);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Does this look like a stream (by its address)?
 pub fn is_stream_url(url: &str) -> bool {
     let path = url
@@ -662,5 +723,16 @@ mod tests {
             Some(StreamKind::Dash)
         );
         assert_eq!(is_stream_type("video/mp4"), None);
+    }
+
+    #[test]
+    fn names_from_addresses() {
+        assert_eq!(
+            stream_name("https://cdn.x/shows/my-show/master.m3u8?t=1"),
+            "my-show"
+        );
+        assert_eq!(stream_name("https://cdn.x/lecture-3.mpd"), "lecture-3");
+        assert_eq!(stream_name("https://cdn.x/a%20b/index.m3u8"), "a b");
+        assert_eq!(stream_name("https://cdn.x/master.m3u8"), "video");
     }
 }

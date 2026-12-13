@@ -4,7 +4,7 @@
 mod common;
 
 use common::{serve, test_data, ServerOptions};
-use dm_manager::{AddRequest, Job, JobId, Manager, Settings, Status};
+use dm_manager::{AddRequest, Job, JobId, Kind, Manager, Schedule, Settings, Status};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -96,7 +96,8 @@ async fn queue_runs_a_limited_number_at_once() {
         max_active: 1,
         connections: Some(2),
         ..m.settings()
-    });
+    })
+    .unwrap();
     let first = add(&m, &a.url);
     let second = add(&m, &b.url);
     wait_for(&m, first, 10, |j| j.status == Status::Downloading).await;
@@ -199,7 +200,8 @@ async fn failures_are_reported_and_can_be_retried() {
     m.set_settings(Settings {
         timeout_secs: 2,
         ..m.settings()
-    });
+    })
+    .unwrap();
     let url = format!("http://127.0.0.1:{port}/x.bin");
     let id = add(&m, &url);
     let job = wait_for(&m, id, 30, |j| j.status == Status::Failed).await;
@@ -226,7 +228,8 @@ async fn failures_are_reported_and_can_be_retried() {
     m.set_settings(Settings {
         max_active: 1,
         ..m.settings()
-    });
+    })
+    .unwrap();
     let blocker = add(&m, &format!("http://{}/h.bin", hang.local_addr().unwrap()));
     assert_eq!(m.job(blocker).unwrap().status, Status::Starting);
     m.resume(id);
@@ -291,4 +294,225 @@ async fn sends_the_browsers_cookies_and_forgets_them_when_done() {
         let meta = std::fs::metadata(work.join("data").join("downloads.json")).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
     }
+}
+
+/// A schedule that allows nothing: no day is chosen.
+fn closed() -> Schedule {
+    Schedule {
+        enabled: true,
+        days: [false; 7],
+        ..Schedule::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_schedule_holds_the_queue() {
+    let work = temp_dir("schedule");
+    let data = Arc::new(test_data(400_000, 7));
+    let server = serve(data.clone(), ServerOptions::default()).await;
+    let m = open(&work);
+    m.set_settings(Settings {
+        schedule: closed(),
+        ..m.settings()
+    })
+    .unwrap();
+    let mut done = m.queue_done();
+    let id = add(&m, &server.url);
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(m.job(id).unwrap().status, Status::Queued);
+
+    // Started by hand, it runs anyway.
+    m.start_now(id);
+    wait_for(&m, id, 30, completed).await;
+    tokio::time::timeout(Duration::from_secs(5), done.changed())
+        .await
+        .expect("the queue ran out")
+        .unwrap();
+
+    // Others wait until the schedule allows them.
+    let second = serve(data.clone(), ServerOptions::default()).await;
+    let id = add(&m, &second.url);
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(m.job(id).unwrap().status, Status::Queued);
+    m.set_settings(Settings {
+        schedule: Schedule::default(),
+        ..m.settings()
+    })
+    .unwrap();
+    let job = wait_for(&m, id, 30, completed).await;
+    assert_eq!(std::fs::read(job.path.unwrap()).unwrap(), *data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_schedule_ending_sends_downloads_back_to_the_queue() {
+    let work = temp_dir("schedule-end");
+    let data = Arc::new(test_data(3_000_000, 8));
+    let server = serve(
+        data.clone(),
+        ServerOptions {
+            rate: Some(500_000),
+            ..Default::default()
+        },
+    )
+    .await;
+    let m = open(&work);
+    let id = add(&m, &server.url);
+    wait_for(&m, id, 10, |j| j.downloaded > 300_000).await;
+    m.set_settings(Settings {
+        schedule: closed(),
+        ..m.settings()
+    })
+    .unwrap();
+    let job = wait_for(&m, id, 10, |j| !j.status.is_running()).await;
+    assert_eq!(job.status, Status::Queued);
+    assert!(job.downloaded < 3_000_000);
+    m.set_settings(Settings {
+        schedule: Schedule::default(),
+        ..m.settings()
+    })
+    .unwrap();
+    let job = wait_for(&m, id, 60, completed).await;
+    assert_eq!(std::fs::read(job.path.unwrap()).unwrap(), *data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_speed_limit_for_all_downloads() {
+    let work = temp_dir("limit");
+    let data = Arc::new(test_data(600_000, 9));
+    let a = serve(data.clone(), ServerOptions::default()).await;
+    let b = serve(data.clone(), ServerOptions::default()).await;
+    let m = open(&work);
+    m.set_settings(Settings {
+        speed_limit: Some(400_000),
+        ..m.settings()
+    })
+    .unwrap();
+    let started = std::time::Instant::now();
+    let (x, y) = (add(&m, &a.url), add(&m, &b.url));
+    wait_for(&m, x, 30, completed).await;
+    wait_for(&m, y, 30, completed).await;
+    // 1.2 MB at 400 kB/s, less the first burst.
+    let secs = started.elapsed().as_secs_f64();
+    assert!(secs > 2.3, "too fast: {secs:.1}s");
+
+    // Lifting it takes effect at once.
+    m.set_settings(Settings {
+        speed_limit: None,
+        ..m.settings()
+    })
+    .unwrap();
+    let c = serve(Arc::new(test_data(2_000_000, 10)), ServerOptions::default()).await;
+    let started = std::time::Instant::now();
+    let z = add(&m, &c.url);
+    wait_for(&m, z, 30, completed).await;
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refuses_a_proxy_it_cannot_use() {
+    let work = temp_dir("proxy");
+    let m = open(&work);
+    let err = m
+        .set_settings(Settings {
+            proxy: Some("ftp://proxy.example:21".into()),
+            ..m.settings()
+        })
+        .unwrap_err();
+    assert!(err.contains("proxy"), "{err}");
+    assert_eq!(m.settings().proxy, None);
+}
+
+/// A server for a small HLS stream: a playlist and three parts of a
+/// transport stream.
+async fn serve_stream(parts: Vec<Vec<u8>>) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let mut playlist = String::from("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:4\n");
+    for i in 0..parts.len() {
+        playlist.push_str(&format!("#EXTINF:4.0,\npart{i}.ts\n"));
+    }
+    playlist.push_str("#EXT-X-ENDLIST\n");
+    let parts = Arc::new(parts);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let (parts, playlist) = (parts.clone(), playlist.clone());
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 8192];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_owned();
+                let (kind, body) = if path == "/show/master.m3u8" {
+                    ("application/vnd.apple.mpegurl", playlist.into_bytes())
+                } else if let Some(i) = path
+                    .strip_prefix("/show/part")
+                    .and_then(|p| p.strip_suffix(".ts"))
+                    .and_then(|i| i.parse::<usize>().ok())
+                    .filter(|i| *i < parts.len())
+                {
+                    ("video/mp2t", parts[i].clone())
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {kind}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = sock.write_all(head.as_bytes()).await;
+                let _ = sock.write_all(&body).await;
+            });
+        }
+    });
+    format!("{base}/show/master.m3u8")
+}
+
+/// Bytes that look like a transport stream: a sync byte every 188.
+fn ts_part(seed: u8) -> Vec<u8> {
+    (0..188 * 50)
+        .map(|i| if i % 188 == 0 { 0x47 } else { (i as u8) ^ seed })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_a_video_stream() {
+    let work = temp_dir("stream");
+    let parts: Vec<Vec<u8>> = (1..=3).map(ts_part).collect();
+    let url = serve_stream(parts.clone()).await;
+    let m = open(&work);
+    // No ffmpeg: the stream is kept as it comes.
+    m.set_settings(Settings {
+        ffmpeg: Some(work.join("no-ffmpeg")),
+        ..m.settings()
+    })
+    .unwrap();
+    let id = add(&m, &url);
+    assert_eq!(m.job(id).unwrap().kind, Kind::Media);
+    assert_eq!(m.job(id).unwrap().name.as_deref(), Some("show"));
+    let job = wait_for(&m, id, 30, completed).await;
+    let path = work.join("downloads").join("show.ts");
+    assert_eq!(job.path.as_deref(), Some(path.as_path()));
+    assert_eq!(job.name.as_deref(), Some("show.ts"));
+    assert_eq!(std::fs::read(&path).unwrap(), parts.concat());
+    assert_eq!(job.downloaded, parts.concat().len() as u64);
+
+    // A name of its own, made safe for a file.
+    let id = m
+        .add(AddRequest {
+            sources: vec![url.clone()],
+            name: Some("Live: AC/DC".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    let job = wait_for(&m, id, 30, completed).await;
+    assert_eq!(job.name.as_deref(), Some("Live AC-DC.ts"));
+
+    // Removing it with its files leaves nothing behind.
+    m.remove(id, true);
+    assert!(!work.join("downloads").join("Live AC-DC.ts").exists());
 }
