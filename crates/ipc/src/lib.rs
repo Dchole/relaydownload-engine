@@ -68,6 +68,37 @@ pub struct AddLinks {
     /// instead of adding right away.
     #[serde(default, skip_serializing_if = "is_false")]
     pub ask: bool,
+    /// The page the links came from, sent as `Referer`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referrer: Option<String>,
+    /// The browser's `User-Agent`, for servers that check it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_agent: Option<String>,
+    /// The browser's cookies for the links, so downloads that need a
+    /// sign-in work. Each is sent only to the hosts its domain allows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cookies: Vec<Cookie>,
+}
+
+/// A cookie as the browser holds it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Cookie {
+    pub name: String,
+    pub value: String,
+    /// `example.com`, or `.example.com` for one shared with subdomains.
+    pub domain: String,
+    /// Sent only to `domain` itself, not its subdomains.
+    #[serde(default)]
+    pub host_only: bool,
+    #[serde(default = "root_path")]
+    pub path: String,
+    /// Sent only over HTTPS.
+    #[serde(default)]
+    pub secure: bool,
+}
+
+fn root_path() -> String {
+    "/".into()
 }
 
 fn is_false(b: &bool) -> bool {
@@ -137,6 +168,15 @@ pub enum Endpoint {
     Pipe(String),
     /// A socket file (Unix).
     Socket(PathBuf),
+}
+
+/// The app's data folder: `DM_DATA_DIR`, or `DownloadManager` in the
+/// system's data folder.
+pub fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("DM_DATA_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| dirs::data_dir().map(|d| d.join("DownloadManager")))
 }
 
 impl Endpoint {

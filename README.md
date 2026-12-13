@@ -34,6 +34,7 @@ and is used to try ideas quickly; features are ported to Rust one at a time, eac
 | Download queue: a limit on downloads at once, list kept between runs | — | ✓ |
 | Desktop app (Windows, macOS, Linux), light and dark themes, system tray | — | ✓ |
 | Runs in the background, starts at sign-in, local control API for other programs | — | ✓ |
+| Browser extension (Chrome, Edge, Firefox): catches downloads, keeps your sign-in | — | ✓ |
 
 ## The desktop app
 
@@ -113,7 +114,7 @@ dm-app --quit              # quit the running app; downloads resume on the next 
 #### The local API
 
 While it runs, the app listens for other programs on this computer, such as the browser
-extension to come. It's a named pipe on Windows (`\\.\pipe\DownloadManager-<user>-<id>`,
+extension. It's a named pipe on Windows (`\\.\pipe\DownloadManager-<user>-<id>`,
 open only to the same user) and a Unix socket at `dm.sock` in the data folder on macOS and
 Linux (readable only by its owner). Each request is one line of JSON, and so is each answer:
 
@@ -132,7 +133,7 @@ Linux (readable only by its owner). Each request is one line of JSON, and so is 
 |---|---|
 | `{"cmd":"ping"}` | Answers with the app's version and process id |
 | `{"cmd":"show"}` | Brings the window to the front |
-| `{"cmd":"add","sources":[…]}` | Adds a download; several sources are mirrors of one file. Optional: `dir`, `paused`, and `ask: true` to show the add dialog instead |
+| `{"cmd":"add","sources":[…]}` | Adds a download; several sources are mirrors of one file. Optional: `dir`, `paused`, `ask: true` to show the add dialog instead, and what a browser would send: `referrer`, `user_agent`, and `cookies` (each `{name, value, domain, host_only, path, secure}`) |
 | `{"cmd":"list"}` | Lists downloads, newest first: `id`, `name`, `status`, `size`, `downloaded`, `speed`, `path`, `error` |
 | `{"cmd":"pause","id":N}`, `{"cmd":"resume","id":N}` | Pauses or resumes a download |
 | `{"cmd":"remove","id":N,"delete_files":false}` | Removes a download, and its files if asked |
@@ -143,6 +144,52 @@ The `dm-ipc` crate has the protocol and a client; its `dmctl` example sends one 
 ```bash
 cargo run -p dm-ipc --example dmctl -- '{"cmd":"list"}'
 ```
+
+## The browser extension
+
+`extension/` is an extension for Chrome, Edge, Brave, Vivaldi and other Chromium browsers,
+and Firefox (128 or later). It sends downloads to the app:
+
+- **Downloads are caught** as the browser starts them, and handed to the app with the
+  site's cookies, the page they came from and the browser's user agent, so files behind a
+  sign-in, or that check where you came from, download just as in the browser. By default
+  the app's add dialog opens, to choose where to save; **Ask before downloading** off starts
+  them right away.
+- The browser keeps: files under 1 MB (when the site gives the size; adjustable), downloads
+  from a form (POST), `blob:` and `data:` links, downloads from private windows, other
+  extensions' downloads, and sites you turn off (from the toolbar button, for the site you're
+  on, or in the settings).
+- If the app can't take a download (it isn't installed, say), the browser carries on with it
+  and the toolbar button shows a red **!**; its popup says what happened.
+- **Download with Download Manager** is in the right-click menu of links, pictures, videos and
+  audio.
+
+![The extension's popup](docs/extension-popup.png)
+
+**Installing it, until it's in the browsers' stores:** in Chrome or Edge, open
+`chrome://extensions` (or `edge://extensions`), turn on **Developer mode**, choose **Load
+unpacked** and pick the `extension` folder. In Firefox, open `about:debugging`, **This
+Firefox**, **Load Temporary Add-on…** and pick `extension/manifest.json` (Firefox forgets it on
+restart until the extension is signed by Mozilla).
+
+**How it reaches the app.** Browsers let an extension talk to a desktop program only through
+a *native messaging host*: a program the browser starts, which reads and writes messages on
+its standard input and output. `dm-native-host` is that program. It's built next to `dm-app`
+(`cargo build --release -p dm-app -p dm-native-host`), and it passes the extension's messages
+to the local API, starting the app in the background if it isn't running. It accepts only
+`ping`, `show` and `add` from the browser.
+
+Browsers find the host through a manifest file, which the app writes each time it starts:
+in each Chromium browser's and Firefox's folder on Linux and macOS (for the browsers that are
+installed), and on Windows in the data folder, named in the registry under
+`HKEY_CURRENT_USER\Software\Google\Chrome`, `…\Microsoft\Edge`, `…\Chromium` and
+`…\Mozilla` (`NativeMessagingHosts\app.downloadmanager`). `dm-native-host --install` does the
+same by hand; `--uninstall` removes it all.
+
+**Privacy.** Cookies go only to the app on this computer, and the app sends each one only to
+the sites its domain allows, as the browser does: never to a mirror or a redirect on another
+site. They're kept in the download list until the download is complete, then dropped; the list
+can be read only by you. Downloads from private windows are never caught.
 
 ## Building and using the Rust engine
 
@@ -303,6 +350,9 @@ torrent job from a magnet link.
 The local API's tests send requests from many clients at once, check that bad and oversized
 requests get an error, and on macOS and Linux that the socket is private and that one left
 behind by a crash is replaced.
+The browser tests check that cookies, the referrer and the user agent are sent with every
+request to a server that refuses without them, that a cookie isn't sent to another site
+after a redirect, and that the download list drops cookies once a download is complete.
 The BitTorrent tests seed files from a local librqbit session and check downloads from a
 `.torrent` file and from a magnet link, choosing files, pause and resume, and refusing a torrent
 whose file names Windows can't store.
@@ -330,8 +380,10 @@ will be measured properly once there is a test server fast enough to show them.
 crates/engine/   the download engine (library), with its tests in crates/engine/tests/
 crates/manager/  the download list and queue that front ends share
 crates/ipc/      the local API: protocol, server and client (examples/dmctl.rs)
+crates/native-host/  dm-native-host, which connects the browser extension to the app
 crates/app/      the desktop app (Slint): ui/ holds the .slint files and icons
 crates/cli/      the `dm` command-line program
+extension/       the browser extension (Chrome, Edge, Firefox; Manifest V3)
 docs/            screenshots
 vendor/          a patched dependency (librqbit's UDP tracker client, for machines without IPv6)
 prototype/       Python prototype, its test server and Metalink tool (see prototype/README.md)
@@ -339,7 +391,7 @@ prototype/       Python prototype, its test server and Metalink tool (see protot
 
 ## Roadmap
 
-1. A browser extension that hands downloads to the app through the local API.
-2. A Windows installer, and notifications from the system when downloads finish.
-3. Video from web pages (HLS/DASH streams and site extractors), scheduling, and a speed limit
+1. A Windows installer (which also registers the extension's helper), notifications from
+   the system when downloads finish, and the extension in the Chrome, Edge and Firefox stores.
+2. Video from web pages (HLS/DASH streams and site extractors), scheduling, and a speed limit
    for web downloads.

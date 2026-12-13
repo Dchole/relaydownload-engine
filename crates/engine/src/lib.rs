@@ -22,8 +22,11 @@
 //!   downloading, and kept under any limit it signals with HTTP 429/503.
 //! - **BitTorrent** (feature `torrent`): magnet links and `.torrent` files
 //!   through librqbit ([`download_torrent`]).
+//! - **Browser downloads**: the browser's cookies, referrer and user agent
+//!   ([`build_browser_client`]), each cookie sent only where its site allows.
 //! - **Fallback** to a single stream when the server has no `Range` support.
 
+mod browser;
 mod detect;
 mod download;
 mod error;
@@ -38,6 +41,7 @@ mod torrent;
 mod tuning;
 mod verify;
 
+pub use browser::{build_browser_client, BrowserContext, Cookie};
 pub use detect::is_torrent;
 pub use download::{download, Event, Options, Outcome, Progress, SourceStatus, Summary};
 pub use error::{Error, Result};
@@ -54,17 +58,24 @@ pub use verify::{Algorithm, Checksum, Checksums, Hasher, Pieces};
 
 use std::time::Duration;
 
+/// The `User-Agent` the engine sends, unless the browser's is given.
+pub const USER_AGENT: &str = concat!("dm/", env!("CARGO_PKG_VERSION"));
+
 /// An HTTP client set up for downloading: keep-alive pool, HTTP/2 when the
 /// server offers it, the system's trusted certificates and proxy settings.
 pub fn build_client(connect_timeout: Duration) -> Result<reqwest::Client> {
     // reqwest is built without a bundled crypto backend; install the one this
     // build was compiled with. Ignore the error if one is already installed.
     let _ = crypto_provider().install_default();
-    Ok(reqwest::Client::builder()
-        .user_agent(concat!("dm/", env!("CARGO_PKG_VERSION")))
+    Ok(client_builder(connect_timeout)
+        .user_agent(USER_AGENT)
+        .build()?)
+}
+
+fn client_builder(connect_timeout: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
         .connect_timeout(connect_timeout)
         .pool_max_idle_per_host(64)
-        .build()?)
 }
 
 /// aws-lc: post-quantum hybrid key exchange (X25519MLKEM768) preferred.

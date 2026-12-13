@@ -73,13 +73,17 @@ pub async fn select_sources(
     .await;
     let mut rejected = Vec::new();
     let mut infos = Vec::new();
+    let mut first_error = None;
     for (url, result) in candidates.iter().zip(probes) {
         match result {
             Ok(info) => infos.push((url.clone(), info)),
-            Err(e) => rejected.push(Rejected {
-                url: url.clone(),
-                reason: format!("unreachable ({})", short_error(&e)),
-            }),
+            Err(e) => {
+                rejected.push(Rejected {
+                    url: url.clone(),
+                    reason: format!("unreachable ({})", short_error(&e)),
+                });
+                first_error.get_or_insert(e);
+            }
         }
     }
     let size_ok = |i: &RemoteFile| expected_size.is_none() || i.size == expected_size;
@@ -89,7 +93,11 @@ pub async fn select_sources(
         .or_else(|| infos.iter().position(|(_, i)| size_ok(i)));
     let Some(r) = reference else {
         return Err(Error::NoSources(match (expected_size, infos.is_empty()) {
-            (_, true) => "no source could be reached".into(),
+            (_, true) => match first_error {
+                Some(e) if candidates.len() == 1 => unreachable(&e),
+                Some(e) => format!("no source could be reached; the first: {}", unreachable(&e)),
+                None => "no source could be reached".into(),
+            },
             (Some(size), false) => format!("no source serves a file of {size} bytes"),
             (None, false) => "no usable source".into(),
         }));
@@ -168,6 +176,26 @@ pub async fn select_sources(
 }
 
 /// An error without the URL (already shown) and without nested detail.
+/// Why a source can't be used, for someone who isn't an HTTP expert.
+fn unreachable(e: &Error) -> String {
+    let status = match e {
+        Error::Http(h) => h.status().map(|s| s.as_u16()),
+        Error::Status(s) => Some(*s),
+        _ => None,
+    };
+    match status {
+        Some(s @ (401 | 403)) => format!(
+            "the server refused access (HTTP {s}); the link may need a sign-in, \
+             or may have expired"
+        ),
+        Some(404 | 410) => "the server has no file at this link (HTTP 404)".into(),
+        _ => match e {
+            Error::Http(_) => format!("the server couldn't be reached ({})", short_error(e)),
+            other => other.to_string(),
+        },
+    }
+}
+
 fn short_error(e: &Error) -> String {
     match e {
         Error::Http(h) if h.is_connect() => "can't connect".into(),

@@ -55,6 +55,12 @@ pub fn save(dir: &Path, jobs: &str, settings: &Settings) {
 
 fn write(dir: &Path, name: &str, text: &str) -> std::io::Result<()> {
     let tmp = dir.join(format!("{name}.tmp"));
-    std::fs::write(&tmp, text)?;
+    let _ = std::fs::remove_file(&tmp);
+    let mut file = std::fs::OpenOptions::new();
+    file.write(true).create_new(true);
+    // The list can hold cookies from the browser: only the user may read it.
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut file, 0o600);
+    std::io::Write::write_all(&mut file.open(&tmp)?, text.as_bytes())?;
     std::fs::rename(&tmp, dir.join(name))
 }

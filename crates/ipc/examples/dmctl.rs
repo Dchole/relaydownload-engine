@@ -8,7 +8,6 @@
 //! The data folder is the app's default, or `DM_DATA_DIR`.
 
 use dm_ipc::{Client, Endpoint, Request};
-use std::path::PathBuf;
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
@@ -23,10 +22,7 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let data_dir = std::env::var_os("DM_DATA_DIR")
-        .map(PathBuf::from)
-        .or_else(|| dirs::data_dir().map(|d| d.join("DownloadManager")))
-        .expect("a data folder");
+    let data_dir = dm_ipc::data_dir().expect("a data folder");
     let endpoint = Endpoint::for_data_dir(&data_dir);
     let mut client = match Client::connect(&endpoint).await {
         Ok(c) => c,

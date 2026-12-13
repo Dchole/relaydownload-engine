@@ -234,3 +234,61 @@ async fn failures_are_reported_and_can_be_retried() {
     assert_eq!(job.status, Status::Queued);
     assert_eq!(job.error, None);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sends_the_browsers_cookies_and_forgets_them_when_done() {
+    use dm_manager::{BrowserContext, Cookie};
+    let work = temp_dir("browser");
+    let data = Arc::new(test_data(1_500_000, 7));
+    let opts = ServerOptions {
+        require: vec![
+            "cookie: sid=secret-session".into(),
+            "referer: http://127.0.0.1/page".into(),
+        ],
+        ..Default::default()
+    };
+    let server = serve(data.clone(), opts).await;
+    let m = open(&work);
+
+    // Without the browser's cookies the server refuses.
+    let plain = add(&m, &server.url);
+    let job = wait_for(&m, plain, 30, |j| j.status == Status::Failed).await;
+    let error = job.error.unwrap();
+    assert!(error.contains("refused access (HTTP 403)"), "{error}");
+    m.remove(plain, false);
+
+    let id = m
+        .add(AddRequest {
+            sources: vec![server.url.clone()],
+            browser: Some(BrowserContext {
+                referrer: Some("http://127.0.0.1/page".into()),
+                user_agent: None,
+                cookies: vec![Cookie {
+                    name: "sid".into(),
+                    value: "secret-session".into(),
+                    domain: "127.0.0.1".into(),
+                    host_only: true,
+                    path: "/".into(),
+                    secure: false,
+                }],
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let job = wait_for(&m, id, 30, completed).await;
+    assert_eq!(std::fs::read(job.path.unwrap()).unwrap(), *data);
+
+    m.shutdown(Duration::from_secs(5)).await;
+    let saved = std::fs::read_to_string(work.join("data").join("downloads.json")).unwrap();
+    assert!(saved.contains("http://127.0.0.1/page"));
+    assert!(
+        !saved.contains("secret-session"),
+        "cookies kept after completion"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(work.join("data").join("downloads.json")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    }
+}

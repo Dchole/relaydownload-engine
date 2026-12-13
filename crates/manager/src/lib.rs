@@ -14,7 +14,8 @@ mod meter;
 mod settings;
 mod store;
 
-pub use dm_engine::{is_torrent, SourceStatus};
+pub use dm_engine::reqwest::Url;
+pub use dm_engine::{is_torrent, BrowserContext, Cookie, SourceStatus};
 #[cfg(feature = "torrent")]
 pub use dm_engine::{TorrentFile, TorrentInfo};
 pub use job::{AddRequest, Job, JobId, Kind, Live, Status};
@@ -235,6 +236,7 @@ impl Manager {
                 name: guess_name(kind, &sources[0]),
                 sources,
                 checksum,
+                browser: req.browser.filter(|b| kind == Kind::Http && !b.is_empty()),
                 dir,
                 path: None,
                 files: Vec::new(),
@@ -503,6 +505,9 @@ impl Manager {
                     Ended::Completed => {
                         j.status = Status::Completed;
                         j.finished = Some(now_secs());
+                        if let Some(b) = &mut j.browser {
+                            b.cookies.clear();
+                        }
                         if let Some(t) = j.total {
                             j.downloaded = t;
                         }
@@ -651,8 +656,17 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
         discover: settings.discover_mirrors,
         timeout,
     };
+    // A download from the browser gets a client of its own, with the
+    // browser's cookies; the others share one.
+    let client = match &job.browser {
+        Some(b) => match dm_engine::build_browser_client(timeout, b) {
+            Ok(c) => c,
+            Err(e) => return Ended::Failed(e.to_string()),
+        },
+        None => m.inner.client.clone(),
+    };
     let plan = tokio::select! {
-        r = plan(&m.inner.client, &request) => match r {
+        r = plan(&client, &request) => match r {
             Ok(p) => p,
             Err(e) => return Ended::Failed(e.to_string()),
         },
@@ -704,7 +718,7 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
     };
     let (tx, rx) = watch::channel(Progress::default());
     let mut task = {
-        let (client, target, cancel) = (m.inner.client.clone(), plan.target, cancel.clone());
+        let (target, cancel) = (plan.target, cancel.clone());
         let path = path.clone();
         m.inner
             .rt

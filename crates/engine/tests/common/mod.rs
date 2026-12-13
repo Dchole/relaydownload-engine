@@ -38,6 +38,11 @@ pub struct ServerOptions {
     pub digest: bool,
     /// Answer 503 while this many responses are already being sent.
     pub max_conns: Option<usize>,
+    /// Answer 403 unless the request head has all of these lines
+    /// (lowercase, like `cookie: sid=abc`).
+    pub require: Vec<String>,
+    /// Answer every request with a redirect to this URL.
+    pub redirect: Option<String>,
 }
 
 #[derive(Default)]
@@ -47,6 +52,8 @@ pub struct Stats {
     pub corrupted: AtomicUsize,
     /// Requests refused with 503 because of `max_conns`.
     pub refused: AtomicUsize,
+    /// Requests that carried a `Cookie` header.
+    pub with_cookie: AtomicUsize,
     sending: AtomicUsize,
     failed: AtomicUsize,
 }
@@ -103,6 +110,28 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
         let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
         buf.drain(..head_end);
         let request_no = stats.requests.fetch_add(1, Ordering::SeqCst);
+        if head.lines().any(|l| l.starts_with("cookie:")) {
+            stats.with_cookie.fetch_add(1, Ordering::SeqCst);
+        }
+        let reply = if let Some(to) = &opts.redirect {
+            Some(format!(
+                "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n"
+            ))
+        } else if !opts
+            .require
+            .iter()
+            .all(|r| head.lines().any(|l| l.trim() == r))
+        {
+            Some("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_owned())
+        } else {
+            None
+        };
+        if let Some(reply) = reply {
+            if sock.write_all(reply.as_bytes()).await.is_err() {
+                return;
+            }
+            continue;
+        }
 
         let size = if request_no == 0 {
             data.len() - opts.probe_shorter_by

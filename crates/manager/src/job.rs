@@ -1,6 +1,6 @@
 //! What the manager keeps about each download.
 
-use dm_engine::SourceStatus;
+use dm_engine::{BrowserContext, SourceStatus};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -51,6 +51,10 @@ pub struct Job {
     /// Expected hash of the file, `ALGO=HEX`.
     #[serde(default)]
     pub checksum: Option<String>,
+    /// Cookies, referrer and user agent from the browser that handed the
+    /// download over. The cookies are dropped once it's complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser: Option<BrowserContext>,
     /// Folder it goes into.
     pub dir: PathBuf,
     /// Display name, once known.
@@ -140,4 +144,6 @@ pub struct AddRequest {
     pub torrent_files: Option<Vec<usize>>,
     /// Add it paused instead of queued.
     pub paused: bool,
+    /// Cookies, referrer and user agent to send (web downloads only).
+    pub browser: Option<BrowserContext>,
 }
