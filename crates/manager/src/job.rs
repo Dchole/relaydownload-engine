@@ -28,6 +28,10 @@ pub struct MediaPick {
     pub quality: Option<String>,
     /// Sound language to prefer, such as "en"; `None` for the setting.
     pub language: Option<String>,
+    /// A video on a site's page, fetched through yt-dlp
+    /// ([`relay_engine::StreamKind::Site`]), not a playlist or manifest.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub site: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -271,7 +275,7 @@ pub struct AddRequest {
     /// streams detected otherwise, and for choosing the quality.
     pub media: Option<MediaPick>,
     /// A picture standing for the download, such as the cover of the page
-    /// it came from or a video's poster (a web address).
+    /// it came from, a video's poster (a web address) or a still from it (`data:`).
     pub image: Option<String>,
 }
 

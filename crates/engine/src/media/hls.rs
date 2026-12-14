@@ -53,6 +53,7 @@ pub fn parse_master(text: &str, base: &Url) -> Result<Master, String> {
                     bandwidth: 0,
                     codecs: None,
                     default: a.get("DEFAULT").is_some_and(|d| d == "YES"),
+                    size: None,
                 },
                 uri,
             ));
@@ -80,6 +81,8 @@ pub fn parse_master(text: &str, base: &Url) -> Result<Master, String> {
                         codecs: a.get("CODECS").cloned(),
                         frame_rate: a.get("FRAME-RATE").and_then(|f| f.parse().ok()),
                         audio_group: a.get("AUDIO").cloned(),
+                        has_audio: false,
+                        size: None,
                     },
                     url,
                 ));

@@ -66,6 +66,10 @@ pub struct Settings {
     /// ffmpeg, for joining what can't be joined natively; `None` looks
     /// beside the program, then on the `PATH`.
     pub ffmpeg: Option<PathBuf>,
+    /// yt-dlp, for videos on sites' pages; `None` uses the copy Relay
+    /// fetched, then looks beside the program and on the `PATH`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ytdlp: Option<PathBuf>,
 }
 
 impl Settings {
@@ -110,6 +114,7 @@ impl Default for Settings {
             video_quality: "best".into(),
             audio_language: None,
             ffmpeg: None,
+            ytdlp: None,
         }
     }
 }

@@ -79,20 +79,43 @@ struct Args {
     color: clap::ColorChoice,
 
     /// List a video stream's qualities and audio tracks, and exit.
-    #[arg(long, help_heading = "Video streams (HLS, DASH)")]
+    #[arg(long, help_heading = "Video streams and sites (HLS, DASH, yt-dlp)")]
     list_formats: bool,
     /// Quality: best (the default), worst, or the best up to a height, e.g. 720p.
-    #[arg(long, value_name = "Q", help_heading = "Video streams (HLS, DASH)")]
+    #[arg(
+        long,
+        value_name = "Q",
+        help_heading = "Video streams and sites (HLS, DASH, yt-dlp)"
+    )]
     quality: Option<relay_engine::Quality>,
     /// Exactly this quality, by the id --list-formats shows (VIDEO+AUDIO for both).
-    #[arg(long, value_name = "ID", help_heading = "Video streams (HLS, DASH)")]
+    #[arg(
+        long,
+        value_name = "ID",
+        help_heading = "Video streams and sites (HLS, DASH, yt-dlp)"
+    )]
     format: Option<String>,
     /// Preferred audio language, e.g. en or de.
-    #[arg(long, value_name = "LANG", help_heading = "Video streams (HLS, DASH)")]
+    #[arg(
+        long,
+        value_name = "LANG",
+        help_heading = "Video streams and sites (HLS, DASH, yt-dlp)"
+    )]
     audio_lang: Option<String>,
     /// ffmpeg to join what can't be joined natively (default: found on PATH).
-    #[arg(long, value_name = "PATH", help_heading = "Video streams (HLS, DASH)")]
+    #[arg(
+        long,
+        value_name = "PATH",
+        help_heading = "Video streams and sites (HLS, DASH, yt-dlp)"
+    )]
     ffmpeg: Option<PathBuf>,
+    /// yt-dlp, for videos on sites' pages such as YouTube (default: found on PATH).
+    #[arg(
+        long,
+        value_name = "PATH",
+        help_heading = "Video streams and sites (HLS, DASH, yt-dlp)"
+    )]
+    ytdlp: Option<PathBuf>,
 
     /// List the torrent's files and exit.
     #[arg(long, help_heading = "BitTorrent")]
@@ -192,11 +215,19 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     if args.list_files || args.files.is_some() {
         anyhow::bail!("--list-files and --files are for torrents");
     }
-    let stream = args.urls.len() == 1 && relay_engine::is_stream_url(&args.urls[0]);
-    if !stream && (args.list_formats || args.quality.is_some() || args.format.is_some()) {
-        anyhow::bail!(
-            "--list-formats, --quality and --format are for video streams (.m3u8 or .mpd links)"
-        );
+    let one = args.urls.len() == 1;
+    let stream = one && relay_engine::is_stream_url(&args.urls[0]);
+    // A video on a site's page: a site known for them, or asked for with
+    // the video options.
+    let site = one
+        && !stream
+        && (relay_engine::unsupported_site(&args.urls[0]).is_some()
+            || args.list_formats
+            || args.quality.is_some()
+            || args.format.is_some()
+            || args.audio_lang.is_some());
+    if !one && (args.list_formats || args.quality.is_some() || args.format.is_some()) {
+        anyhow::bail!("--list-formats, --quality and --format take one video link");
     }
     let timeout = Duration::from_secs(args.timeout);
     if let Some(p) = &args.proxy {
@@ -219,8 +250,8 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
         }
         None => args.urls.clone(),
     };
-    if stream {
-        return media::run(&args, client, &urls[0]).await;
+    if stream || site {
+        return media::run(&args, client, &urls[0], site).await;
     }
     let quiet = args.quiet;
 

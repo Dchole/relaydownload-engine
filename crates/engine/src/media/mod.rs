@@ -12,12 +12,17 @@ mod fetch;
 mod hls;
 mod mp4;
 mod output;
+mod site;
 
 pub use fetch::{
     download_media, MediaOptions, MediaOutcome, MediaProgress, MediaStage, MediaSummary,
 };
 pub use output::find_ffmpeg;
 pub use output::Joined;
+pub use site::{
+    download_site, find_ytdlp, get_ytdlp, site_info, update_ytdlp, ytdlp_version, SiteOptions,
+    YTDLP,
+};
 
 use crate::error::{Error, Result};
 use reqwest::{Client, Url};
@@ -27,6 +32,8 @@ use serde::{Deserialize, Serialize};
 pub enum StreamKind {
     Hls,
     Dash,
+    /// A video on a site's page (YouTube and the like), through yt-dlp.
+    Site,
 }
 
 /// What a stream offers.
@@ -44,6 +51,15 @@ pub struct MediaInfo {
     pub audio: Vec<AudioTrack>,
     /// Protected with DRM: it can't be downloaded.
     pub protected: bool,
+    /// The video's title, when the site gives one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// A picture for it (the site's thumbnail).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// The site's name ("YouTube").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -57,6 +73,12 @@ pub struct Variant {
     pub frame_rate: Option<f64>,
     /// HLS: the group of audio tracks that goes with it.
     pub audio_group: Option<String>,
+    /// Has its own sound, so no audio track goes with it.
+    #[serde(default)]
+    pub has_audio: bool,
+    /// Bytes, when the site says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 impl Variant {
@@ -70,7 +92,9 @@ impl Variant {
                 None => format!("{h}p"),
             });
         }
-        if self.bandwidth > 0 {
+        if let Some(size) = self.size {
+            parts.push(bytes(size));
+        } else if self.bandwidth > 0 {
             parts.push(bitrate(self.bandwidth));
         }
         if parts.is_empty() {
@@ -89,6 +113,9 @@ pub struct AudioTrack {
     pub bandwidth: u64,
     pub codecs: Option<String>,
     pub default: bool,
+    /// Bytes, when the site says.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 impl AudioTrack {
@@ -101,13 +128,31 @@ impl AudioTrack {
             (None, Some(l)) => parts.push(l.clone()),
             (None, None) => {}
         }
-        if self.bandwidth > 0 {
+        if let Some(size) = self.size {
+            parts.push(bytes(size));
+        } else if self.bandwidth > 0 {
             parts.push(bitrate(self.bandwidth));
         }
         if parts.is_empty() {
             parts.push(self.id.clone());
         }
         parts.join(" · ")
+    }
+}
+
+/// "245 MB", "1.2 GB".
+fn bytes(n: u64) -> String {
+    const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
+    let mut v = n as f64 / 1000.0;
+    let mut unit = 0;
+    while v >= 1000.0 && unit < UNITS.len() - 1 {
+        v /= 1000.0;
+        unit += 1;
+    }
+    if v >= 100.0 || unit == 0 {
+        format!("{} {}", v.round(), UNITS[unit])
+    } else {
+        format!("{v:.1} {}", UNITS[unit])
     }
 }
 
@@ -165,10 +210,11 @@ impl MediaInfo {
                 .or(self.variants.last()),
         };
         let group = video.and_then(|v| v.audio_group.clone());
+        let own_sound = video.is_some_and(|v| v.has_audio);
         let candidates: Vec<&AudioTrack> = self
             .audio
             .iter()
-            .filter(|a| group.is_none() || a.group == group)
+            .filter(|a| !own_sound && (group.is_none() || a.group == group))
             .collect();
         let lang_ok = |a: &&&AudioTrack| {
             language.is_some_and(|l| {
@@ -191,6 +237,18 @@ impl MediaInfo {
 
     /// Bytes to expect for this choice, from the bandwidths and the length.
     pub fn estimate(&self, choice: &MediaChoice) -> Option<u64> {
+        let v = choice
+            .video
+            .as_ref()
+            .and_then(|id| self.variants.iter().find(|v| &v.id == id));
+        let a = choice
+            .audio
+            .as_ref()
+            .and_then(|id| self.audio.iter().find(|a| &a.id == id));
+        if v.is_some_and(|v| v.size.is_some()) || a.is_some_and(|a| a.size.is_some()) {
+            let both = v.and_then(|v| v.size).unwrap_or(0) + a.and_then(|a| a.size).unwrap_or(0);
+            return (both > 0).then_some(both);
+        }
         let secs = self.duration?;
         let v = choice
             .video
@@ -297,6 +355,7 @@ pub async fn media_info(client: &Client, url: &str) -> Result<MediaInfo> {
     let mut info = match kind {
         StreamKind::Hls => hls_info(client, &text, &final_url).await?,
         StreamKind::Dash => dash_info(&text, &final_url)?,
+        StreamKind::Site => unreachable!("only playlists and manifests are read here"),
     };
     info.url = url.to_owned();
     sort_variants(&mut info.variants);
@@ -361,6 +420,9 @@ async fn hls_info(client: &Client, text: &str, url: &Url) -> Result<MediaInfo> {
                 .map(|(a, _)| a)
                 .collect(),
             protected: media.protected,
+            title: None,
+            image: None,
+            site: None,
         })
     } else {
         let media = hls::parse_media(text, url).map_err(Error::Media)?;
@@ -377,9 +439,14 @@ async fn hls_info(client: &Client, text: &str, url: &Url) -> Result<MediaInfo> {
                 codecs: None,
                 frame_rate: None,
                 audio_group: None,
+                has_audio: false,
+                size: None,
             }],
             audio: Vec::new(),
             protected: media.protected,
+            title: None,
+            image: None,
+            site: None,
         })
     }
 }
@@ -404,6 +471,8 @@ fn dash_info(text: &str, url: &Url) -> Result<MediaInfo> {
                     codecs: r.codecs.clone(),
                     frame_rate: r.frame_rate,
                     audio_group: None,
+                    has_audio: false,
+                    size: None,
                 }),
                 dash::SetKind::Audio => audio.push(AudioTrack {
                     id: r.id.clone(),
@@ -413,6 +482,7 @@ fn dash_info(text: &str, url: &Url) -> Result<MediaInfo> {
                     bandwidth: r.bandwidth,
                     codecs: r.codecs.clone(),
                     default: false,
+                    size: None,
                 }),
                 dash::SetKind::Other => {}
             }
@@ -449,6 +519,9 @@ fn dash_info(text: &str, url: &Url) -> Result<MediaInfo> {
         variants,
         audio,
         protected,
+        title: None,
+        image: None,
+        site: None,
     })
 }
 
@@ -512,6 +585,7 @@ pub(crate) async fn resolve(
     match kind {
         StreamKind::Hls => resolve_hls(client, &text, &url, choice).await,
         StreamKind::Dash => resolve_dash(&text, &url, choice),
+        StreamKind::Site => Err(Error::Media("a site's video is fetched by yt-dlp".into())),
     }
 }
 
@@ -652,6 +726,8 @@ mod tests {
             codecs: None,
             frame_rate: None,
             audio_group: Some("aud".into()),
+            has_audio: false,
+            size: None,
         };
         let a = |id: &str, lang: &str, default| AudioTrack {
             id: id.into(),
@@ -661,6 +737,7 @@ mod tests {
             bandwidth: 128_000,
             codecs: None,
             default,
+            size: None,
         };
         let mut variants = vec![
             v("v0", 360, 800_000),
@@ -676,6 +753,9 @@ mod tests {
             variants,
             audio: vec![a("a0", "en", true), a("a1", "de-DE", false)],
             protected: false,
+            title: None,
+            image: None,
+            site: None,
         }
     }
 

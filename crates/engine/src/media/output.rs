@@ -194,8 +194,10 @@ async fn run_ffmpeg(ffmpeg: &Path, inputs: &[&Path], dest: &Path, adts: bool) ->
     for i in inputs {
         cmd.arg("-i").arg(i);
     }
+    // Only video and sound: streams also carry tags (timed ID3) and the
+    // like, which MP4 can't hold.
     for n in 0..inputs.len() {
-        cmd.args(["-map", &n.to_string()]);
+        cmd.args(["-map", &format!("{n}:v?"), "-map", &format!("{n}:a?")]);
     }
     cmd.args(["-c", "copy"]);
     if adts {

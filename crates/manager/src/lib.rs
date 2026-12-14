@@ -569,10 +569,7 @@ impl Manager {
                 torrent_files: req.torrent_files,
                 torrent: None,
                 media: (kind == Kind::Media).then(|| req.media.unwrap_or_default()),
-                image: req.image.filter(|i| {
-                    let i = i.to_ascii_lowercase();
-                    i.starts_with("https://") || i.starts_with("http://")
-                }),
+                image: req.image.filter(|i| usable_image(i)),
                 status: if req.paused {
                     Status::Paused
                 } else {
@@ -1165,6 +1162,22 @@ fn guess_name(kind: Kind, source: &str) -> Option<String> {
             Some(decode(last))
         }
     }
+}
+
+/// A picture for a download: a web address, or a small still the browser
+/// took from the video (`data:image/…;base64,`).
+fn usable_image(image: &str) -> bool {
+    let lower = image.get(..32).unwrap_or(image).to_ascii_lowercase();
+    lower.starts_with("https://")
+        || lower.starts_with("http://")
+        || ([
+            "data:image/jpeg;base64,",
+            "data:image/png;base64,",
+            "data:image/webp;base64,",
+        ]
+        .iter()
+        .any(|p| lower.starts_with(p))
+            && image.len() <= 200_000)
 }
 
 /// A name given for a file, made safe ("AC/DC: Live" → "AC-DC Live").
@@ -1811,6 +1824,18 @@ async fn run_torrent(_: &Manager, _: JobId, _: &CancellationToken) -> Ended {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pictures_for_downloads() {
+        assert!(usable_image("https://example.com/a.jpg"));
+        assert!(usable_image("data:image/jpeg;base64,/9j/4AAQ"));
+        assert!(!usable_image("data:text/html;base64,PGh0bWw+"));
+        assert!(!usable_image("file:///etc/passwd"));
+        assert!(!usable_image(&format!(
+            "data:image/png;base64,{}",
+            "A".repeat(300_000)
+        )));
+    }
 
     #[test]
     fn names_before_the_server_answers() {

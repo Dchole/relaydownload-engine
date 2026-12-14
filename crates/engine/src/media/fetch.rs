@@ -31,6 +31,12 @@ pub struct MediaOptions {
     pub limit: Option<Arc<SpeedLimit>>,
     /// ffmpeg, for what can't be joined here (`None`: look for it).
     pub ffmpeg: Option<PathBuf>,
+    /// yt-dlp, for a site's video ([`StreamKind::Site`](super::StreamKind)).
+    pub ytdlp: Option<PathBuf>,
+    /// For a site's video: the browser's cookies, page and user agent.
+    pub browser: Option<crate::browser::BrowserContext>,
+    /// For a site's video (other downloads get it from the client).
+    pub proxy: Option<String>,
 }
 
 impl Default for MediaOptions {
@@ -41,6 +47,9 @@ impl Default for MediaOptions {
             max_retries: 5,
             limit: None,
             ffmpeg: None,
+            ytdlp: None,
+            browser: None,
+            proxy: None,
         }
     }
 }
@@ -163,6 +172,18 @@ pub async fn download_media(
     cancel: CancellationToken,
     progress: watch::Sender<MediaProgress>,
 ) -> Result<MediaOutcome> {
+    if info.kind == super::StreamKind::Site {
+        let site = super::SiteOptions {
+            ytdlp: opts
+                .ytdlp
+                .clone()
+                .ok_or_else(|| Error::Media("yt-dlp is needed for this site's videos".into()))?,
+            ffmpeg: opts.ffmpeg.clone().or_else(output::find_ffmpeg),
+            browser: opts.browser.clone(),
+            proxy: opts.proxy.clone(),
+        };
+        return super::download_site(info, choice, out, opts, &site, cancel, progress).await;
+    }
     let started = Instant::now();
     let tracks = resolve(client, info, choice).await?;
     let state_path = with_suffix(out, ".media.dmstate");

@@ -1,12 +1,13 @@
-//! Streaming video: HLS playlists and DASH manifests.
+//! Streaming video: HLS playlists and DASH manifests, and videos on sites'
+//! pages through yt-dlp.
 
 use crate::ui::{self, paint, Part, BOLD, DIM};
 use crate::Args;
-use relay_engine::media::{Joined, MediaStage};
+use relay_engine::media::{find_ffmpeg, find_ytdlp, site_info, Joined, MediaStage, SiteOptions};
 use relay_engine::reqwest::Client;
 use relay_engine::{
-    download_media, media_info, stream_name, MediaChoice, MediaInfo, MediaOptions, MediaOutcome,
-    MediaProgress, Quality, SpeedLimit,
+    download_media, media_info, sanitize_filename, stream_name, MediaChoice, MediaInfo,
+    MediaOptions, MediaOutcome, MediaProgress, Quality, SpeedLimit,
 };
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -15,12 +16,45 @@ use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
-pub async fn run(args: &Args, client: Client, url: &str) -> anyhow::Result<ExitCode> {
+pub async fn run(args: &Args, client: Client, url: &str, site: bool) -> anyhow::Result<ExitCode> {
     let quiet = args.quiet;
-    if !quiet {
-        ui::note(paint(DIM, "Reading the stream's playlist…"));
-    }
-    let info = media_info(&client, url).await?;
+    let ffmpeg = args.ffmpeg.clone().or_else(find_ffmpeg);
+    let proxy = args.proxy.clone().filter(|p| p != "direct" && p != "none");
+    let ytdlp = if site {
+        Some(
+            args.ytdlp
+                .clone()
+                .or_else(|| find_ytdlp(None))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                "videos on this site need yt-dlp: install it (https://github.com/yt-dlp/yt-dlp) \
+                 or give its path with --ytdlp"
+            )
+                })?,
+        )
+    } else {
+        None
+    };
+    let info = match &ytdlp {
+        Some(ytdlp) => {
+            if !quiet {
+                ui::note(paint(DIM, "Asking yt-dlp what the page offers…"));
+            }
+            let opts = SiteOptions {
+                ytdlp: ytdlp.clone(),
+                ffmpeg: ffmpeg.clone(),
+                browser: None,
+                proxy: proxy.clone(),
+            };
+            site_info(url, &opts).await?
+        }
+        None => {
+            if !quiet {
+                ui::note(paint(DIM, "Reading the stream's playlist…"));
+            }
+            media_info(&client, url).await?
+        }
+    };
     if args.list_formats {
         print_formats(&info);
         return Ok(ExitCode::SUCCESS);
@@ -29,10 +63,14 @@ pub async fn run(args: &Args, client: Client, url: &str) -> anyhow::Result<ExitC
         anyhow::bail!("this video is protected with DRM and can't be downloaded");
     }
     let choice = pick(&info, args)?;
-    let name = args
-        .output
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(stream_name(url)));
+    let name = args.output.clone().unwrap_or_else(|| {
+        PathBuf::from(
+            info.title
+                .as_deref()
+                .and_then(sanitize_filename)
+                .unwrap_or_else(|| stream_name(url)),
+        )
+    });
     let shown = name
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -61,6 +99,7 @@ pub async fn run(args: &Args, client: Client, url: &str) -> anyhow::Result<ExitC
         let kind = match info.kind {
             relay_engine::media::StreamKind::Hls => "HLS",
             relay_engine::media::StreamKind::Dash => "DASH",
+            relay_engine::media::StreamKind::Site => info.site.as_deref().unwrap_or("site"),
         };
         ui::note(format!(
             "Downloading {} ({kind} video, {length})",
@@ -81,7 +120,9 @@ pub async fn run(args: &Args, client: Client, url: &str) -> anyhow::Result<ExitC
         },
         read_timeout: Duration::from_secs(args.timeout),
         limit: args.limit.map(|r| Arc::new(SpeedLimit::new(r.into()))),
-        ffmpeg: args.ffmpeg.clone(),
+        ffmpeg,
+        ytdlp,
+        proxy,
         ..MediaOptions::default()
     };
     let cancel = CancellationToken::new();

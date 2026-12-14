@@ -1,0 +1,1018 @@
+//! Videos on sites' pages (YouTube and the many others it knows) through
+//! yt-dlp, a separate program: it finds the formats a page offers and
+//! fetches the chosen ones; they're joined here as any stream's tracks are.
+//!
+//! [`site_info`] lists the qualities and sound tracks in the same
+//! [`MediaInfo`] a playlist gives ([`StreamKind::Site`]), so choosing works
+//! the same; [`download_media`](super::download_media) hands such a choice
+//! to [`download_site`]. [`find_ytdlp`] looks for the program and
+//! [`get_ytdlp`] fetches the official build from yt-dlp's releases.
+
+use super::fetch::{MediaOptions, MediaOutcome, MediaProgress, MediaStage, MediaSummary};
+use super::output::{self, Part};
+use super::{AudioTrack, MediaChoice, MediaInfo, Role, StreamKind, Variant};
+use crate::browser::BrowserContext;
+use crate::error::{Error, Result};
+use reqwest::Client;
+use serde_json::Value;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader};
+use tokio::process::Command;
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+/// The program's file name.
+pub const YTDLP: &str = if cfg!(windows) {
+    "yt-dlp.exe"
+} else {
+    "yt-dlp"
+};
+
+/// yt-dlp in `dir` (where Relay keeps the copy it fetched), next to this
+/// program, or on the `PATH`.
+pub fn find_ytdlp(dir: Option<&Path>) -> Option<PathBuf> {
+    let beside = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join(YTDLP)));
+    let on_path = std::env::var_os("PATH")
+        .map(|p| {
+            std::env::split_paths(&p)
+                .map(|d| d.join(YTDLP))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    dir.map(|d| d.join(YTDLP))
+        .into_iter()
+        .chain(beside)
+        .chain(on_path)
+        .find(|p| p.is_file())
+}
+
+/// The release file for this computer, as yt-dlp names them.
+fn release_asset() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("yt-dlp.exe"),
+        ("windows", "aarch64") => Some("yt-dlp_arm64.exe"),
+        ("windows", "x86") => Some("yt-dlp_x86.exe"),
+        ("macos", _) => Some("yt-dlp_macos"),
+        ("linux", "x86_64") => Some("yt-dlp_linux"),
+        ("linux", "aarch64") => Some("yt-dlp_linux_aarch64"),
+        _ => None,
+    }
+}
+
+const RELEASES: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
+
+/// Fetch the latest official yt-dlp for this computer into `dir`, checked
+/// against the release's SHA-256 sums. Returns its path.
+pub async fn get_ytdlp(client: &Client, dir: &Path) -> Result<PathBuf> {
+    let asset = release_asset()
+        .ok_or_else(|| Error::Media("yt-dlp has no ready-made build for this computer".into()))?;
+    let fetch = |url: String| async move {
+        let resp = client.get(&url).send().await?;
+        if !resp.status().is_success() {
+            return Err(Error::Status(resp.status().as_u16()));
+        }
+        Ok::<_, Error>(resp.bytes().await?)
+    };
+    let sums = fetch(format!("{RELEASES}/SHA2-256SUMS")).await?;
+    let sums = String::from_utf8_lossy(&sums);
+    let want = sums
+        .lines()
+        .filter_map(|l| l.split_once(char::is_whitespace))
+        .find(|(_, name)| name.trim().trim_start_matches('*') == asset)
+        .map(|(sum, _)| sum.trim().to_ascii_lowercase())
+        .ok_or_else(|| Error::Media(format!("the release lists no {asset}")))?;
+    let body = fetch(format!("{RELEASES}/{asset}")).await?;
+    let got = hex(&sha2::Digest::finalize(sha2::Digest::chain_update(
+        <sha2::Sha256 as sha2::Digest>::new(),
+        &body,
+    )));
+    if got != want {
+        return Err(Error::Media(
+            "the yt-dlp download didn't match its checksum".into(),
+        ));
+    }
+    std::fs::create_dir_all(dir)?;
+    let dest = dir.join(YTDLP);
+    let tmp = dir.join(format!("{YTDLP}.download"));
+    std::fs::write(&tmp, &body)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))?;
+    }
+    std::fs::rename(&tmp, &dest)?;
+    Ok(dest)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// yt-dlp's version ("2026.12.12").
+pub async fn ytdlp_version(ytdlp: &Path) -> Result<String> {
+    let out = quiet(Command::new(ytdlp)).arg("--version").output().await?;
+    let v = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if out.status.success() && !v.is_empty() {
+        Ok(v)
+    } else {
+        Err(Error::Media("yt-dlp didn't start".into()))
+    }
+}
+
+/// Bring yt-dlp up to date (sites change, and it follows them). Only for a
+/// copy fetched with [`get_ytdlp`]: one installed otherwise is updated the
+/// way it was installed.
+pub async fn update_ytdlp(ytdlp: &Path) -> Result<String> {
+    let out = tokio::time::timeout(
+        Duration::from_secs(300),
+        quiet(Command::new(ytdlp))
+            .args(["--ignore-config", "--update"])
+            .output(),
+    )
+    .await
+    .map_err(|_| Error::Media("updating yt-dlp took too long".into()))??;
+    let text = String::from_utf8_lossy(&out.stdout);
+    if out.status.success() {
+        Ok(text.lines().last().unwrap_or("").trim().to_owned())
+    } else {
+        Err(Error::Media(trouble(&String::from_utf8_lossy(&out.stderr))))
+    }
+}
+
+/// No console window from the desktop app; gone if dropped.
+fn quiet(mut cmd: Command) -> Command {
+    cmd.stdin(Stdio::null()).kill_on_drop(true);
+    #[cfg(windows)]
+    cmd.creation_flags(0x0800_0000);
+    #[cfg(unix)]
+    cmd.process_group(0);
+    cmd
+}
+
+/// How to run yt-dlp for a page.
+#[derive(Debug, Clone, Default)]
+pub struct SiteOptions {
+    pub ytdlp: PathBuf,
+    /// To join video and sound (`None`: joined here when both are MP4).
+    pub ffmpeg: Option<PathBuf>,
+    /// The browser's cookies, page and user agent, so the site sees the
+    /// same visitor (signed in, past its checks).
+    pub browser: Option<BrowserContext>,
+    pub proxy: Option<String>,
+}
+
+/// The browser's cookies in the file format yt-dlp reads, removed when
+/// dropped. Only the user can read it.
+struct CookieFile(Option<PathBuf>);
+
+impl CookieFile {
+    fn new(browser: Option<&BrowserContext>) -> Result<CookieFile> {
+        let Some(cookies) = browser.map(|b| &b.cookies).filter(|c| !c.is_empty()) else {
+            return Ok(CookieFile(None));
+        };
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let path = std::env::temp_dir().join(format!(
+            "relay-cookies-{}-{}.txt",
+            std::process::id(),
+            N.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Session cookies get an expiry a day away: some readers drop
+        // cookies without one.
+        let expires = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() + 86_400);
+        let mut text = String::from("# Netscape HTTP Cookie File\n");
+        for c in cookies {
+            let clean = |s: &str| s.replace(['\t', '\n', '\r'], "");
+            let domain = clean(c.domain.trim_start_matches('.'));
+            if domain.is_empty() {
+                continue;
+            }
+            let (domain, subdomains) = if c.host_only {
+                (domain, "FALSE")
+            } else {
+                (format!(".{domain}"), "TRUE")
+            };
+            text.push_str(&format!(
+                "{domain}\t{subdomains}\t{}\t{}\t{expires}\t{}\t{}\n",
+                clean(&c.path),
+                if c.secure { "TRUE" } else { "FALSE" },
+                clean(&c.name),
+                clean(&c.value),
+            ));
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        use std::io::Write;
+        options.open(&path)?.write_all(text.as_bytes())?;
+        Ok(CookieFile(Some(path)))
+    }
+}
+
+impl Drop for CookieFile {
+    fn drop(&mut self) {
+        if let Some(p) = &self.0 {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+fn command(opts: &SiteOptions, cookies: &CookieFile) -> Command {
+    let mut cmd = quiet(Command::new(&opts.ytdlp));
+    cmd.args(["--ignore-config", "--no-playlist", "--no-colors"]);
+    if let Some(p) = &cookies.0 {
+        cmd.arg("--cookies").arg(p);
+    }
+    if let Some(b) = &opts.browser {
+        if let Some(ua) = b.user_agent.as_deref().filter(|u| !u.is_empty()) {
+            cmd.args(["--user-agent", ua]);
+        }
+        if let Some(r) = b.referrer.as_deref().filter(|r| !r.is_empty()) {
+            cmd.args(["--referer", r]);
+        }
+    }
+    if let Some(p) = opts.proxy.as_deref().filter(|p| !p.trim().is_empty()) {
+        cmd.args(["--proxy", p.trim()]);
+    }
+    if let Some(f) = &opts.ffmpeg {
+        cmd.arg("--ffmpeg-location").arg(f);
+    }
+    cmd
+}
+
+/// What yt-dlp said went wrong, put plainly.
+fn trouble(stderr: &str) -> String {
+    let line = stderr
+        .lines()
+        .rev()
+        .find(|l| l.starts_with("ERROR:"))
+        .or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()))
+        .unwrap_or("yt-dlp stopped without saying why")
+        .trim();
+    let msg = line.trim_start_matches("ERROR:").trim();
+    // "[youtube] abc123: Video unavailable" → "Video unavailable".
+    let msg = match msg.strip_prefix('[') {
+        Some(rest) => rest
+            .split_once("] ")
+            .map(|(_, m)| m.split_once(": ").map_or(m, |(_, m)| m))
+            .unwrap_or(msg),
+        None => msg,
+    };
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("not a bot") || lower.contains("sign in to confirm") {
+        "The site wants to be sure you're not a bot. Play the video in your browser and send it \
+         with Relay's button there, so your browser's sign-in comes along."
+            .into()
+    } else if lower.contains("unsupported url") {
+        "No video that Relay can get was found on this page.".into()
+    } else if lower.contains("drm") {
+        "This video is protected with DRM and can't be downloaded.".into()
+    } else {
+        // Advice for the command line ("use --cookies…") means nothing here.
+        let cut = msg
+            .find(". Use --")
+            .or_else(|| msg.find(". See  http"))
+            .or_else(|| msg.find(". See http"))
+            .map_or(msg, |i| &msg[..i + 1]);
+        cut.to_owned()
+    }
+}
+
+/// What a site's page offers, as yt-dlp sees it.
+pub async fn site_info(url: &str, opts: &SiteOptions) -> Result<MediaInfo> {
+    let cookies = CookieFile::new(opts.browser.as_ref())?;
+    let mut cmd = command(opts, &cookies);
+    cmd.args(["--dump-single-json", "--no-warnings", "--"])
+        .arg(url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let out = tokio::time::timeout(Duration::from_secs(120), cmd.output())
+        .await
+        .map_err(|_| Error::Media("the site took too long to answer".into()))?
+        .map_err(|e| Error::Media(format!("yt-dlp didn't start: {e}")))?;
+    if !out.status.success() {
+        return Err(Error::Media(trouble(&String::from_utf8_lossy(&out.stderr))));
+    }
+    let json: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|e| Error::Media(format!("yt-dlp's answer couldn't be read: {e}")))?;
+    let mut info = info_from_json(&json, opts.ffmpeg.is_some())?;
+    info.url = url.to_owned();
+    Ok(info)
+}
+
+fn text(v: &Value, key: &str) -> Option<String> {
+    v.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != "none")
+        .map(str::to_owned)
+}
+
+fn number(v: &Value, key: &str) -> Option<f64> {
+    v.get(key).and_then(Value::as_f64).filter(|n| *n > 0.0)
+}
+
+/// One of yt-dlp's formats, as needed here.
+#[derive(Debug, Clone)]
+struct Format {
+    id: String,
+    ext: String,
+    video: Option<String>,
+    audio: Option<String>,
+    has_video: bool,
+    has_sound: bool,
+    height: Option<u32>,
+    width: Option<u32>,
+    fps: Option<f64>,
+    /// Kilobits per second.
+    tbr: f64,
+    size: Option<u64>,
+    hdr: bool,
+    language: Option<String>,
+    note: String,
+    preference: i64,
+}
+
+impl Format {
+    fn read(f: &Value) -> Option<Format> {
+        if f.get("has_drm").and_then(Value::as_bool) == Some(true) {
+            return None;
+        }
+        let ext = text(f, "ext").unwrap_or_default();
+        let protocol = text(f, "protocol").unwrap_or_default();
+        // Storyboards (thumbnail sheets), not video.
+        if ext == "mhtml" || protocol == "mhtml" {
+            return None;
+        }
+        // "none" means there's none; a missing codec means unknown.
+        let codec = |k: &str| f.get(k).and_then(Value::as_str).map(str::trim);
+        let (vc, ac) = (codec("vcodec"), codec("acodec"));
+        let height = number(f, "height");
+        let has_video = match vc {
+            Some("none") => false,
+            Some(_) => true,
+            // Sound alone says so; else a height means a picture.
+            None => ac.is_none_or(|a| a == "none") || height.is_some(),
+        };
+        let has_sound = match ac {
+            Some("none") => false,
+            Some(_) => true,
+            // Video with an unknown codec for sound: likely a whole file;
+            // no video at all: the sound.
+            None => true,
+        };
+        if !has_video && !has_sound {
+            return None;
+        }
+        let named = |c: Option<&str>| {
+            c.filter(|c| *c != "none" && !c.is_empty())
+                .map(str::to_owned)
+        };
+        let (video, audio) = (named(vc), named(ac));
+        Some(Format {
+            id: text(f, "format_id")?,
+            ext,
+            video,
+            audio,
+            has_video,
+            has_sound,
+            height: height.map(|h| h as u32),
+            width: number(f, "width").map(|w| w as u32),
+            fps: number(f, "fps"),
+            tbr: number(f, "tbr")
+                .or_else(|| Some(number(f, "vbr")? + number(f, "abr").unwrap_or(0.0)))
+                .or_else(|| number(f, "abr"))
+                .unwrap_or(0.0),
+            size: number(f, "filesize")
+                .or_else(|| number(f, "filesize_approx"))
+                .map(|s| s as u64),
+            hdr: text(f, "dynamic_range").is_some_and(|d| d != "SDR"),
+            language: text(f, "language"),
+            note: text(f, "format_note").unwrap_or_default(),
+            preference: f
+                .get("language_preference")
+                .and_then(Value::as_i64)
+                .unwrap_or(-1),
+        })
+    }
+
+    fn is_video(&self) -> bool {
+        self.has_video
+    }
+
+    fn has_audio(&self) -> bool {
+        self.has_sound
+    }
+
+    /// Plays nearly everywhere: H.264 over VP9 over AV1.
+    fn codec_rank(&self) -> u8 {
+        let v = self.video.as_deref().unwrap_or("").to_ascii_lowercase();
+        if v.starts_with("avc") || v.starts_with("h264") {
+            3
+        } else if v.starts_with("vp9") || v.starts_with("vp09") {
+            2
+        } else if v.starts_with("av01") {
+            1
+        } else {
+            0
+        }
+    }
+
+    fn mp4(&self) -> bool {
+        matches!(self.ext.as_str(), "mp4" | "m4a" | "m4v")
+    }
+}
+
+/// yt-dlp's description of a page, as qualities and sound tracks: one
+/// quality per height (and frame rate), the one that plays most widely;
+/// one sound track per language. Without ffmpeg only what can be joined
+/// here is offered (MP4 video with separate sound).
+fn info_from_json(json: &Value, ffmpeg: bool) -> Result<MediaInfo> {
+    // A playlist even so (a channel, say): its first video.
+    let json = match json.get("entries").and_then(Value::as_array) {
+        Some(entries) if json.get("formats").is_none() => entries
+            .iter()
+            .find(|e| e.get("formats").is_some() || e.get("url").is_some())
+            .ok_or_else(|| Error::Media("this is a playlist with no videos".into()))?,
+        _ => json,
+    };
+    let mut formats: Vec<Format> = match json.get("formats").and_then(Value::as_array) {
+        Some(list) => list.iter().filter_map(Format::read).collect(),
+        // A page with just one file.
+        None => Format::read(json).into_iter().collect(),
+    };
+    let protected = formats.is_empty()
+        && json
+            .get("formats")
+            .and_then(Value::as_array)
+            .is_some_and(|l| {
+                l.iter()
+                    .any(|f| f.get("has_drm").and_then(Value::as_bool) == Some(true))
+            });
+    if formats.is_empty() && !protected {
+        return Err(Error::Media(
+            "No video that Relay can get was found on this page.".into(),
+        ));
+    }
+    let audio_only: Vec<Format> = formats
+        .iter()
+        .filter(|f| !f.is_video() && f.has_audio())
+        .cloned()
+        .collect();
+    // Without ffmpeg, video without sound is only useful as MP4 with MP4
+    // sound (joined here).
+    if !ffmpeg && audio_only.iter().any(Format::mp4) {
+        formats.retain(|f| f.has_audio() || f.mp4());
+    }
+    let mut best: HashMap<(u32, u32, bool), Format> = HashMap::new();
+    for f in formats.iter().filter(|f| f.is_video()) {
+        let separate = !f.has_audio() && !audio_only.is_empty();
+        let key = (
+            f.height.unwrap_or(0),
+            f.fps.map_or(0, |r| r.round() as u32),
+            // A whole file and video for separate sound are told apart only
+            // when there's no other choice at that height.
+            separate,
+        );
+        let rank = |f: &Format| (!f.hdr, f.codec_rank(), f.mp4(), f.tbr as u64);
+        match best.get(&key) {
+            Some(b) if rank(b) >= rank(f) => {}
+            _ => {
+                best.insert(key, f.clone());
+            }
+        }
+    }
+    // Video for separate sound beats a whole file at the same height.
+    let picked: Vec<Format> = best
+        .iter()
+        .filter(|((h, fps, separate), _)| *separate || !best.contains_key(&(*h, *fps, true)))
+        .map(|(_, f)| f.clone())
+        .collect();
+    let mut variants: Vec<Variant> = picked
+        .into_iter()
+        .map(|f| Variant {
+            id: f.id.clone(),
+            width: f.width,
+            height: f.height,
+            bandwidth: (f.tbr * 1000.0) as u64,
+            codecs: f.video.clone(),
+            frame_rate: f.fps,
+            audio_group: None,
+            has_audio: f.has_audio(),
+            size: f.size,
+        })
+        .collect();
+    super::sort_variants(&mut variants);
+    // Without a height the list order is the site's (worst first).
+    if variants.iter().all(|v| v.height.is_none()) {
+        variants.sort_by_key(|v| std::cmp::Reverse(v.size.unwrap_or(v.bandwidth)));
+    }
+
+    let mut by_language: HashMap<String, Format> = HashMap::new();
+    for f in &audio_only {
+        let key = f.language.clone().unwrap_or_default();
+        // MP4 sound plays (and joins) most widely; then the better one.
+        let drc = |f: &Format| f.note.to_ascii_lowercase().contains("drc") || f.id.contains("drc");
+        // Without bitrates, the site's own words.
+        let word = |f: &Format| {
+            let n = f.note.to_ascii_lowercase();
+            ["ultralow", "low", "medium", "high"]
+                .iter()
+                .rposition(|w| n.split(|c: char| !c.is_alphanumeric()).any(|x| x == *w))
+                .map_or(0, |i| i + 1)
+        };
+        let rank = |f: &Format| (f.mp4(), !drc(f), f.tbr as u64, word(f));
+        match by_language.get(&key) {
+            Some(b) if rank(b) >= rank(f) => {}
+            _ => {
+                by_language.insert(key, f.clone());
+            }
+        }
+    }
+    let mut audio: Vec<AudioTrack> = by_language
+        .into_values()
+        .map(|f| {
+            let lower = f.note.to_ascii_lowercase();
+            AudioTrack {
+                id: f.id.clone(),
+                group: None,
+                language: f.language.clone(),
+                // "English (US) original (default), medium" → "English (US)".
+                name: f
+                    .note
+                    .split([',', '('])
+                    .next()
+                    .map(str::trim)
+                    .filter(|n| {
+                        f.language.is_some()
+                            && !n.is_empty()
+                            && !["low", "medium", "high", "ultralow"].contains(n)
+                    })
+                    .map(|n| {
+                        f.note
+                            .split(',')
+                            .next()
+                            .unwrap_or(n)
+                            .replace("original", "")
+                            .replace("(default)", "")
+                            .trim()
+                            .to_owned()
+                    }),
+                bandwidth: (f.tbr * 1000.0) as u64,
+                codecs: f.audio.clone(),
+                default: f.preference >= 10
+                    || lower.contains("default")
+                    || lower.contains("original"),
+                size: f.size,
+            }
+        })
+        .collect();
+    audio.sort_by(|a, b| {
+        (b.default, b.bandwidth, &a.language).cmp(&(a.default, a.bandwidth, &b.language))
+    });
+
+    Ok(MediaInfo {
+        url: text(json, "webpage_url").unwrap_or_default(),
+        kind: StreamKind::Site,
+        live: json.get("is_live").and_then(Value::as_bool) == Some(true),
+        duration: number(json, "duration"),
+        variants,
+        audio,
+        protected,
+        title: text(json, "title").or_else(|| text(json, "fulltitle")),
+        image: text(json, "thumbnail").filter(|t| t.starts_with("http")),
+        site: text(json, "extractor_key")
+            .map(|k| match k.as_str() {
+                "Youtube" | "YoutubeTab" => "YouTube".into(),
+                "Generic" => String::new(),
+                _ => k,
+            })
+            .filter(|k| !k.is_empty()),
+    })
+}
+
+/// Progress lines asked of yt-dlp.
+const PROGRESS: &str = "download:RELAY|%(info.format_id)s|%(progress.status)s|\
+%(progress.downloaded_bytes)s|%(progress.total_bytes)s|%(progress.total_bytes_estimate)s";
+const DONE: &str = "after_move:RELAYFILE|%(format_id)s|%(filepath)s";
+
+/// Fetch `choice` from the page `info` describes into `out` (its extension
+/// is replaced by what the content is). Cancel to pause; calling again
+/// resumes what yt-dlp had fetched.
+pub async fn download_site(
+    info: &MediaInfo,
+    choice: &MediaChoice,
+    out: &Path,
+    media: &MediaOptions,
+    opts: &SiteOptions,
+    cancel: CancellationToken,
+    progress: watch::Sender<MediaProgress>,
+) -> Result<MediaOutcome> {
+    let started = Instant::now();
+    if info.protected {
+        return Err(Error::Media(
+            "This video is protected with DRM and can't be downloaded.".into(),
+        ));
+    }
+    let mut wanted: Vec<(Role, String, Option<u64>)> = Vec::new();
+    if let Some(v) = &choice.video {
+        let size = info
+            .variants
+            .iter()
+            .find(|x| &x.id == v)
+            .and_then(|x| x.size);
+        wanted.push((Role::Video, v.clone(), size));
+    }
+    if let Some(a) = &choice.audio {
+        let size = info.audio.iter().find(|x| &x.id == a).and_then(|x| x.size);
+        wanted.push((Role::Audio, a.clone(), size));
+    }
+    if wanted.is_empty() {
+        return Err(Error::Media("nothing chosen to download".into()));
+    }
+    let dir = out.parent().map(Path::to_path_buf).unwrap_or_default();
+    if !dir.as_os_str().is_empty() {
+        std::fs::create_dir_all(&dir)?;
+    }
+    let stem = out
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .replace('%', "%%");
+    // Each track in its own file, joined afterwards; the names stay the
+    // same so a later run picks up where this one stopped.
+    let template = dir.join(format!("{stem}.part-%(format_id)s.%(ext)s"));
+    let formats = wanted
+        .iter()
+        .map(|(_, id, _)| id.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+
+    let cookies = CookieFile::new(opts.browser.as_ref())?;
+    let mut cmd = command(opts, &cookies);
+    cmd.args(["--newline", "--progress", "--no-mtime", "--fixup", "never"])
+        .args(["--progress-template", PROGRESS, "--print", DONE])
+        .args(["-N", &media.connections.clamp(1, 16).to_string()])
+        .args(["-f", &formats])
+        .arg("-o")
+        .arg(&template);
+    if let Some(rate) = media.limit.as_ref().map(|l| l.rate()).filter(|r| *r > 0) {
+        cmd.args(["--limit-rate", &rate.to_string()]);
+    }
+    cmd.arg("--")
+        .arg(&info.url)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| Error::Media(format!("yt-dlp didn't start: {e}")))?;
+    let stdout = child.stdout.take().expect("piped");
+    let mut stderr = child.stderr.take().expect("piped");
+    let errors = tokio::spawn(async move {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s).await;
+        s
+    });
+
+    // Per format: bytes in, bytes expected, bytes there at the start.
+    let mut seen: HashMap<String, (u64, Option<u64>, u64)> = HashMap::new();
+    let mut files: HashMap<String, PathBuf> = HashMap::new();
+    let mut lines = BufReader::new(stdout).lines();
+    let publish = |seen: &HashMap<String, (u64, Option<u64>, u64)>, stage| {
+        let downloaded: u64 = seen.values().map(|s| s.0).sum();
+        let resumed_from: u64 = seen.values().map(|s| s.2).sum();
+        let total: Option<u64> = wanted
+            .iter()
+            .map(|(_, id, size)| seen.get(id).and_then(|s| s.1).or(*size))
+            .sum();
+        let total = total.map(|t| t.max(downloaded));
+        progress.send_replace(MediaProgress {
+            stage,
+            downloaded,
+            estimated_total: total,
+            resumed_from,
+            done: if info.live {
+                None
+            } else {
+                total
+                    .filter(|t| *t > 0)
+                    .map(|t| downloaded as f64 / t as f64)
+            },
+            ..MediaProgress::default()
+        });
+    };
+    publish(&seen, MediaStage::Starting);
+    let stopped = loop {
+        tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => {
+                    let mut parts = line.splitn(6, '|');
+                    match parts.next() {
+                        Some("RELAY") => {
+                            let (Some(id), Some(_status), Some(done), Some(total), Some(estimate)) =
+                                (parts.next(), parts.next(), parts.next(), parts.next(), parts.next())
+                            else {
+                                continue;
+                            };
+                            let n = |s: &str| s.parse::<f64>().ok().filter(|v| *v >= 0.0).map(|v| v as u64);
+                            let entry = seen.entry(id.to_owned()).or_insert((0, None, n(done).unwrap_or(0)));
+                            entry.0 = n(done).unwrap_or(entry.0);
+                            entry.1 = n(total).or(n(estimate)).or(entry.1);
+                            publish(&seen, MediaStage::Downloading);
+                        }
+                        Some("RELAYFILE") => {
+                            if let (Some(id), Some(path)) = (parts.next(), parts.next()) {
+                                let path = PathBuf::from(path);
+                                if let Ok(meta) = std::fs::metadata(&path) {
+                                    let entry = seen.entry(id.to_owned()).or_insert((0, None, meta.len()));
+                                    entry.0 = meta.len();
+                                    entry.1 = Some(meta.len());
+                                }
+                                files.insert(id.to_owned(), path);
+                                publish(&seen, MediaStage::Downloading);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => break false,
+            },
+            _ = cancel.cancelled() => break true,
+        }
+    };
+    if stopped {
+        stop(&mut child).await;
+        let _ = errors.await;
+        return Ok(MediaOutcome::Paused);
+    }
+    let status = child.wait().await?;
+    let stderr = errors.await.unwrap_or_default();
+    if !status.success() {
+        return Err(Error::Media(trouble(&stderr)));
+    }
+
+    publish(&seen, MediaStage::Joining);
+    let mut parts = Vec::new();
+    for (role, id, _) in &wanted {
+        let path = files
+            .get(id)
+            .cloned()
+            .ok_or_else(|| Error::Media(format!("yt-dlp didn't save format {id}")))?;
+        let mut head = vec![0u8; 512];
+        let n = {
+            use std::io::Read;
+            std::fs::File::open(&path)?.read(&mut head)?
+        };
+        head.truncate(n);
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let mime = match ext {
+            "webm" => Some("video/webm"),
+            "mp4" | "m4a" => Some("video/mp4"),
+            _ => None,
+        };
+        parts.push(Part {
+            role: *role,
+            container: output::sniff(&head, mime),
+            path,
+        });
+    }
+    let size_of = |p: &Path| std::fs::metadata(p).map_or(0, |m| m.len());
+    let (path, joined, other_files) = output::finish(parts, out, opts.ffmpeg.as_deref()).await?;
+    let size = size_of(&path) + other_files.iter().map(|p| size_of(p)).sum::<u64>();
+    let resumed_from: u64 = seen.values().map(|s| s.2).sum();
+    Ok(MediaOutcome::Completed(MediaSummary {
+        path,
+        transferred: size.saturating_sub(resumed_from),
+        size,
+        elapsed: started.elapsed(),
+        joined,
+        other_files,
+        resumed_from,
+    }))
+}
+
+/// Stop yt-dlp and what it started, so the files it was writing are left
+/// as they are for the next run to continue.
+async fn stop(child: &mut tokio::process::Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        // Its own process group: the program and whatever it runs.
+        let _ = Command::new("kill")
+            .args(["-TERM", "--", &format!("-{pid}")])
+            .status()
+            .await;
+        if tokio::time::timeout(Duration::from_secs(5), child.wait())
+            .await
+            .is_ok()
+        {
+            return;
+        }
+    }
+    #[cfg(windows)]
+    if let Some(pid) = child.id() {
+        // The Windows build runs as two processes: end both.
+        let mut kill = Command::new("taskkill");
+        kill.args(["/T", "/F", "/PID", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(0x0800_0000);
+        let _ = kill.status().await;
+    }
+    let _ = child.kill().await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn fmt(id: &str, ext: &str, v: &str, a: &str, h: Option<u32>, tbr: f64) -> Value {
+        json!({"format_id": id, "ext": ext, "vcodec": v, "acodec": a, "height": h, "tbr": tbr,
+               "protocol": "https", "filesize": (tbr * 125.0 * 100.0) as u64})
+    }
+
+    fn page() -> Value {
+        json!({
+            "title": "A talk", "duration": 100.0, "extractor_key": "Youtube",
+            "thumbnail": "https://i.example/t.jpg", "webpage_url": "https://www.youtube.com/watch?v=x",
+            "formats": [
+                {"format_id": "sb0", "ext": "mhtml", "protocol": "mhtml", "vcodec": "none", "acodec": "none"},
+                fmt("139", "m4a", "none", "mp4a.40.5", None, 48.0),
+                fmt("140", "m4a", "none", "mp4a.40.2", None, 129.0),
+                fmt("251", "webm", "none", "opus", None, 160.0),
+                fmt("18", "mp4", "avc1.42001E", "mp4a.40.2", Some(360), 500.0),
+                fmt("134", "mp4", "avc1.4d401e", "none", Some(360), 300.0),
+                fmt("243", "webm", "vp9", "none", Some(360), 250.0),
+                fmt("137", "mp4", "avc1.640028", "none", Some(1080), 4000.0),
+                fmt("248", "webm", "vp9", "none", Some(1080), 2500.0),
+                fmt("399", "mp4", "av01.0.08M.08", "none", Some(1080), 2000.0),
+                fmt("313", "webm", "vp9", "none", Some(2160), 15000.0),
+                fmt("401", "mp4", "av01.0.12M.08", "none", Some(2160), 12000.0),
+                {"format_id": "x", "ext": "mp4", "vcodec": "avc1", "acodec": "none", "height": 720, "has_drm": true},
+            ]
+        })
+    }
+
+    #[test]
+    fn site_formats_become_qualities() {
+        let info = info_from_json(&page(), true).unwrap();
+        assert_eq!(info.kind, StreamKind::Site);
+        assert_eq!(info.title.as_deref(), Some("A talk"));
+        assert_eq!(info.site.as_deref(), Some("YouTube"));
+        let ids: Vec<&str> = info.variants.iter().map(|v| v.id.as_str()).collect();
+        // One per height: H.264 where there is one, VP9 above that; the
+        // DRM format is left out, and video for separate sound beats the
+        // whole 360p file.
+        assert_eq!(ids, ["313", "137", "134"]);
+        assert!(info.variants.iter().all(|v| !v.has_audio));
+        // One sound track (no languages): the MP4 one.
+        assert_eq!(info.audio.len(), 1);
+        assert_eq!(info.audio[0].id, "140");
+        let c = info.choose(super::super::Quality::Best, None);
+        assert_eq!(
+            (c.video.as_deref(), c.audio.as_deref()),
+            (Some("313"), Some("140"))
+        );
+        assert_eq!(info.estimate(&c), Some(15_000 * 12_500 + 129 * 12_500));
+    }
+
+    #[test]
+    fn without_ffmpeg_only_what_joins_here() {
+        let info = info_from_json(&page(), false).unwrap();
+        let ids: Vec<&str> = info.variants.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, ["401", "137", "134"]);
+    }
+
+    #[test]
+    fn whole_files_only() {
+        let json = json!({"title": "Bunny", "formats": [
+            {"format_id": "0", "ext": "ogv", "height": 300, "filesize": 100},
+            {"format_id": "1", "ext": "mp4", "height": 360, "filesize": 200},
+        ]});
+        let info = info_from_json(&json, false).unwrap();
+        assert_eq!(info.variants[0].id, "1");
+        assert!(info.variants[0].has_audio);
+        assert!(info.audio.is_empty());
+        let c = info.choose(super::super::Quality::Best, None);
+        assert_eq!(c.audio, None);
+        assert_eq!(info.estimate(&c), Some(200));
+    }
+
+    #[test]
+    fn codecs_left_blank() {
+        // TED: HLS sound with no codec given, video for it, and one whole
+        // file with nothing said at all.
+        let json = json!({"formats": [
+            {"format_id": "hls-audio0-low", "ext": "mp4", "vcodec": "none", "language": "en", "format_note": "low"},
+            {"format_id": "hls-audio0-medium", "ext": "mp4", "vcodec": "none", "language": "en", "format_note": "medium"},
+            {"format_id": "h264-1200k", "ext": "mp4", "tbr": 1200.0, "filesize": 1000},
+            {"format_id": "hls-851", "ext": "mp4", "vcodec": "avc1.64001f", "acodec": "none", "height": 360},
+        ]});
+        let info = info_from_json(&json, true).unwrap();
+        assert_eq!(info.audio.len(), 1);
+        assert_eq!(info.audio[0].id, "hls-audio0-medium");
+        let ids: Vec<(&str, bool)> = info
+            .variants
+            .iter()
+            .map(|v| (v.id.as_str(), v.has_audio))
+            .collect();
+        assert_eq!(ids, [("hls-851", false), ("h264-1200k", true)]);
+    }
+
+    #[test]
+    fn languages() {
+        let mut a = fmt("140-0", "m4a", "none", "mp4a.40.2", None, 129.0);
+        a["language"] = json!("en");
+        a["format_note"] = json!("English original (default), medium");
+        let mut b = fmt("140-1", "m4a", "none", "mp4a.40.2", None, 129.0);
+        b["language"] = json!("de");
+        b["format_note"] = json!("German, medium");
+        let json =
+            json!({"formats": [a, b, fmt("137", "mp4", "avc1", "none", Some(1080), 4000.0)]});
+        let info = info_from_json(&json, false).unwrap();
+        assert_eq!(info.audio.len(), 2);
+        assert_eq!(info.audio[0].language.as_deref(), Some("en"));
+        assert!(info.audio[0].default);
+        assert_eq!(info.audio[0].name.as_deref(), Some("English"));
+        assert_eq!(info.audio[1].name.as_deref(), Some("German"));
+        let c = info.choose(super::super::Quality::Best, Some("de"));
+        assert_eq!(c.audio.as_deref(), Some("140-1"));
+    }
+
+    #[test]
+    fn plain_errors() {
+        assert_eq!(
+            trouble("WARNING: x\nERROR: [youtube] abc: Video unavailable. This video is private\n"),
+            "Video unavailable. This video is private"
+        );
+        assert!(trouble(
+            "ERROR: [youtube] abc: Sign in to confirm you're not a bot. Use --cookies"
+        )
+        .contains("not a bot"));
+        assert_eq!(
+            trouble("ERROR: [vimeo] 1: The web client only works when logged-in. Use --cookies, --cookies-from-browser"),
+            "The web client only works when logged-in."
+        );
+        assert!(trouble("ERROR: Unsupported URL: https://x").contains("No video"));
+    }
+
+    #[test]
+    fn cookie_file() {
+        let b = BrowserContext {
+            cookies: vec![
+                crate::Cookie {
+                    name: "SID".into(),
+                    value: "a\tb".into(),
+                    domain: ".youtube.com".into(),
+                    host_only: false,
+                    path: "/".into(),
+                    secure: true,
+                },
+                crate::Cookie {
+                    name: "h".into(),
+                    value: "1".into(),
+                    domain: "www.youtube.com".into(),
+                    host_only: true,
+                    path: "/".into(),
+                    secure: false,
+                },
+            ],
+            ..Default::default()
+        };
+        let f = CookieFile::new(Some(&b)).unwrap();
+        let path = f.0.clone().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], "# Netscape HTTP Cookie File");
+        assert!(lines[1].starts_with(".youtube.com\tTRUE\t/\tTRUE\t"));
+        assert!(lines[1].ends_with("\tSID\tab"));
+        assert!(lines[2].starts_with("www.youtube.com\tFALSE\t/\tFALSE\t"));
+        drop(f);
+        assert!(!path.exists());
+        assert!(CookieFile::new(None).unwrap().0.is_none());
+    }
+
+    /// Fetches the real thing from GitHub: run with `--ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn fetches_the_official_build() {
+        let dir = std::env::temp_dir().join(format!("relay-ytdlp-{}", std::process::id()));
+        let client = Client::new();
+        let path = get_ytdlp(&client, &dir).await.unwrap();
+        assert_eq!(find_ytdlp(Some(&dir)), Some(path.clone()));
+        let version = ytdlp_version(&path).await.unwrap();
+        assert!(version.starts_with("20"), "{version}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

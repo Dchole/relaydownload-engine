@@ -37,6 +37,9 @@ It's written in **Rust** (`crates/`).
 - Video streams: HLS (`.m3u8`) and DASH (`.mpd`), choice of quality and sound track,
   AES-128 encrypted HLS, separate video and sound joined into one MP4 without ffmpeg (fragmented
   MP4), ffmpeg used when it's there for the rest, live streams recorded until stopped, resume
+- Videos on sites' pages (YouTube and the many other sites yt-dlp knows) through
+  [yt-dlp](https://github.com/yt-dlp/yt-dlp), when it's installed: the same quality and sound
+  choice, sound only, joining, pause and resume
 - Web pages: telling a page from a file, and finding what a page offers to download (its
   `<video>` or `<audio>`, media in its sharing tags or player settings, and the documents,
   archives, programs and full-size pictures it links to), with sizes asked by `HEAD`
@@ -245,6 +248,28 @@ live stream is recorded from where it is until it ends or Ctrl+C. Ctrl+C pauses 
 stream; the same command resumes it, from `<name>.video.part`, `<name>.audio.part` and
 `<name>.media.dmstate`. `--limit`, `--proxy` and `-u` apply to streams too.
 
+### Videos on sites' pages
+
+A page such as a YouTube video, or any page given with `--list-formats`, `--quality`,
+`--format` or `--audio-lang`, is handed to [yt-dlp](https://github.com/yt-dlp/yt-dlp), which
+knows how a great many sites serve their videos. It has to be installed (on the `PATH`, beside
+`relay`, or given with `--ytdlp PATH`); it isn't part of Relay. Its formats are offered as a
+stream's are, one per height (H.264 where there is one, as it plays nearly everywhere) and one
+sound track per language; without ffmpeg only MP4 video with separate MP4 sound is offered, as
+that is joined here. A sound track alone (`--format 140`) downloads just the sound. Ctrl+C
+pauses, and the same command resumes from yt-dlp's partial files
+(`<name>.part-<format>.<ext>.part`).
+
+```bash
+target/release/relay --list-formats https://www.ted.com/talks/ken_robinson_do_schools_kill_creativity
+target/release/relay --quality 480p https://www.youtube.com/watch?v=...
+```
+
+In the library, `media::site_info` lists a page's formats as a `MediaInfo` of kind
+`StreamKind::Site` (with its title and thumbnail), `download_media` hands such a choice to
+yt-dlp, and `media::get_ytdlp` fetches the official build for the computer from yt-dlp's
+releases, checked against their SHA-256 sums.
+
 ### BitTorrent
 
 A magnet link, a `.torrent` file or URL, or a bare 40-character info hash is downloaded over
@@ -356,8 +381,7 @@ vendor/          a patched dependency (librqbit's UDP tracker client, for machin
 
 ## Roadmap
 
-1. Video sites that need their own extractors (pages that don't expose an HLS or DASH stream).
-2. FTP and SFTP links.
+1. FTP and SFTP links.
 
 ## Supporting the project
 
