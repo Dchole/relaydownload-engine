@@ -1,5 +1,6 @@
 //! What the manager keeps about each download.
 
+use crate::sort::Category;
 use relay_engine::{BrowserContext, MediaChoice, SourceStatus};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -73,6 +74,14 @@ pub struct Job {
     pub browser: Option<BrowserContext>,
     /// Folder it goes into.
     pub dir: PathBuf,
+    /// The folder is chosen by the file's type once that's known (until
+    /// then `dir` is a guess from the link).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sort: bool,
+    /// The file's type, once its name is known (for web downloads, with
+    /// what the server says it is).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<Category>,
     /// Display name, once known.
     #[serde(default)]
     pub name: Option<String>,
@@ -258,6 +267,10 @@ pub struct AddRequest {
     /// Links ending in `.m3u8` or `.mpd` are streams anyway; this is for
     /// streams detected otherwise, and for choosing the quality.
     pub media: Option<MediaPick>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 fn is_zero(n: &u32) -> bool {

@@ -60,6 +60,23 @@ pub struct TorrentOptions {
     /// out. Choosing more files after it completed goes back to
     /// downloading (while seeding; otherwise run it again).
     pub file_choice: Option<watch::Receiver<Option<Vec<usize>>>>,
+    /// Choose the folder to download into once the file list is known, in
+    /// place of `out_dir` (which is still where the session keeps its own
+    /// things). Given the files that will be downloaded.
+    pub choose_folder: Option<ChooseFolder>,
+}
+
+/// Picks a folder from a torrent's files.
+pub type FolderPicker = dyn Fn(&[TorrentFile]) -> PathBuf + Send + Sync;
+
+/// See [`TorrentOptions::choose_folder`].
+#[derive(Clone)]
+pub struct ChooseFolder(pub Arc<FolderPicker>);
+
+impl std::fmt::Debug for ChooseFolder {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ChooseFolder")
+    }
 }
 
 impl Default for TorrentOptions {
@@ -81,6 +98,7 @@ impl Default for TorrentOptions {
             upload_limit: None,
             proxy: None,
             file_choice: None,
+            choose_folder: None,
         }
     }
 }
@@ -669,11 +687,31 @@ async fn run(
         Some(r) if r.has_changed().unwrap_or(false) => r.borrow_and_update().clone(),
         _ => opts.only_files.clone(),
     };
-    let list = tokio::select! {
+    let mut list = tokio::select! {
         r = resolve(session, source, opts) => r?,
         _ = cancel.cancelled() => return Ok(TorrentOutcome::Paused),
     };
-    let info = info_of(&list, source, &opts.out_dir, only.as_deref())?;
+    let mut out_dir = opts.out_dir.clone();
+    let mut output_folder = None;
+    if let Some(choose) = &opts.choose_folder {
+        let files = info_of(&list, source, &out_dir, only.as_deref())?.files;
+        let chosen: Vec<TorrentFile> = files
+            .into_iter()
+            .filter(|f| only.as_deref().is_none_or(|o| o.contains(&f.index)))
+            .collect();
+        let dir = (choose.0)(&chosen);
+        // A torrent with several files keeps its sub-folder.
+        let sub = list
+            .output_folder
+            .strip_prefix(&out_dir)
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        std::fs::create_dir_all(&dir)?;
+        list.output_folder = dir.join(sub);
+        output_folder = Some(list.output_folder.to_string_lossy().into_owned());
+        out_dir = dir;
+    }
+    let info = info_of(&list, source, &out_dir, only.as_deref())?;
     left.created.extend(
         info.files
             .iter()
@@ -695,6 +733,7 @@ async fn run(
         // Reuse what is on disk: that is how a paused download resumes.
         overwrite: true,
         only_files: only.clone(),
+        output_folder,
         initial_peers: Some(peers),
         disable_trackers: !opts.trackers,
         ..Default::default()

@@ -1,6 +1,8 @@
 use crate::schedule::Schedule;
+use crate::sort::Category;
 use relay_engine::Login;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -8,6 +10,13 @@ use std::path::PathBuf;
 pub struct Settings {
     /// Where downloads go unless chosen otherwise.
     pub download_dir: PathBuf,
+    /// Put each download in the folder for its type (see [`Settings::folder_for`])
+    /// when no folder was chosen for it.
+    pub sort_by_type: bool,
+    /// Folders for types, in place of the usual ones (a folder named after
+    /// the type in `download_dir`). A relative one is in `download_dir`.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub type_folders: BTreeMap<Category, PathBuf>,
     /// Downloads running at once; others wait in the queue.
     pub max_active: usize,
     /// Connections per server; `None` tunes them automatically.
@@ -59,10 +68,27 @@ pub struct Settings {
     pub ffmpeg: Option<PathBuf>,
 }
 
+impl Settings {
+    /// Where a download of this type goes when sorting by type: its folder
+    /// in the download folder (or the one chosen for it); `Other` stays in
+    /// the download folder itself.
+    pub fn folder_for(&self, category: Category) -> PathBuf {
+        if category == Category::Other {
+            return self.download_dir.clone();
+        }
+        match self.type_folders.get(&category) {
+            Some(dir) => self.download_dir.join(dir), // as it is if absolute
+            None => self.download_dir.join(category.name()),
+        }
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
             download_dir: PathBuf::from("."),
+            sort_by_type: true,
+            type_folders: BTreeMap::new(),
             max_active: 3,
             connections: None,
             max_per_server: 16,

@@ -17,6 +17,7 @@ mod job;
 mod meter;
 mod schedule;
 mod settings;
+mod sort;
 mod store;
 mod vault;
 
@@ -38,6 +39,7 @@ pub use relay_engine::{
 pub use relay_engine::{TorrentFile, TorrentInfo};
 pub use schedule::{format_time, parse_time, Schedule};
 pub use settings::Settings;
+pub use sort::Category;
 pub use vault::Vault;
 
 use meter::Meter;
@@ -429,6 +431,28 @@ impl Manager {
         self.schedule();
     }
 
+    /// The folder a download added now without one would go into: when
+    /// sorting by type, a guess from the link (or the name asked for),
+    /// made again once the file's real name is known. A torrent's is chosen
+    /// from its file list, so this is only a guess from its name.
+    pub fn folder_for_new(&self, req: &AddRequest) -> PathBuf {
+        let sources: Vec<&str> = req.sources.iter().map(|s| s.trim()).collect();
+        let first = sources.first().copied().unwrap_or("");
+        let kind = if is_torrent(first) {
+            Kind::Torrent
+        } else if req.media.is_some() || is_stream_url(first) {
+            Kind::Media
+        } else {
+            Kind::Http
+        };
+        let name = req
+            .name
+            .as_deref()
+            .and_then(safe_name)
+            .or_else(|| guess_name(kind, first));
+        first_folder(&self.settings(), kind, name.as_deref(), req.media.as_ref())
+    }
+
     /// Add a download; it starts when a slot is free (unless added paused).
     pub fn add(&self, req: AddRequest) -> Result<JobId, String> {
         let sources: Vec<String> = req
@@ -483,12 +507,18 @@ impl Manager {
             }
             let id = st.next_id;
             st.next_id += 1;
-            let dir = req.dir.unwrap_or_else(|| st.settings.download_dir.clone());
             let name = req
                 .name
                 .as_deref()
                 .and_then(safe_name)
                 .or_else(|| guess_name(kind, &sources[0]));
+            // Sorted by type: a first guess at the folder from the link, made
+            // again once the file's name is known.
+            let sort = req.dir.is_none() && st.settings.sort_by_type;
+            let dir = match req.dir {
+                Some(dir) => dir,
+                None => first_folder(&st.settings, kind, name.as_deref(), req.media.as_ref()),
+            };
             let file_name = name
                 .clone()
                 .filter(|_| kind == Kind::Http && req.name.is_some());
@@ -503,6 +533,8 @@ impl Manager {
                     .browser
                     .filter(|b| kind != Kind::Torrent && !b.is_empty()),
                 dir,
+                sort,
+                category: None,
                 path: None,
                 files: Vec::new(),
                 torrent_files: req.torrent_files,
@@ -1047,6 +1079,42 @@ async fn futures_join(tasks: Vec<JoinHandle<()>>) {
     }
 }
 
+/// Where a new download without a folder goes, until its name is known.
+fn first_folder(
+    settings: &Settings,
+    kind: Kind,
+    name: Option<&str>,
+    media: Option<&MediaPick>,
+) -> PathBuf {
+    if !settings.sort_by_type {
+        return settings.download_dir.clone();
+    }
+    let guess = match kind {
+        Kind::Media => media_category(&media.cloned().unwrap_or_default().choice),
+        _ => name.map_or(Category::Other, Category::of_name),
+    };
+    settings.folder_for(guess)
+}
+
+/// A video stream's type: Music when only its sound is downloaded.
+fn media_category(choice: &relay_engine::MediaChoice) -> Category {
+    if choice.video.is_none() && choice.audio.is_some() {
+        Category::Music
+    } else {
+        Category::Video
+    }
+}
+
+/// A torrent's type, from the files being downloaded.
+#[cfg(feature = "torrent")]
+fn torrent_category(files: &[TorrentFile]) -> Category {
+    Category::of_files(
+        files
+            .iter()
+            .map(|f| (f.path.to_str().unwrap_or(""), f.size)),
+    )
+}
+
 /// A name to show before the real one is known.
 fn guess_name(kind: Kind, source: &str) -> Option<String> {
     let decode = |s: &str| percent_decode_str(s).decode_utf8_lossy().into_owned();
@@ -1184,12 +1252,15 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
         },
         _ = cancel.cancelled() => return Ended::Stopped,
     };
-    if let Err(e) = std::fs::create_dir_all(&job.dir) {
-        return Ended::Failed(format!("can't create {}: {e}", job.dir.display()));
-    }
-    // Choose the file name once; a resumed download keeps it.
+    let category = Category::of_file(
+        job.file_name.as_deref().unwrap_or(&plan.name),
+        plan.target.file.content_type.as_deref(),
+    );
+    // Choose the file name (and the folder, when sorting by type) once; a
+    // resumed download keeps it.
     let path = {
         let mut st = m.lock();
+        let folder = st.settings.folder_for(category);
         let taken: Vec<PathBuf> = st
             .jobs
             .iter()
@@ -1199,6 +1270,11 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
         let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) else {
             return Ended::Stopped;
         };
+        if j.sort && j.path.is_none() {
+            j.dir = folder;
+        }
+        j.sort = false;
+        j.category = Some(category);
         let path = j
             .path
             .get_or_insert_with(|| {
@@ -1219,6 +1295,11 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
         path
     };
     m.notify();
+    if let Some(dir) = path.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            return Ended::Failed(format!("can't create {}: {e}", dir.display()));
+        }
+    }
 
     let opts = Options {
         connections: settings
@@ -1297,13 +1378,12 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
     };
     let pick = job.media.clone().unwrap_or_default();
     let choice = choose(&info, &pick, &settings);
-    if let Err(e) = std::fs::create_dir_all(&job.dir) {
-        return Ended::Failed(format!("can't create {}: {e}", job.dir.display()));
-    }
-    // The base of the file names (the extension comes from what is inside);
-    // chosen once, so a resumed download finds its parts.
+    let category = media_category(&choice);
+    // The base of the file names (the extension comes from what is inside)
+    // and the folder; chosen once, so a resumed download finds its parts.
     let out = {
         let mut st = m.lock();
+        let folder = st.settings.folder_for(category);
         let taken: Vec<PathBuf> = st
             .jobs
             .iter()
@@ -1313,6 +1393,11 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
         let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) else {
             return Ended::Stopped;
         };
+        if j.sort && j.path.is_none() {
+            j.dir = folder;
+        }
+        j.sort = false;
+        j.category = Some(category);
         let stem = j
             .name
             .clone()
@@ -1328,6 +1413,11 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
         out
     };
     m.notify();
+    if let Some(dir) = out.parent() {
+        if let Err(e) = std::fs::create_dir_all(dir) {
+            return Ended::Failed(format!("can't create {}: {e}", dir.display()));
+        }
+    }
 
     let opts = MediaOptions {
         connections: settings
@@ -1586,9 +1676,21 @@ async fn run_torrent(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ende
     let Some(job) = m.job(id) else {
         return Ended::Stopped;
     };
-    let mut opts = torrent_options(&m.settings());
+    let settings = m.settings();
+    let mut opts = torrent_options(&settings);
     opts.out_dir = job.dir.clone();
     opts.only_files = job.torrent_files.clone();
+    // Sorting by type: the folder is chosen once the file list is known.
+    let sorted_into: Arc<Mutex<Option<PathBuf>>> = Arc::default();
+    if job.sort && job.path.is_none() {
+        let slot = sorted_into.clone();
+        opts.out_dir = settings.download_dir.clone();
+        opts.choose_folder = Some(relay_engine::ChooseFolder(Arc::new(move |files| {
+            let dir = settings.folder_for(torrent_category(files));
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir.clone());
+            dir
+        })));
+    }
     let (choose, choice) = watch::channel(job.torrent_files.clone());
     opts.file_choice = Some(choice);
     if let Some(r) = m.lock().running.get_mut(&id) {
@@ -1609,6 +1711,19 @@ async fn run_torrent(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ende
                 j.name = Some(name.clone());
             }
             if let Some(info) = &p.info {
+                if let Some(dir) = sorted_into.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    j.dir = dir;
+                    j.sort = false;
+                }
+                if j.category.is_none() {
+                    let chosen: Vec<TorrentFile> = info
+                        .files
+                        .iter()
+                        .filter(|f| TorrentMeta::is_chosen(&j.torrent_files, f.index))
+                        .cloned()
+                        .collect();
+                    j.category = Some(torrent_category(&chosen));
+                }
                 keep_torrent_meta(j, info, &p.file_progress);
             } else {
                 j.downloaded = j.total.map_or(p.downloaded, |t| p.downloaded.min(t));

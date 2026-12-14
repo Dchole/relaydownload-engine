@@ -68,8 +68,8 @@ pub use reqwest;
 pub use sources::{plan, select_sources, Plan, Rejected, Request, Selection, Target};
 #[cfg(feature = "torrent")]
 pub use torrent::{
-    download_torrent, torrent_info, PeerConnection, PeerInfo, TorrentFile, TorrentInfo,
-    TorrentOptions, TorrentOutcome, TorrentProgress, TorrentState, TorrentSummary,
+    download_torrent, torrent_info, ChooseFolder, PeerConnection, PeerInfo, TorrentFile,
+    TorrentInfo, TorrentOptions, TorrentOutcome, TorrentProgress, TorrentState, TorrentSummary,
 };
 pub use verify::{Algorithm, Checksum, Checksums, Hasher, Pieces};
 

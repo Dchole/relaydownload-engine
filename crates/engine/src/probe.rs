@@ -26,6 +26,9 @@ pub struct RemoteFile {
     /// The file's hash from a `Digest` (RFC 3230) or `Repr-Digest` (RFC 9530)
     /// header.
     pub digest: Option<Checksum>,
+    /// What the server says the file is (`Content-Type`, without parameters
+    /// such as the charset), lowercase.
+    pub content_type: Option<String>,
 }
 
 /// Ask for byte 0 only: a `206` reply carries the total size and proves that
@@ -63,6 +66,9 @@ pub async fn probe(client: &Client, url: &str) -> Result<RemoteFile> {
         text(header::HeaderName::from_static("digest")).as_deref(),
         text(header::HeaderName::from_static("repr-digest")).as_deref(),
     );
+    let content_type = text(header::CONTENT_TYPE)
+        .and_then(|t| Some(t.split(';').next()?.trim().to_ascii_lowercase()))
+        .filter(|t| !t.is_empty());
     let filename = text(header::CONTENT_DISPOSITION)
         .and_then(|cd| filename_from_disposition(&cd))
         .or_else(|| final_url.path_segments()?.next_back().map(decode))
@@ -93,6 +99,7 @@ pub async fn probe(client: &Client, url: &str) -> Result<RemoteFile> {
             mirrors,
             metalink,
             digest,
+            content_type,
         })
     } else {
         // A full 200 response: the server ignored Range. Don't read the body.
@@ -106,6 +113,7 @@ pub async fn probe(client: &Client, url: &str) -> Result<RemoteFile> {
             mirrors,
             metalink,
             digest,
+            content_type,
         })
     }
 }

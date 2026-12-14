@@ -14,7 +14,8 @@ async fn downloads_a_torrent() {
     let _ = std::fs::remove_dir_all(&work);
     let album = work.join("source").join("album");
     std::fs::create_dir_all(album.join("sub")).unwrap();
-    std::fs::write(album.join("one.bin"), vec![1u8; 300_000]).unwrap();
+    // The largest file is a video: the torrent is sorted into Video.
+    std::fs::write(album.join("one.mkv"), vec![1u8; 300_000]).unwrap();
     std::fs::write(album.join("sub").join("two.bin"), vec![2u8; 200_000]).unwrap();
 
     let seeder = Session::new_with_opts(
@@ -99,14 +100,14 @@ async fn downloads_a_torrent() {
     // stopping the sharing completes the job.
     m.pause(id);
     let job = wait(Status::Completed).await;
-    let folder = work.join("downloads").join("album");
+    let folder = work.join("downloads").join("Video").join("album");
     assert_eq!(job.path.as_deref(), Some(folder.as_path()));
     assert_eq!(job.total, Some(500_000));
     let mut files = job.files.clone();
     files.sort();
     assert_eq!(
         files,
-        [folder.join("one.bin"), folder.join("sub").join("two.bin")]
+        [folder.join("one.mkv"), folder.join("sub").join("two.bin")]
     );
     assert_eq!(
         std::fs::read(folder.join("sub").join("two.bin")).unwrap(),
@@ -115,6 +116,7 @@ async fn downloads_a_torrent() {
 
     m.remove(id, true);
     assert!(!folder.exists(), "files and their folders are deleted");
+    assert_eq!(job.dir, work.join("downloads").join("Video"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

@@ -4,7 +4,7 @@
 mod common;
 
 use common::{serve, test_data, ServerOptions};
-use relay_manager::{AddRequest, Job, JobId, Kind, Manager, Schedule, Settings, Status};
+use relay_manager::{AddRequest, Category, Job, JobId, Kind, Manager, Schedule, Settings, Status};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -95,10 +95,72 @@ async fn a_name_asked_for_replaces_the_servers() {
         })
         .unwrap();
     let job = wait_for(&m, id, 30, completed).await;
-    let path = work.join("downloads").join("Lecture 4 – notes.html");
+    let path = work
+        .join("downloads/Documents")
+        .join("Lecture 4 – notes.html");
     assert_eq!(job.path.as_deref(), Some(path.as_path()));
     assert_eq!(job.name.as_deref(), Some("Lecture 4 – notes.html"));
     assert_eq!(std::fs::read(&path).unwrap(), *data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_are_sorted_into_folders_by_type() {
+    let work = temp_dir("sorted");
+    let downloads = work.join("downloads");
+    let data = Arc::new(test_data(100_000, 4));
+    let server = |filename: &str, content_type: Option<&str>| {
+        serve(
+            data.clone(),
+            ServerOptions {
+                filename: Some(filename.into()),
+                content_type: content_type.map(Into::into),
+                ..Default::default()
+            },
+        )
+    };
+    let m = open(&work);
+    let run = |url: String, dir: Option<PathBuf>| {
+        let id = m
+            .add(AddRequest {
+                sources: vec![url],
+                dir,
+                ..Default::default()
+            })
+            .unwrap();
+        wait_for(&m, id, 30, completed)
+    };
+
+    // By the name the server gives, not the link's.
+    let film = server("Film (2024).mkv", None).await;
+    let job = run(film.url.clone(), None).await;
+    assert_eq!(job.path, Some(downloads.join("Video/Film (2024).mkv")));
+    assert_eq!(job.category, Some(Category::Video));
+    assert!(!job.sort);
+    // No extension: what the server says it is.
+    let setup = server("", Some("application/x-msdownload")).await;
+    let job = run(setup.url.replace("file.bin", "get"), None).await;
+    assert_eq!(job.path, Some(downloads.join("Programs/get")));
+    // Neither: the download folder itself.
+    let job = run(server("data", None).await.url, None).await;
+    assert_eq!(job.path, Some(downloads.join("data")));
+    // A folder chosen for it wins.
+    let job = run(server("b.zip", None).await.url, Some(work.join("mine"))).await;
+    assert_eq!(job.path, Some(work.join("mine/b.zip")));
+
+    // A type's folder can be moved; sorting can be turned off.
+    let mut s = m.settings();
+    s.type_folders
+        .insert(Category::Archives, work.join("all archives"));
+    m.set_settings(s.clone()).unwrap();
+    let job = run(server("c.zip", None).await.url, None).await;
+    assert_eq!(job.path, Some(work.join("all archives/c.zip")));
+    m.set_settings(Settings {
+        sort_by_type: false,
+        ..s
+    })
+    .unwrap();
+    let job = run(server("d.mp3", None).await.url, None).await;
+    assert_eq!(job.path, Some(downloads.join("d.mp3")));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -542,7 +604,7 @@ async fn downloads_a_video_stream() {
     assert_eq!(m.job(id).unwrap().kind, Kind::Media);
     assert_eq!(m.job(id).unwrap().name.as_deref(), Some("show"));
     let job = wait_for(&m, id, 30, completed).await;
-    let path = work.join("downloads").join("show.ts");
+    let path = work.join("downloads/Video").join("show.ts");
     assert_eq!(job.path.as_deref(), Some(path.as_path()));
     assert_eq!(job.name.as_deref(), Some("show.ts"));
     assert_eq!(std::fs::read(&path).unwrap(), parts.concat());

@@ -47,6 +47,9 @@ It's written in **Rust** (`crates/`).
   (`Manager::open_with_vault`) instead of the settings file, written in the background so a
   slow or locked vault never holds up the caller
 - Download queue: a limit on downloads at once, list kept between runs
+- Sorting downloads into folders by type (Video, Music, Documents, Archives, Programs), from the
+  file's name once the server has given it, else its `Content-Type`; a torrent by its largest
+  file (`Settings::sort_by_type`, `relay_manager::Category`)
 - Scheduler: downloads only in chosen hours and days, started by hand outside them
 - Batch links: `https://example.com/img[001-120].jpg` stands for 120 downloads
 - Local API for other programs to control the app (protocol and client)

@@ -46,6 +46,10 @@ pub struct ServerOptions {
     /// While set, connections are dropped without an answer, and transfers
     /// stop mid-body: like the network going away.
     pub offline: Option<Arc<AtomicBool>>,
+    /// The name in `Content-Disposition` (default "file.bin"); "" for none.
+    pub filename: Option<String>,
+    /// A `Content-Type` header.
+    pub content_type: Option<String>,
 }
 
 impl ServerOptions {
@@ -180,10 +184,19 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
             _ => (0, size - 1, "200 OK"),
         };
         let mut resp = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"test-{size}\"\r\n\
-             Content-Disposition: attachment; filename=\"file.bin\"\r\n",
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"test-{size}\"\r\n",
             end - start + 1
         );
+        match opts.filename.as_deref() {
+            Some("") => {}
+            name => resp.push_str(&format!(
+                "Content-Disposition: attachment; filename=\"{}\"\r\n",
+                name.unwrap_or("file.bin")
+            )),
+        }
+        if let Some(t) = &opts.content_type {
+            resp.push_str(&format!("Content-Type: {t}\r\n"));
+        }
         if !opts.no_ranges {
             resp.push_str("Accept-Ranges: bytes\r\n");
         }
