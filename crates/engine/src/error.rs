@@ -27,6 +27,9 @@ pub enum Error {
     PiecesDontFit(u64),
     #[error("{0}")]
     NoSources(String),
+    /// No source answered, because of the network or a failing server.
+    #[error("{0}")]
+    Unreachable(String),
     #[error("torrent: {0}")]
     Torrent(String),
     #[error("bad metalink {0}")]
@@ -40,3 +43,63 @@ pub enum Error {
 }
 
 pub type Result<T, E = Error> = std::result::Result<T, E>;
+
+impl Error {
+    /// A network problem that may go away by itself: a dropped or timed-out
+    /// connection, a busy or failing server (5xx, 408, 429). Trying again
+    /// later can work. Not: a missing file, refused access, a full disk, a
+    /// damaged file.
+    pub fn is_transient(&self) -> bool {
+        let status = |code: u16| code >= 500 || code == 408 || code == 429;
+        match self {
+            Error::Http(e) => {
+                !e.is_builder() && !e.is_redirect() && e.status().is_none_or(|s| status(s.as_u16()))
+            }
+            Error::Io(e) => network_io(e),
+            Error::Status(code) | Error::RangeIgnored(code) => status(*code),
+            Error::Busy(_) | Error::ClosedEarly | Error::Timeout | Error::Unreachable(_) => true,
+            // The connection ended before the whole file arrived.
+            Error::Incomplete { .. } => true,
+            _ => false,
+        }
+    }
+}
+
+impl Error {
+    /// A few words on a network error, for a status line: "can't connect
+    /// to the server", "the connection was lost"…
+    pub fn brief(&self) -> String {
+        match self {
+            Error::Http(e) if e.is_connect() => "can't connect to the server".into(),
+            Error::Http(e) if e.is_timeout() => "the server stopped answering".into(),
+            Error::Http(e) => match e.status() {
+                Some(s) => format!("the server answered HTTP {}", s.as_u16()),
+                None => "the connection was lost".into(),
+            },
+            Error::Io(e) if network_io(e) => "the connection was lost".into(),
+            Error::ClosedEarly | Error::Incomplete { .. } => "the connection was lost".into(),
+            Error::Timeout => "no data for a while".into(),
+            Error::Busy(code) => format!("the server is busy (HTTP {code})"),
+            Error::Status(code) => format!("the server answered HTTP {code}"),
+            other => other.to_string(),
+        }
+    }
+}
+
+/// An I/O error from a connection rather than from the disk.
+fn network_io(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(
+        e.kind(),
+        ConnectionReset
+            | ConnectionAborted
+            | ConnectionRefused
+            | NotConnected
+            | BrokenPipe
+            | TimedOut
+            | UnexpectedEof
+            | NetworkDown
+            | NetworkUnreachable
+            | HostUnreachable
+    )
+}

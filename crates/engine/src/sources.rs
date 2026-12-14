@@ -92,6 +92,16 @@ pub async fn select_sources(
         .position(|(_, i)| i.ranges && size_ok(i))
         .or_else(|| infos.iter().position(|(_, i)| size_ok(i)));
     let Some(r) = reference else {
+        if let Some(e) = first_error
+            .as_ref()
+            .filter(|e| infos.is_empty() && e.is_transient())
+        {
+            return Err(Error::Unreachable(if candidates.len() == 1 {
+                unreachable(e)
+            } else {
+                format!("no source could be reached; the first: {}", unreachable(e))
+            }));
+        }
         return Err(Error::NoSources(match (expected_size, infos.is_empty()) {
             (_, true) => match first_error {
                 Some(e) if candidates.len() == 1 => unreachable(&e),

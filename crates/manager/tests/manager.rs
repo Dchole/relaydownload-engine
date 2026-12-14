@@ -219,13 +219,31 @@ async fn failures_are_reported_and_can_be_retried() {
     let m = open(&work);
     m.set_settings(Settings {
         timeout_secs: 2,
+        auto_retries: 2,
         ..m.settings()
     })
     .unwrap();
     let url = format!("http://127.0.0.1:{port}/x.bin");
     let id = add(&m, &url);
+
+    // A network failure: it waits to be tried again by itself, a minute
+    // later, then five; resuming tries at once. The error stays meanwhile.
+    let job = wait_for(&m, id, 30, |j| j.retry_at.is_some()).await;
+    assert_eq!(job.status, Status::Queued);
+    assert_eq!(job.retries, 1);
+    let wait = job.retry_at.unwrap() - job.added;
+    assert!((59..=61).contains(&wait), "{wait}");
+    assert!(job.error.is_some());
+    m.resume(id);
+    let job = wait_for(&m, id, 30, |j| j.retries == 2 && j.retry_at.is_some()).await;
+    assert_eq!(job.status, Status::Queued);
+    let wait = job.retry_at.unwrap() - dm_manager_now();
+    assert!((295..=301).contains(&wait), "{wait}");
+    // Out of retries: it fails.
+    m.resume(id);
     let job = wait_for(&m, id, 30, |j| j.status == Status::Failed).await;
     assert!(job.error.is_some());
+    assert_eq!(job.retry_at, None);
 
     assert!(m
         .add(AddRequest {
@@ -255,7 +273,16 @@ async fn failures_are_reported_and_can_be_retried() {
     m.resume(id);
     let job = m.job(id).unwrap();
     assert_eq!(job.status, Status::Queued);
-    assert_eq!(job.error, None);
+    assert_eq!(job.retries, 0);
+    // The reason stays in view until it completes.
+    assert!(job.error.is_some());
+}
+
+fn dm_manager_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

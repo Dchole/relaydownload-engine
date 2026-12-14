@@ -154,6 +154,28 @@ enum Ended {
     Completed,
     Stopped,
     Failed(String),
+    /// Failed because of the network: trying again later may work.
+    Network(String),
+}
+
+impl From<dm_engine::Error> for Ended {
+    fn from(e: dm_engine::Error) -> Self {
+        if e.is_transient() {
+            Ended::Network(e.to_string())
+        } else {
+            Ended::Failed(e.to_string())
+        }
+    }
+}
+
+/// When to try a download again by itself after its `n`th network failure
+/// (from 0): after 1, 5, then 15 minutes.
+fn retry_delay(n: u32) -> u64 {
+    match n {
+        0 => 60,
+        1 => 5 * 60,
+        _ => 15 * 60,
+    }
 }
 
 fn client_for(settings: &Settings, browser: Option<&BrowserContext>) -> Result<Client, String> {
@@ -397,7 +419,8 @@ impl Manager {
                 j.forced = true;
                 if matches!(j.status, Status::Paused | Status::Failed | Status::Queued) {
                     j.status = Status::Queued;
-                    j.error = None;
+                    j.retry_at = None;
+                    j.retries = 0;
                     st.dirty = true;
                 }
             }
@@ -491,6 +514,8 @@ impl Manager {
                     Status::Queued
                 },
                 error: None,
+                retry_at: None,
+                retries: 0,
                 total: None,
                 downloaded: 0,
                 uploaded: 0,
@@ -520,6 +545,7 @@ impl Manager {
             } else if let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) {
                 if j.status == Status::Queued {
                     j.status = Status::Paused;
+                    j.retry_at = None;
                     st.dirty = true;
                 }
             }
@@ -528,14 +554,19 @@ impl Manager {
         self.schedule();
     }
 
-    /// Queue a paused or failed download again.
+    /// Queue a paused or failed download again. One waiting to be tried
+    /// again by itself is tried now. (Its last error stays until it
+    /// completes.)
     pub fn resume(&self, id: JobId) {
         {
             let mut st = self.lock();
             if let Some(j) = st.jobs.iter_mut().find(|j| j.id == id && !j.removing) {
                 if matches!(j.status, Status::Paused | Status::Failed) {
                     j.status = Status::Queued;
-                    j.error = None;
+                    j.retries = 0;
+                    st.dirty = true;
+                } else if j.status == Status::Queued && j.retry_at.is_some() {
+                    j.retry_at = None;
                     st.dirty = true;
                 }
             }
@@ -775,13 +806,27 @@ impl Manager {
                 tick.tick().await;
                 let Some(inner) = weak.upgrade() else { break };
                 let m = Manager { inner };
-                let (dirty, progress, window) = {
+                let (dirty, progress, window, retry) = {
                     let mut st = m.lock();
                     let now = st.settings.schedule.allows_now();
                     let changed = now != st.in_window;
                     st.in_window = now;
-                    (st.dirty, st.progress_dirty, changed)
+                    // Downloads whose time to try again has come.
+                    let secs = now_secs();
+                    let mut retry = false;
+                    for j in &mut st.jobs {
+                        if j.retry_at.is_some_and(|t| t <= secs) {
+                            j.retry_at = None;
+                            retry = true;
+                        }
+                    }
+                    st.dirty |= retry;
+                    (st.dirty, st.progress_dirty, changed, retry)
                 };
+                if retry {
+                    m.notify();
+                    m.schedule();
+                }
                 if window {
                     m.keep_to_schedule();
                     m.schedule();
@@ -839,9 +884,9 @@ impl Manager {
                 .or_else(|| {
                     (in_window && active < max)
                         .then(|| {
-                            st.jobs
-                                .iter()
-                                .position(|j| j.status == Status::Queued && !j.removing)
+                            st.jobs.iter().position(|j| {
+                                j.status == Status::Queued && !j.removing && j.retry_at.is_none()
+                            })
                         })
                         .flatten()
                 });
@@ -850,7 +895,7 @@ impl Manager {
             };
             let j = &mut st.jobs[i];
             j.status = Status::Starting;
-            j.error = None;
+            j.retry_at = None;
             j.live = Live::default();
             let (id, kind) = (j.id, j.kind);
             let cancel = CancellationToken::new();
@@ -915,7 +960,23 @@ impl Manager {
                 j.live.known_peers = 0;
                 j.live.peer_list.clear();
                 j.live.detail.clear();
+                j.live.waiting = None;
                 j.forced = false;
+                let auto_retries = st.settings.auto_retries;
+                let j = &mut st.jobs[i];
+                let ended = match ended {
+                    // Not when quitting: it starts again with the app.
+                    Ended::Network(_) if after == After::Requeue => Ended::Stopped,
+                    Ended::Network(e) if j.retries < auto_retries => {
+                        j.status = Status::Queued;
+                        j.retry_at = Some(now_secs() + retry_delay(j.retries));
+                        j.retries += 1;
+                        j.error = Some(e);
+                        Ended::Stopped
+                    }
+                    Ended::Network(e) => Ended::Failed(e),
+                    other => other,
+                };
                 if matches!(ended, Ended::Completed | Ended::Failed(_)) {
                     st.finished_any = true;
                 }
@@ -923,6 +984,8 @@ impl Manager {
                 match ended {
                     Ended::Completed => {
                         j.status = Status::Completed;
+                        j.error = None;
+                        j.retries = 0;
                         j.finished = Some(now_secs());
                         if let Some(b) = &mut j.browser {
                             b.cookies.clear();
@@ -931,9 +994,10 @@ impl Manager {
                             j.downloaded = t;
                         }
                     }
+                    Ended::Stopped if j.retry_at.is_some() => {}
                     Ended::Stopped if after == After::Requeue => j.status = Status::Queued,
                     Ended::Stopped => j.status = Status::Paused,
-                    Ended::Failed(e) => {
+                    Ended::Failed(e) | Ended::Network(e) => {
                         j.status = Status::Failed;
                         j.error = Some(e);
                     }
@@ -1116,7 +1180,7 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
     let plan = tokio::select! {
         r = plan(&client, &request) => match r {
             Ok(p) => p,
-            Err(e) => return Ended::Failed(e.to_string()),
+            Err(e) => return e.into(),
         },
         _ = cancel.cancelled() => return Ended::Stopped,
     };
@@ -1191,6 +1255,7 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
             j.live.pieces_verified = p.pieces_verified;
             j.live.pieces_total = p.pieces_total;
             j.live.pieces_repaired = p.pieces_repaired;
+            j.live.waiting = p.retrying;
         });
     };
     let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -1204,7 +1269,7 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
     match result {
         Ok(Ok(Outcome::Completed(_))) => Ended::Completed,
         Ok(Ok(Outcome::Paused { .. })) => Ended::Stopped,
-        Ok(Err(e)) => Ended::Failed(e.to_string()),
+        Ok(Err(e)) => e.into(),
         Err(e) => Ended::Failed(format!("internal error: {e}")),
     }
 }
@@ -1226,7 +1291,7 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
     let info = tokio::select! {
         r = dm_engine::media_info(&client, &url) => match r {
             Ok(i) => i,
-            Err(e) => return Ended::Failed(e.to_string()),
+            Err(e) => return e.into(),
         },
         _ = cancel.cancelled() => return Ended::Stopped,
     };
@@ -1335,7 +1400,7 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
             Ended::Completed
         }
         Ok(Ok(MediaOutcome::Paused)) => Ended::Stopped,
-        Ok(Err(e)) => Ended::Failed(e.to_string()),
+        Ok(Err(e)) => e.into(),
         Err(e) => Ended::Failed(format!("internal error: {e}")),
     }
 }

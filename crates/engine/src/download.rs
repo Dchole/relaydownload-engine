@@ -58,8 +58,15 @@ pub struct Options {
     pub read_timeout: Duration,
     /// Don't split a segment into halves smaller than this.
     pub min_split: u64,
-    /// Retries per segment before the download fails.
+    /// Retries per connection before it hands its segment back. With other
+    /// connections still receiving data, it then stands down; otherwise it
+    /// keeps trying, every 10 seconds at most.
     pub max_retries: u32,
+    /// How long to keep trying through network trouble (dropped
+    /// connections, timeouts, a busy or failing server) while no data at
+    /// all arrives, before the download fails. Errors that waiting can't
+    /// fix, such as a missing file, fail it at once.
+    pub patience: Duration,
     /// How often progress is saved for resuming.
     pub checkpoint_every: Duration,
     /// Gap between opening the first connections. Opening dozens in the same
@@ -82,6 +89,7 @@ impl Default for Options {
             read_timeout: Duration::from_secs(30),
             min_split: 512 * 1024,
             max_retries: 5,
+            patience: Duration::from_secs(5 * 60),
             checkpoint_every: Duration::from_secs(1),
             connect_stagger: Duration::from_millis(20),
             events: None,
@@ -141,6 +149,10 @@ pub struct Progress {
     /// 0 without piece hashes.
     pub pieces_total: usize,
     pub sources: Vec<SourceStatus>,
+    /// Nothing has arrived for a while and the connections are trying
+    /// again: the last error, in a few words ("the connection was lost",
+    /// "the server is busy (HTTP 503)"…).
+    pub retrying: Option<String>,
 }
 
 #[derive(Debug)]
@@ -468,11 +480,34 @@ struct Shared {
     stop: CancellationToken,
     failure: Mutex<Option<Error>>,
     started: Instant,
+    /// When data last arrived, in milliseconds since `started`.
+    last_data: AtomicU64,
+    /// The last network error a connection retried after.
+    last_error: Mutex<Option<String>>,
 }
 
 impl Shared {
     fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
+    }
+
+    fn data_arrived(&self) {
+        self.last_data
+            .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// How long since any connection received data.
+    fn starved_for(&self) -> Duration {
+        let last = Duration::from_millis(self.last_data.load(Ordering::Relaxed));
+        self.started.elapsed().saturating_sub(last)
+    }
+
+    /// The last error, while nothing has arrived for a few seconds.
+    fn retrying(&self) -> Option<String> {
+        if self.starved_for() < Duration::from_secs(3) {
+            return None;
+        }
+        self.last_error.lock().unwrap().clone()
     }
 }
 
@@ -565,6 +600,8 @@ async fn segmented(
         stop: cancel.child_token(),
         failure: Mutex::new(None),
         started,
+        last_data: AtomicU64::new(0),
+        last_error: Mutex::new(None),
     });
     let save = |sh: &Shared| {
         let b = sh.book.lock().unwrap();
@@ -598,6 +635,7 @@ async fn segmented(
             pieces_verified: verified,
             pieces_total: total,
             sources: b.sources.iter().map(Src::status).collect(),
+            retrying: sh.retrying(),
         });
     };
 
@@ -689,7 +727,7 @@ async fn segmented(
         .map(Src::status)
         .collect();
     drop(sh); // close the file before renaming it (required on Windows)
-    fs::rename(&part, out)?;
+    rename_into_place(&part, out).await?;
     let _ = fs::remove_file(&state_path);
     Ok(Outcome::Completed(Summary {
         path: out.to_owned(),
@@ -869,6 +907,38 @@ enum Fetched {
     Done,
     /// This connection was surplus for its source and stands down.
     Retired,
+    /// This connection kept failing while others work: it stands down and
+    /// its segment goes back to them.
+    GaveUp,
+}
+
+/// Data arrived lately, so other connections are working.
+fn others_deliver(sh: &Shared) -> bool {
+    sh.starved_for() < Duration::from_secs(5)
+}
+
+/// Rename the finished `.part` file to its name. On Windows a virus scanner
+/// often has a new file open for a moment, which makes the rename fail
+/// ("used by another process"); it is tried again for a few seconds.
+async fn rename_into_place(part: &Path, out: &Path) -> Result<()> {
+    let mut tries = 0;
+    loop {
+        match fs::rename(part, out) {
+            Ok(()) => return Ok(()),
+            Err(e) if tries < 25 && in_use(&e) => {
+                tries += 1;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+/// Another program has the file open (Windows: sharing violation, lock
+/// violation, or access denied while it's being scanned).
+fn in_use(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(32 | 33))
+        || (cfg!(windows) && e.kind() == std::io::ErrorKind::PermissionDenied)
 }
 
 /// One connection: claim a segment, fetch it, repeat until nothing is left.
@@ -901,6 +971,7 @@ async fn worker(id: usize, mut src: usize, delay: Duration, sh: Arc<Shared>) {
                 counted = false;
                 break;
             }
+            Ok(Fetched::GaveUp) => break,
             Err(e) => {
                 fail(&sh, e);
                 break;
@@ -923,25 +994,27 @@ async fn fetch_with_retries(sh: &Shared, seg: usize, src: &mut usize) -> Result<
                 return Ok(f);
             }
             Err(_) if sh.stop.is_cancelled() => return Ok(Fetched::Done),
-            Err(e @ Error::PieceKeepsFailing { .. }) => return Err(e),
             Err(e) => e,
         };
+        // Waiting can't fix some errors: a missing file, a full disk…
+        let transient = err.is_transient();
+        *sh.last_error.lock().unwrap() = Some(err.brief());
         attempt += 1;
-        let delay = if let Error::Busy(_) = err {
-            // Not the source's fault: it is full. Stand down if it has more
-            // connections than it allows, else wait and retry.
-            if sh.book.lock().unwrap().on_busy(*src, &sh.opts) {
-                return Ok(Fetched::Done); // the worker loop retires us
-            }
-            if attempt > sh.opts.max_retries {
-                return Err(err);
-            }
-            Duration::from_millis(500 * attempt as u64)
-        } else {
+        let busy = matches!(err, Error::Busy(_));
+        if busy && sh.book.lock().unwrap().on_busy(*src, &sh.opts) {
+            // Not the source's fault: it is full, and this connection is
+            // one more than it allows.
+            return Ok(Fetched::Done); // the worker loop retires us
+        }
+        if !busy {
             let moved = {
                 let mut b = sh.book.lock().unwrap();
                 b.sources[*src].failures += 1;
-                if b.sources[*src].failures >= SOURCE_MAX_FAILURES {
+                // A source that keeps failing while others deliver is at
+                // fault; when nothing arrives from anywhere, it's the network.
+                if !transient
+                    || (b.sources[*src].failures >= SOURCE_MAX_FAILURES && others_deliver(sh))
+                {
                     b.drop_source(*src, err.to_string(), &sh.opts);
                 }
                 match b.best_source(&[]) {
@@ -956,15 +1029,23 @@ async fn fetch_with_retries(sh: &Shared, seg: usize, src: &mut usize) -> Result<
                 attempt = 0; // a fresh start on another source
                 continue;
             }
-            if attempt > sh.opts.max_retries {
-                return Err(err);
-            }
-            // 0.2 s, then 2, 4, 8, 10, 10 ... seconds
-            if attempt == 1 {
-                Duration::from_millis(200)
-            } else {
-                Duration::from_secs((1u64 << (attempt - 1)).min(10))
-            }
+        }
+        if !transient || sh.starved_for() >= sh.opts.patience {
+            // Nothing at all has arrived for that long: give up.
+            return Err(err);
+        }
+        if attempt > sh.opts.max_retries && others_deliver(sh) {
+            // Others are still at it: leave this segment to them (it is
+            // released, and claimed again by whoever is free).
+            return Ok(Fetched::GaveUp);
+        }
+        let delay = if busy {
+            Duration::from_millis(500 * attempt.min(20) as u64)
+        } else if attempt == 1 {
+            Duration::from_millis(200)
+        } else {
+            // 2, 4, 8, then every 10 seconds while the network is down.
+            Duration::from_secs((1u64 << (attempt - 1).min(4)).min(10))
         };
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
@@ -1082,6 +1163,7 @@ async fn fetch(sh: &Shared, seg: usize, src: usize) -> Result<Fetched> {
             let mut complete = Vec::new();
             if n > 0 {
                 write_at(&sh.file, &chunk[..n as usize], pos)?;
+                sh.data_arrived();
                 sg.pos += n;
                 sh.done.fetch_add(n, Ordering::Relaxed);
                 sh.fetched.fetch_add(n, Ordering::Relaxed);
@@ -1215,7 +1297,7 @@ async fn single_stream(
     }
     file.sync_all()?;
     drop(file);
-    fs::rename(&part, out)?;
+    rename_into_place(&part, out).await?;
     Ok(Outcome::Completed(Summary {
         path: out.to_owned(),
         transferred: done,

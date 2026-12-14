@@ -18,7 +18,7 @@ It's written in **Rust** (`crates/`).
 - Dynamic segmentation (idle connections take half of the largest segment)
 - Preallocated file, each connection writes at its own offset
 - Pause / resume
-- Retries with backoff
+- Retries with backoff; waits out network outages (a dropped Wi-Fi, a restarting router)
 - Single-stream fallback when the server has no `Range` support
 - Connection reuse (keep-alive, HTTP/2)
 - Staggered connection start (avoids overflowing small servers' accept queues)
@@ -159,8 +159,21 @@ mirrors it lists in `Link: <…>; rel=duplicate` headers (RFC 6249), a Metalink 
 used, every source is probed; the first one that supports ranges (and has the Metalink's size,
 if there is one) becomes the reference, and the others must have the same size and the same
 bytes at the start, middle and end of the file. During the download, a source that fails three
-times in a row, or is blamed for three damaged pieces, is dropped and its connections move to
-the others. A damaged piece is fetched again from a different source.
+times in a row while the others still deliver, or is blamed for three damaged pieces, is
+dropped and its connections move to the others. A damaged piece is fetched again from a
+different source.
+
+**Network trouble.** A connection that drops, times out or gets a busy or failing server (5xx,
+408, 429) tries again: after 0.2, 2, 4 and 8 seconds, then every 10 seconds. One that keeps
+failing while others still receive data hands its part of the file back to them; it never
+fails the download on its own. When nothing arrives from anywhere, the download waits for the
+network, retrying, for up to 5 minutes (`Options::patience`) before it fails, and its progress
+says so (`Progress::retrying`, shown as "waiting for the network…" by the CLI). Errors that
+waiting can't fix, such as a missing file, refused access or a full disk, fail it at once. On
+Windows, renaming the finished file is tried again for a few seconds while another program
+(often a virus scanner) has it open. The download manager tries a download that failed because
+of the network again by itself, after 1, 5 and 15 minutes (`Settings::auto_retries`, 3 by
+default), and keeps the last error with the download until it completes.
 
 **Checksums.** With piece hashes (from a Metalink), every piece is checked as soon as it is on
 disk and a damaged one is fetched again on its own, not the whole file. A whole-file hash is
@@ -292,6 +305,9 @@ cargo test
 The tests start their own small HTTP server, so they need no network access. They check that
 many connections produce an identical file, that kept-alive connections carry several requests,
 pause and resume, the single-stream fallback, retries when connections drop mid-transfer,
+that a download waits out a network outage and carries on, that it fails once the network
+stays down longer than its patience, that connections which keep failing leave their part to
+the others,
 and checksums: damaged pieces are fetched again, a piece that is always damaged ends the download,
 a wrong whole-file hash fails it, and pieces left on disk by a paused download are checked on
 resume. With several servers they check that pieces come from every mirror, that mirrors with
@@ -300,7 +316,8 @@ are dropped, that mirrors, Metalinks and hashes the server advertises are found,
 server's connection limit is learned, and that tuning adds connections while that helps.
 The download manager's tests check the queue's limit on downloads at once, free file names
 for downloads with the same name, pause and resume, that downloads running at exit resume on the
-next start, removing a running download and its files, reporting and retrying failures, a
+next start, removing a running download and its files, reporting failures and retrying those
+caused by the network by themselves (keeping the error), a
 torrent job from a magnet link, a video stream job, that the schedule holds the queue (and
 sends running downloads back to it when it ends) while a download started by hand runs, that
 one speed limit covers all downloads and can be lifted while they run, and that an unusable

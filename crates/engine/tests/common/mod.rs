@@ -4,7 +4,7 @@
 
 #![allow(dead_code)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -43,6 +43,17 @@ pub struct ServerOptions {
     pub require: Vec<String>,
     /// Answer every request with a redirect to this URL.
     pub redirect: Option<String>,
+    /// While set, connections are dropped without an answer, and transfers
+    /// stop mid-body: like the network going away.
+    pub offline: Option<Arc<AtomicBool>>,
+}
+
+impl ServerOptions {
+    fn is_offline(&self) -> bool {
+        self.offline
+            .as_ref()
+            .is_some_and(|o| o.load(Ordering::SeqCst))
+    }
 }
 
 #[derive(Default)]
@@ -107,6 +118,9 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
                 Ok(n) => buf.extend_from_slice(&tmp[..n]),
             }
         };
+        if opts.is_offline() {
+            return;
+        }
         let head = String::from_utf8_lossy(&buf[..head_end]).to_lowercase();
         buf.drain(..head_end);
         let request_no = stats.requests.fetch_add(1, Ordering::SeqCst);
@@ -217,7 +231,7 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
             body.len()
         };
         for chunk in body[..limit].chunks(16 * 1024) {
-            if sock.write_all(chunk).await.is_err() {
+            if opts.is_offline() || sock.write_all(chunk).await.is_err() {
                 return;
             }
             let rate = match opts.slow_request {

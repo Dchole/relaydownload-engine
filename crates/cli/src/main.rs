@@ -463,11 +463,15 @@ impl ProgressView {
             let left = ui::left(t.saturating_sub(p.downloaded), speed);
             parts.push(Part::new(7, ui::steady(left, 12, false)));
         }
+        if p.retrying.is_some() {
+            // Nothing arriving: the connections are trying again.
+            parts.push(Part::new(8, paint(DIM, "waiting for the network…")));
+        }
         let live = p.sources.iter().filter(|s| s.dropped.is_none()).count();
         if live > 1 {
             parts.push(Part::new(3, paint(DIM, format!("{live} mirrors"))));
         }
-        if p.active_connections > 0 {
+        if p.active_connections > 0 && p.retrying.is_none() {
             parts.push(Part::new(
                 2,
                 paint(

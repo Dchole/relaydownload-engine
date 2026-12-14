@@ -98,8 +98,16 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaPick>,
     pub status: Status,
+    /// Why it failed. Kept when it's tried again, until it completes.
     #[serde(default)]
     pub error: Option<String>,
+    /// Queued to be tried again by itself at this time (Unix seconds),
+    /// after a network failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_at: Option<u64>,
+    /// Times it was tried again by itself since it last ran well.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retries: u32,
     #[serde(default)]
     pub total: Option<u64>,
     #[serde(default)]
@@ -163,6 +171,9 @@ pub struct Live {
     /// Remarks from planning: where mirrors and checksums came from, sources
     /// that were rejected.
     pub notes: Vec<String>,
+    /// Nothing has arrived for a while and it keeps trying: the network
+    /// error it is waiting out.
+    pub waiting: Option<String>,
 }
 
 /// A torrent's details, kept with the download.
@@ -247,4 +258,8 @@ pub struct AddRequest {
     /// Links ending in `.m3u8` or `.mpd` are streams anyway; this is for
     /// streams detected otherwise, and for choosing the quality.
     pub media: Option<MediaPick>,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }

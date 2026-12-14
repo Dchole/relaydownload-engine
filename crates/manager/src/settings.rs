@@ -20,6 +20,9 @@ pub struct Settings {
     pub discover_mirrors: bool,
     /// Seconds without data before a connection is retried.
     pub timeout_secs: u64,
+    /// Times to try again by itself a download that failed because of the
+    /// network (after 1, 5, then 15 minutes), before leaving it Failed.
+    pub auto_retries: u32,
     /// Keep sharing a finished torrent until this many times its size is
     /// uploaded. `None`: stop when complete. On by default, at 1.0 (give
     /// back as much as was taken), as torrent clients do.
@@ -66,6 +69,7 @@ impl Default for Settings {
             max_connections: 32,
             discover_mirrors: true,
             timeout_secs: 30,
+            auto_retries: 3,
             seed_ratio: Some(1.0),
             torrent_port: None,
             dht: true,

@@ -190,3 +190,122 @@ async fn retries_connections_that_drop_mid_transfer() {
     assert!(matches!(outcome, Outcome::Completed(_)), "got {outcome:?}");
     assert_eq!(std::fs::read(&out).unwrap(), *data);
 }
+
+/// The network goes away for a few seconds mid-download (the laptop changes
+/// Wi-Fi, the router restarts): the download waits and carries on, and its
+/// progress says why it's waiting meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waits_out_a_network_outage() {
+    use std::sync::atomic::AtomicBool;
+    let data = Arc::new(test_data(3 << 20, 21));
+    let offline = Arc::new(AtomicBool::new(false));
+    let opts = ServerOptions {
+        rate: Some(1 << 20),
+        offline: Some(offline.clone()),
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), opts).await;
+    let out = temp_dir("outage").join("out.bin");
+    let client = build_client(Duration::from_secs(2)).unwrap();
+    let remote = probe(&client, &srv.url).await.unwrap();
+    let opts = Options {
+        // Fewer retries than the outage lasts: each connection would have
+        // failed the download before.
+        max_retries: 1,
+        patience: Duration::from_secs(60),
+        ..options(4)
+    };
+    let (tx, mut rx) = watch::channel(Progress::default());
+    let run = tokio::spawn(async move {
+        download(
+            &client,
+            &Target::new(remote),
+            &out,
+            &opts,
+            CancellationToken::new(),
+            tx,
+        )
+        .await
+        .map(|o| (o, out))
+    });
+
+    // Cut it off once some of it has arrived, for 5 seconds.
+    while rx.borrow_and_update().downloaded < 500_000 {
+        rx.changed().await.unwrap();
+    }
+    offline.store(true, Ordering::SeqCst);
+    let mut waiting = None;
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < until {
+        if let Some(e) = rx.borrow().retrying.clone() {
+            waiting = Some(e);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    offline.store(false, Ordering::SeqCst);
+    assert!(waiting.is_some(), "progress never said it was retrying");
+
+    let (outcome, out) = run.await.unwrap().unwrap();
+    assert!(matches!(outcome, Outcome::Completed(_)), "got {outcome:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+    assert_eq!(rx.borrow().retrying, None);
+}
+
+/// With no data at all for longer than its patience, it does fail, with
+/// the network error.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn gives_up_when_the_network_stays_down() {
+    use std::sync::atomic::AtomicBool;
+    let data = Arc::new(test_data(2 << 20, 22));
+    let offline = Arc::new(AtomicBool::new(false));
+    let opts = ServerOptions {
+        rate: Some(1 << 20),
+        offline: Some(offline.clone()),
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), opts).await;
+    let out = temp_dir("down").join("out.bin");
+    let client = build_client(Duration::from_secs(2)).unwrap();
+    let remote = probe(&client, &srv.url).await.unwrap();
+    offline.store(true, Ordering::SeqCst);
+    let opts = Options {
+        patience: Duration::from_secs(3),
+        ..options(4)
+    };
+    let (tx, _rx) = watch::channel(Progress::default());
+    let started = std::time::Instant::now();
+    let err = download(
+        &client,
+        &Target::new(remote),
+        &out,
+        &opts,
+        CancellationToken::new(),
+        tx,
+    )
+    .await
+    .unwrap_err();
+    assert!(err.is_transient(), "{err}");
+    assert!(started.elapsed() >= Duration::from_secs(3));
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
+
+/// Connections that keep breaking hand their part to the others instead of
+/// failing the download, while data still arrives.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connections_that_keep_failing_leave_the_work_to_others() {
+    let data = Arc::new(test_data(4 << 20, 23));
+    let opts = ServerOptions {
+        fail_responses: 12,
+        cut_after: 60_000,
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), opts).await;
+    let out = temp_dir("leave").join("out.bin");
+    let opts = Options {
+        max_retries: 0,
+        ..options(4)
+    };
+    let outcome = fetch(&srv.url, &out, &opts, CancellationToken::new()).await;
+    assert!(matches!(outcome, Outcome::Completed(_)), "got {outcome:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+}
