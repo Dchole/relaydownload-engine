@@ -1,6 +1,6 @@
 //! What the manager keeps about each download.
 
-use dm_engine::{BrowserContext, MediaChoice, SourceStatus};
+use relay_engine::{BrowserContext, MediaChoice, SourceStatus};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::time::Duration;
@@ -19,7 +19,7 @@ pub enum Kind {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MediaPick {
-    /// The quality and audio track by id, as [`dm_engine::MediaInfo`]
+    /// The quality and audio track by id, as [`relay_engine::MediaInfo`]
     /// lists them. If the stream no longer has them (or none are given),
     /// `quality` and `language` choose. Only a sound track: just the sound.
     pub choice: MediaChoice,

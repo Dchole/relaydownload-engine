@@ -21,32 +21,32 @@ mod store;
 mod vault;
 
 pub use batch::{expand_batch, MAX_BATCH};
-pub use dm_engine::media::{find_ffmpeg, AudioTrack, StreamKind, Variant};
+pub use job::{
+    AddRequest, Job, JobId, Kind, Live, MediaPick, Peer, Status, TorrentEntry, TorrentMeta,
+};
+pub use relay_engine::media::{find_ffmpeg, AudioTrack, StreamKind, Variant};
 /// The HTTP client library, for front ends that fetch something of their
 /// own through [`Manager::client`].
-pub use dm_engine::reqwest;
-pub use dm_engine::reqwest::Url;
-pub use dm_engine::{
+pub use relay_engine::reqwest;
+pub use relay_engine::reqwest::Url;
+pub use relay_engine::{
     is_stream_type, is_stream_url, is_torrent, stream_name, unsupported_site, BrowserContext,
     Cookie, Found, FoundKind, Inspection, Login, MediaChoice, MediaInfo, Page, Quality,
     SourceStatus,
 };
 #[cfg(feature = "torrent")]
-pub use dm_engine::{TorrentFile, TorrentInfo};
-pub use job::{
-    AddRequest, Job, JobId, Kind, Live, MediaPick, Peer, Status, TorrentEntry, TorrentMeta,
-};
+pub use relay_engine::{TorrentFile, TorrentInfo};
 pub use schedule::{format_time, parse_time, Schedule};
 pub use settings::Settings;
 pub use vault::Vault;
 
-use dm_engine::reqwest::Client;
-use dm_engine::{
+use meter::Meter;
+use percent_encoding::percent_decode_str;
+use relay_engine::reqwest::Client;
+use relay_engine::{
     download, plan, with_login, Checksum, ClientOptions, Options, Outcome, Progress, Request,
     SpeedLimit,
 };
-use meter::Meter;
-use percent_encoding::percent_decode_str;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -158,8 +158,8 @@ enum Ended {
     Network(String),
 }
 
-impl From<dm_engine::Error> for Ended {
-    fn from(e: dm_engine::Error) -> Self {
+impl From<relay_engine::Error> for Ended {
+    fn from(e: relay_engine::Error) -> Self {
         if e.is_transient() {
             Ended::Network(e.to_string())
         } else {
@@ -179,7 +179,7 @@ fn retry_delay(n: u32) -> u64 {
 }
 
 fn client_for(settings: &Settings, browser: Option<&BrowserContext>) -> Result<Client, String> {
-    dm_engine::build_client_with(&ClientOptions {
+    relay_engine::build_client_with(&ClientOptions {
         connect_timeout: Duration::from_secs(settings.timeout_secs.max(1)),
         proxy: settings.proxy.clone().filter(|p| !p.trim().is_empty()),
         browser: browser.cloned(),
@@ -365,7 +365,7 @@ impl Manager {
             Some(b) => client_for(&settings, Some(b))?,
             None => self.lock().client.clone()?,
         };
-        dm_engine::media_info(&client, &with_login(url.trim(), &settings.logins))
+        relay_engine::media_info(&client, &with_login(url.trim(), &settings.logins))
             .await
             .map_err(|e| e.to_string())
     }
@@ -383,7 +383,7 @@ impl Manager {
             Some(b) => client_for(&settings, Some(b))?,
             None => self.lock().client.clone()?,
         };
-        dm_engine::inspect(&client, &with_login(url.trim(), &settings.logins))
+        relay_engine::inspect(&client, &with_login(url.trim(), &settings.logins))
             .await
             .map_err(|e| e.to_string())
     }
@@ -399,7 +399,7 @@ impl Manager {
             Some(b) => client_for(&settings, Some(b))?,
             None => self.lock().client.clone()?,
         };
-        dm_engine::is_web_page(&client, &with_login(url.trim(), &settings.logins))
+        relay_engine::is_web_page(&client, &with_login(url.trim(), &settings.logins))
             .await
             .map_err(|e| e.to_string())
     }
@@ -712,7 +712,7 @@ impl Manager {
         let settings = self.settings();
         let mut opts = torrent_options(&settings);
         opts.out_dir = dir.unwrap_or(settings.download_dir);
-        dm_engine::torrent_info(source, &opts, cancel)
+        relay_engine::torrent_info(source, &opts, cancel)
             .await
             .map_err(|e| e.to_string())
     }
@@ -1055,7 +1055,7 @@ fn guess_name(kind: Kind, source: &str) -> Option<String> {
             .split(['?', '&'])
             .find_map(|p| p.strip_prefix("dn="))
             .map(|n| decode(&n.replace('+', " "))),
-        Kind::Media => Some(dm_engine::stream_name(source)),
+        Kind::Media => Some(relay_engine::stream_name(source)),
         Kind::Http => {
             let path = source.split(['?', '#']).next()?;
             let (_, rest) = path.split_once("://")?;
@@ -1068,7 +1068,7 @@ fn guess_name(kind: Kind, source: &str) -> Option<String> {
 
 /// A name given for a file, made safe ("AC/DC: Live" → "AC-DC Live").
 fn safe_name(name: &str) -> Option<String> {
-    dm_engine::sanitize_filename(&name.replace(['/', '\\'], "-"))
+    relay_engine::sanitize_filename(&name.replace(['/', '\\'], "-"))
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -1275,7 +1275,7 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
 }
 
 async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
-    use dm_engine::{download_media, MediaOptions, MediaOutcome, MediaProgress, MediaStage};
+    use relay_engine::{download_media, MediaOptions, MediaOutcome, MediaProgress, MediaStage};
 
     let Some(job) = m.job(id) else {
         return Ended::Stopped;
@@ -1289,7 +1289,7 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
     m.edit(id, |j| j.live.detail = "Reading the stream".into());
     let url = with_login(&job.sources[0], &settings.logins);
     let info = tokio::select! {
-        r = dm_engine::media_info(&client, &url) => match r {
+        r = relay_engine::media_info(&client, &url) => match r {
             Ok(i) => i,
             Err(e) => return e.into(),
         },
@@ -1316,7 +1316,7 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
         let stem = j
             .name
             .clone()
-            .unwrap_or_else(|| dm_engine::stream_name(&j.sources[0]));
+            .unwrap_or_else(|| relay_engine::stream_name(&j.sources[0]));
         let out = j
             .path
             .get_or_insert_with(|| unique_path(&j.dir, &stem, &taken))
@@ -1413,7 +1413,7 @@ fn choose(info: &MediaInfo, pick: &MediaPick, settings: &Settings) -> MediaChoic
         .as_deref()
         .unwrap_or(&settings.video_quality)
         .parse()
-        .unwrap_or(dm_engine::Quality::Best);
+        .unwrap_or(relay_engine::Quality::Best);
     let language = pick
         .language
         .as_deref()
@@ -1472,8 +1472,8 @@ fn clock(secs: f64) -> String {
 }
 
 #[cfg(feature = "torrent")]
-fn torrent_options(s: &Settings) -> dm_engine::TorrentOptions {
-    dm_engine::TorrentOptions {
+fn torrent_options(s: &Settings) -> relay_engine::TorrentOptions {
+    relay_engine::TorrentOptions {
         out_dir: s.download_dir.clone(),
         seed_ratio: s.seed_ratio,
         listen_port: s.torrent_port,
@@ -1563,14 +1563,14 @@ fn keep_torrent_meta(j: &mut Job, info: &TorrentInfo, progress: &[u64]) {
 }
 
 #[cfg(feature = "torrent")]
-fn peer_of(p: &dm_engine::PeerInfo) -> Peer {
+fn peer_of(p: &relay_engine::PeerInfo) -> Peer {
     Peer {
         addr: p.addr.to_string(),
         client: p.client.clone(),
         connection: p.connection.map(|c| match c {
-            dm_engine::PeerConnection::Tcp => "TCP",
-            dm_engine::PeerConnection::Utp => "uTP",
-            dm_engine::PeerConnection::Proxy => "Proxy",
+            relay_engine::PeerConnection::Tcp => "TCP",
+            relay_engine::PeerConnection::Utp => "uTP",
+            relay_engine::PeerConnection::Proxy => "Proxy",
         }),
         downloaded: p.downloaded,
         uploaded: p.uploaded,
@@ -1581,7 +1581,7 @@ fn peer_of(p: &dm_engine::PeerInfo) -> Peer {
 
 #[cfg(feature = "torrent")]
 async fn run_torrent(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
-    use dm_engine::{download_torrent, TorrentOutcome, TorrentProgress, TorrentState};
+    use relay_engine::{download_torrent, TorrentOutcome, TorrentProgress, TorrentState};
 
     let Some(job) = m.job(id) else {
         return Ended::Stopped;
@@ -1684,7 +1684,7 @@ mod tests {
 
     #[test]
     fn free_names() {
-        let dir = std::env::temp_dir().join(format!("dm-names-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("relay-names-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(unique_path(&dir, "a.iso", &[]), dir.join("a.iso"));

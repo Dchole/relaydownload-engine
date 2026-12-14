@@ -1,7 +1,7 @@
 mod common;
 
 use common::{serve, test_data, ServerOptions};
-use dm_engine::{build_client, download, probe, Options, Outcome, Progress, Target};
+use relay_engine::{build_client, download, probe, Options, Outcome, Progress, Target};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("dm-test-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("relay-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

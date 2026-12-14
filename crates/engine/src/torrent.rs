@@ -249,7 +249,7 @@ async fn new_session(opts: &TorrentOptions, cancel: &CancellationToken) -> Resul
             ..Default::default()
         }),
         cancellation_token: Some(cancel.child_token()),
-        client_name_and_version: Some(concat!("dm/", env!("CARGO_PKG_VERSION")).to_owned()),
+        client_name_and_version: Some(concat!("Relay/", env!("CARGO_PKG_VERSION")).to_owned()),
         ..Default::default()
     };
     Session::new_with_opts(opts.out_dir.clone(), session_opts)

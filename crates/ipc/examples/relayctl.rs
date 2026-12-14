@@ -1,18 +1,18 @@
 //! Send one request to the running app and print the answer.
 //!
 //! ```text
-//! cargo run -p dm-ipc --example dmctl -- '{"cmd":"list"}'
-//! cargo run -p dm-ipc --example dmctl -- '{"cmd":"add","sources":["https://…"]}'
+//! cargo run -p relay-ipc --example relayctl -- '{"cmd":"list"}'
+//! cargo run -p relay-ipc --example relayctl -- '{"cmd":"add","sources":["https://…"]}'
 //! ```
 //!
-//! The data folder is the app's default, or `DM_DATA_DIR`.
+//! The data folder is the app's default, or `RELAY_DATA_DIR`.
 
-use dm_ipc::{Client, Endpoint, Request};
+use relay_ipc::{Client, Endpoint, Request};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     let Some(json) = std::env::args().nth(1) else {
-        eprintln!("usage: dmctl '{{\"cmd\":\"ping\"}}'");
+        eprintln!("usage: relayctl '{{\"cmd\":\"ping\"}}'");
         std::process::exit(2);
     };
     let request: Request = match serde_json::from_str(&json) {
@@ -22,7 +22,7 @@ async fn main() {
             std::process::exit(2);
         }
     };
-    let data_dir = dm_ipc::data_dir().expect("a data folder");
+    let data_dir = relay_ipc::data_dir().expect("a data folder");
     let endpoint = Endpoint::for_data_dir(&data_dir);
     let mut client = match Client::connect(&endpoint).await {
         Ok(c) => c,

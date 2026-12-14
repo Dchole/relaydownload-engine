@@ -4,7 +4,7 @@
 mod common;
 
 use common::{serve, test_data, ServerOptions, TestServer};
-use dm_engine::{
+use relay_engine::{
     build_client, download, plan, probe, select_sources, Algorithm, Checksums, Event, Options,
     Outcome, Pieces, Progress, Request, Summary, Target,
 };
@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 const PIECE: u64 = 128 * 1024;
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("dm-mirrors-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("relay-mirrors-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -57,7 +57,7 @@ async fn run(
     servers: &[&TestServer],
     checksums: Checksums,
     mut opts: Options,
-) -> (dm_engine::Result<Outcome>, Vec<Event>, PathBuf) {
+) -> (relay_engine::Result<Outcome>, Vec<Event>, PathBuf) {
     let client = build_client(Duration::from_secs(5)).unwrap();
     let mut target = Target::new(probe(&client, &servers[0].url).await.unwrap());
     target.sources = servers.iter().map(|s| s.url.clone()).collect();
@@ -75,7 +75,7 @@ async fn run(
     (result, events, out)
 }
 
-fn completed(result: dm_engine::Result<Outcome>) -> Summary {
+fn completed(result: relay_engine::Result<Outcome>) -> Summary {
     match result {
         Ok(Outcome::Completed(s)) => s,
         other => panic!("expected completion, got {other:?}"),
@@ -254,7 +254,7 @@ async fn finds_mirrors_and_checksum_the_server_advertises() {
     assert_eq!(plan.name, "file.bin");
 
     // Without discovery, only the given URL.
-    let plain = dm_engine::plan(
+    let plain = relay_engine::plan(
         &client,
         &Request {
             discover: false,

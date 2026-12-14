@@ -4,14 +4,14 @@
 mod common;
 
 use common::{serve, test_data, ServerOptions};
-use dm_manager::{AddRequest, Job, JobId, Kind, Manager, Schedule, Settings, Status};
+use relay_manager::{AddRequest, Job, JobId, Kind, Manager, Schedule, Settings, Status};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("dm-manager-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("relay-manager-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -237,7 +237,7 @@ async fn failures_are_reported_and_can_be_retried() {
     m.resume(id);
     let job = wait_for(&m, id, 30, |j| j.retries == 2 && j.retry_at.is_some()).await;
     assert_eq!(job.status, Status::Queued);
-    let wait = job.retry_at.unwrap() - dm_manager_now();
+    let wait = job.retry_at.unwrap() - relay_manager_now();
     assert!((295..=301).contains(&wait), "{wait}");
     // Out of retries: it fails.
     m.resume(id);
@@ -278,7 +278,7 @@ async fn failures_are_reported_and_can_be_retried() {
     assert!(job.error.is_some());
 }
 
-fn dm_manager_now() -> u64 {
+fn relay_manager_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -287,7 +287,7 @@ fn dm_manager_now() -> u64 {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sends_the_browsers_cookies_and_forgets_them_when_done() {
-    use dm_manager::{BrowserContext, Cookie};
+    use relay_manager::{BrowserContext, Cookie};
     let work = temp_dir("browser");
     let data = Arc::new(test_data(1_500_000, 7));
     let opts = ServerOptions {
@@ -573,7 +573,7 @@ struct MemoryVault {
     slow: Duration,
 }
 
-impl dm_manager::Vault for MemoryVault {
+impl relay_manager::Vault for MemoryVault {
     fn get(&self, name: &str) -> Result<Option<String>, String> {
         if self.broken {
             return Err("no vault".into());
@@ -611,8 +611,8 @@ fn settings_file(work: &Path) -> String {
     std::fs::read_to_string(work.join("data/settings.json")).unwrap()
 }
 
-fn login(site: &str, user: &str, password: &str) -> dm_manager::Login {
-    dm_manager::Login {
+fn login(site: &str, user: &str, password: &str) -> relay_manager::Login {
+    relay_manager::Login {
         site: site.into(),
         username: user.into(),
         password: password.into(),

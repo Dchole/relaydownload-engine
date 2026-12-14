@@ -1,12 +1,12 @@
 [package]
-name = "dm-manager"
+name = "relay-manager"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
-dm-engine = { version = "0.1.0", path = "../engine", default-features = false }
+relay-engine = { version = "0.1.0", path = "../engine", default-features = false }
 percent-encoding = "2.3.2"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
@@ -16,9 +16,9 @@ tokio-util = "0.7.20"
 # Pick the TLS backend; see crates/engine/Cargo.toml.
 [features]
 default = ["aws-lc", "torrent"]
-aws-lc = ["dm-engine/aws-lc"]
-ring = ["dm-engine/ring"]
-torrent = ["dm-engine/torrent"]
+aws-lc = ["relay-engine/aws-lc"]
+ring = ["relay-engine/ring"]
+torrent = ["relay-engine/torrent"]
 
 [dev-dependencies]
 # For the engine's test server, which the tests share.

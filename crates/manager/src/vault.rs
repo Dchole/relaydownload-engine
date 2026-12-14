@@ -8,8 +8,8 @@
 //! would without a vault, so nothing is lost.
 
 use crate::Settings;
-use dm_engine::reqwest::Url;
-use dm_engine::Login;
+use relay_engine::reqwest::Url;
+use relay_engine::Login;
 use std::collections::{HashMap, HashSet};
 
 /// A store for secrets, by name.

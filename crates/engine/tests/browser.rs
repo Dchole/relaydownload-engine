@@ -3,7 +3,7 @@
 mod common;
 
 use common::{serve, test_data, ServerOptions};
-use dm_engine::{
+use relay_engine::{
     build_browser_client, build_client, download, plan, BrowserContext, Cookie, Options, Outcome,
     Progress, Request,
 };
@@ -34,9 +34,9 @@ fn cookie(name: &str, value: &str, domain: &str) -> Cookie {
     }
 }
 
-async fn fetch(client: &dm_engine::reqwest::Client, url: &str, name: &str) -> Vec<u8> {
+async fn fetch(client: &relay_engine::reqwest::Client, url: &str, name: &str) -> Vec<u8> {
     let plan = plan(client, &request(url)).await.unwrap();
-    let dir = std::env::temp_dir().join(format!("dm-test-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("relay-test-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let out = dir.join("out.bin");

@@ -499,7 +499,7 @@ pub(crate) mod tests {
 
     #[test]
     fn merges_two_tracks() {
-        let dir = std::env::temp_dir().join(format!("dm-mp4-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("relay-mp4-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let (v, a, o) = (dir.join("v.mp4"), dir.join("a.mp4"), dir.join("out.mp4"));
         // Video: 3 fragments of 2 s (timescale 90000); audio: 4 of 1.5 s.

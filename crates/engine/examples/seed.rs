@@ -1,11 +1,11 @@
-//! Seed a file or folder on localhost, for trying `dm` with torrents offline.
+//! Seed a file or folder on localhost, for trying `relay` with torrents offline.
 //!
 //! ```text
-//! cargo run -p dm-engine --example seed -- PATH [WORK_DIR]
+//! cargo run -p relay-engine --example seed -- PATH [WORK_DIR]
 //! ```
 //!
 //! Writes `seed.torrent` into WORK_DIR (default: the current folder), prints
-//! the address to pass to `dm --peer` and a magnet link, then seeds until
+//! the address to pass to `relay --peer` and a magnet link, then seeds until
 //! Ctrl+C. Only talks to localhost: no DHT, trackers or discovery.
 //! `SEED_TRACKERS` (comma-separated URLs) are written into the torrent, as
 //! any real torrent has them; they are never contacted.

@@ -1,11 +1,11 @@
-//! `dm`: command-line front end for the download engine.
+//! `relay`: command-line front end for the download engine.
 
 mod media;
 mod torrent;
 mod ui;
 
 use clap::Parser;
-use dm_engine::{
+use relay_engine::{
     build_client_with, download, is_torrent, plan, with_credentials, Checksum, ClientOptions,
     Event, Options, Outcome, Progress, Request, SourceStatus, SpeedLimit,
 };
@@ -22,6 +22,7 @@ use ui::{paint, Part, BAD, BOLD, DIM};
 /// or over BitTorrent.
 #[derive(Parser)]
 #[command(
+    name = "relay",
     version,
     after_help = "Several URLs are mirrors of the same file. A .meta4 or .metalink path or URL \
                   is read as a Metalink. A .m3u8 (HLS) or .mpd (DASH) link is a video stream. \
@@ -82,7 +83,7 @@ struct Args {
     list_formats: bool,
     /// Quality: best (the default), worst, or the best up to a height, e.g. 720p.
     #[arg(long, value_name = "Q", help_heading = "Video streams (HLS, DASH)")]
-    quality: Option<dm_engine::Quality>,
+    quality: Option<relay_engine::Quality>,
     /// Exactly this quality, by the id --list-formats shows (VIDEO+AUDIO for both).
     #[arg(long, value_name = "ID", help_heading = "Video streams (HLS, DASH)")]
     format: Option<String>,
@@ -191,7 +192,7 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     if args.list_files || args.files.is_some() {
         anyhow::bail!("--list-files and --files are for torrents");
     }
-    let stream = args.urls.len() == 1 && dm_engine::is_stream_url(&args.urls[0]);
+    let stream = args.urls.len() == 1 && relay_engine::is_stream_url(&args.urls[0]);
     if !stream && (args.list_formats || args.quality.is_some() || args.format.is_some()) {
         anyhow::bail!(
             "--list-formats, --quality and --format are for video streams (.m3u8 or .mpd links)"
@@ -200,7 +201,7 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let timeout = Duration::from_secs(args.timeout);
     if let Some(p) = &args.proxy {
         if p != "direct" && p != "none" {
-            dm_engine::parse_proxy(p)?;
+            relay_engine::parse_proxy(p)?;
         }
     }
     let client = build_client_with(&ClientOptions {
@@ -536,7 +537,7 @@ async fn run_torrent(args: &Args) -> anyhow::Result<ExitCode> {
 #[cfg(not(feature = "torrent"))]
 async fn run_torrent(_: &Args) -> anyhow::Result<ExitCode> {
     anyhow::bail!(
-        "this build of dm has no BitTorrent support (it was built without the \
+        "this build of relay has no BitTorrent support (it was built without the \
          `torrent` feature, e.g. with the ring TLS backend)"
     )
 }

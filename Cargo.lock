@@ -759,72 +759,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "dm"
-version = "0.1.0"
-dependencies = [
- "anstream",
- "anstyle",
- "anyhow",
- "clap",
- "dm-engine",
- "terminal_size",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "dm-engine"
-version = "0.1.0"
-dependencies = [
- "aes",
- "anyhow",
- "base64",
- "cbc",
- "futures-util",
- "librqbit",
- "md-5",
- "percent-encoding",
- "reqwest",
- "roxmltree",
- "rustls",
- "serde",
- "serde_json",
- "sha1",
- "sha2",
- "thiserror 2.0.21",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
-name = "dm-ipc"
-version = "0.1.0"
-dependencies = [
- "dirs",
- "interprocess",
- "serde",
- "serde_json",
- "tokio",
- "widestring",
-]
-
-[[package]]
-name = "dm-manager"
-version = "0.1.0"
-dependencies = [
- "base64",
- "chrono",
- "dm-engine",
- "librqbit",
- "percent-encoding",
- "serde",
- "serde_json",
- "sha2",
- "tokio",
- "tokio-util",
-]
-
-[[package]]
 name = "doctest-file"
 version = "1.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2678,6 +2612,72 @@ name = "regex-syntax"
 version = "0.8.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
+
+[[package]]
+name = "relay-cli"
+version = "0.1.0"
+dependencies = [
+ "anstream",
+ "anstyle",
+ "anyhow",
+ "clap",
+ "relay-engine",
+ "terminal_size",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "relay-engine"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "anyhow",
+ "base64",
+ "cbc",
+ "futures-util",
+ "librqbit",
+ "md-5",
+ "percent-encoding",
+ "reqwest",
+ "roxmltree",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sha1",
+ "sha2",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-util",
+]
+
+[[package]]
+name = "relay-ipc"
+version = "0.1.0"
+dependencies = [
+ "dirs",
+ "interprocess",
+ "serde",
+ "serde_json",
+ "tokio",
+ "widestring",
+]
+
+[[package]]
+name = "relay-manager"
+version = "0.1.0"
+dependencies = [
+ "base64",
+ "chrono",
+ "librqbit",
+ "percent-encoding",
+ "relay-engine",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "tokio-util",
+]
 
 [[package]]
 name = "reqwest"

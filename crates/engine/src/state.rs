@@ -123,7 +123,7 @@ mod tests {
 
     #[test]
     fn verified_flags_survive_only_for_the_same_piece_hashes() {
-        let dir = std::env::temp_dir().join(format!("dm-state-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("relay-state-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("x.dmstate");
         let v = Some("\"etag\"".to_owned());

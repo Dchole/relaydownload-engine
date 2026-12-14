@@ -192,7 +192,7 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
         }
         if opts.digest {
             use base64::Engine;
-            let mut h = dm_engine::Algorithm::Sha256.hasher();
+            let mut h = relay_engine::Algorithm::Sha256.hasher();
             h.update(&data);
             let b64 = base64::engine::general_purpose::STANDARD.encode(h.finalize());
             resp.push_str(&format!("Digest: SHA-256={b64}\r\n"));

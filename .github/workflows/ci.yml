@@ -31,12 +31,12 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Release build
-        run: cargo build --release -p dm
+        run: cargo build --release -p relay-cli
       - uses: actions/upload-artifact@v4
         with:
-          name: dm-${{ runner.os }}
+          name: relay-${{ runner.os }}
           path: |
-            target/release/dm
-            target/release/dm.exe
+            target/release/relay
+            target/release/relay.exe
           if-no-files-found: error
 

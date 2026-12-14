@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn output_names() {
-        let dir = std::env::temp_dir().join(format!("dm-out-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("relay-out-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert_eq!(
             final_path(&dir.join("show.mp4"), "ts", ""),

@@ -2,15 +2,15 @@
 
 #![cfg(feature = "torrent")]
 
-use dm_manager::{AddRequest, Manager, Settings, Status};
 use librqbit::{CreateTorrentOptions, ListenerOptions, Session, SessionOptions};
+use relay_manager::{AddRequest, Manager, Settings, Status};
 use std::net::Ipv4Addr;
 use std::time::Duration;
 use tokio::runtime::Handle;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn downloads_a_torrent() {
-    let work = std::env::temp_dir().join(format!("dm-manager-torrent-{}", std::process::id()));
+    let work = std::env::temp_dir().join(format!("relay-manager-torrent-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     let album = work.join("source").join("album");
     std::fs::create_dir_all(album.join("sub")).unwrap();
@@ -119,7 +119,8 @@ async fn downloads_a_torrent() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn choosing_another_file_after_it_finished() {
-    let work = std::env::temp_dir().join(format!("dm-manager-torrent-more-{}", std::process::id()));
+    let work =
+        std::env::temp_dir().join(format!("relay-manager-torrent-more-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&work);
     let album = work.join("source").join("album");
     std::fs::create_dir_all(&album).unwrap();

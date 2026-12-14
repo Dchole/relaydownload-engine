@@ -1,4 +1,4 @@
-//! How `dm` talks to the terminal.
+//! How `relay` talks to the terminal.
 //!
 //! Colours show only on a terminal that supports them, and not with
 //! `NO_COLOR` set or `--color never` (`anstream` strips them otherwise, and on

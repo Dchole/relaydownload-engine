@@ -1,13 +1,12 @@
-# downloadmanager
+# Relay
 
 A download accelerator in the spirit of IDM and aria2: one file, many connections, from one
 server or several mirrors at once, video streams (HLS and DASH), and BitTorrent (magnet links
 and `.torrent` files).
-(Working name; the project will be renamed.)
 
 This repository is the open part, under MIT or Apache-2.0: the download engine, the download
-list and queue, the protocol of the app's local API, and `dm`, the command-line program.
-**Download Manager**, the desktop app built on them (with its browser extension, notifications
+list and queue, the protocol of the app's local API, and `relay`, the command-line program.
+**Relay**, the desktop app built on them (with its browser extension, notifications
 and installer), is a separate paid product.
 
 It's written in **Rust** (`crates/`).
@@ -41,7 +40,7 @@ It's written in **Rust** (`crates/`).
 - Web pages: telling a page from a file, and finding what a page offers to download (its
   `<video>` or `<audio>`, media in its sharing tags or player settings, and the documents,
   archives, programs and full-size pictures it links to), with sizes asked by `HEAD`
-  (`dm_engine::inspect`)
+  (`relay_engine::inspect`)
 - Speed limit shared by all connections and downloads, changeable while they run
 - Proxies (HTTP, HTTPS, SOCKS5) and site logins (HTTP Basic), kept out of every message and log;
   a program using the manager can keep their passwords in the system's password vault
@@ -55,8 +54,8 @@ It's written in **Rust** (`crates/`).
 ## The local API
 
 While it runs, the desktop app listens for other programs on this computer, such as its
-browser extension. The protocol is open, in `crates/ipc`. It's a named pipe on Windows (`\\.\pipe\DownloadManager-<user>-<id>`,
-open only to the same user) and a Unix socket at `dm.sock` in the data folder on macOS and
+browser extension. The protocol is open, in `crates/ipc`. It's a named pipe on Windows (`\\.\pipe\Relay-<user>-<id>`,
+open only to the same user) and a Unix socket at `relay.sock` in the data folder on macOS and
 Linux (readable only by its owner). Each request is one line of JSON, and so is each answer:
 
 ```text
@@ -80,10 +79,10 @@ Linux (readable only by its owner). Each request is one line of JSON, and so is 
 | `{"cmd":"remove","id":N,"delete_files":false}` | Removes a download, and its files if asked |
 | `{"cmd":"quit"}` | Quits the app |
 
-The `dm-ipc` crate has the protocol and a client; its `dmctl` example sends one request:
+The `relay-ipc` crate has the protocol and a client; its `relayctl` example sends one request:
 
 ```bash
-cargo run -p dm-ipc --example dmctl -- '{"cmd":"list"}'
+cargo run -p relay-ipc --example relayctl -- '{"cmd":"list"}'
 ```
 
 ## Building and using the Rust engine
@@ -104,7 +103,7 @@ If aws-lc will not build on your machine, use the **ring** library instead (no p
 key exchange):
 
 ```bash
-cargo build --release -p dm --no-default-features --features ring
+cargo build --release -p relay-cli --no-default-features --features ring
 ```
 
 That build has no BitTorrent support: the torrent library hashes pieces with aws-lc.
@@ -113,23 +112,23 @@ On Windows, if the build stops with `fatal error C1056: cannot update the time d
 field`, run it again. Usually antivirus software briefly locked a file the compiler had
 just written; excluding the `target` folder from real-time scanning avoids it.
 
-The `dm` program is then in `target/release/` (`dm.exe` on Windows):
+The `relay` program is then in `target/release/` (`relay.exe` on Windows):
 
 ```bash
 # connections tuned automatically (the default)
-target/release/dm https://example.com/file.iso
+target/release/relay https://example.com/file.iso
 
 # exactly 16 connections, chosen output name
-target/release/dm -c 16 -o file.iso https://example.com/file.iso
+target/release/relay -c 16 -o file.iso https://example.com/file.iso
 
 # several mirrors of the same file: pieces come from all of them at once
-target/release/dm https://a.example/file.iso https://b.example/file.iso
+target/release/relay https://a.example/file.iso https://b.example/file.iso
 
 # a Metalink file or URL (recognised by .meta4 or .metalink; -m for other names)
-target/release/dm file.iso.meta4
+target/release/relay file.iso.meta4
 
 # check the whole file against a known hash
-target/release/dm --checksum sha-256=9f86d081884c7d65... https://example.com/file.iso
+target/release/relay --checksum sha-256=9f86d081884c7d65... https://example.com/file.iso
 ```
 
 What it looks like with two mirrors (the status line is redrawn in place):
@@ -211,18 +210,18 @@ A link to an HLS playlist (`.m3u8`) or a DASH manifest (`.mpd`) is downloaded as
 part of the stream over several connections at once, then one file. Video and sound that come
 separately are joined into one MP4 when they are fragmented MP4 (as most are today); for
 anything else, such as HLS in transport-stream parts with separate sound, ffmpeg is used if it
-is beside `dm` or on the `PATH`, and they are kept as two files if not. A single transport
+is beside `relay` or on the `PATH`, and they are kept as two files if not. A single transport
 stream is turned into an MP4 with ffmpeg when there is one, and kept as `.ts` otherwise.
 
 ```bash
 # what it offers
-target/release/dm --list-formats https://example.com/talk/master.m3u8
+target/release/relay --list-formats https://example.com/talk/master.m3u8
 
 # the best quality up to 720 lines, with English sound if there is a choice
-target/release/dm --quality 720p --audio-lang en https://example.com/talk/master.m3u8
+target/release/relay --quality 720p --audio-lang en https://example.com/talk/master.m3u8
 
 # exactly these, by the ids --list-formats shows
-target/release/dm --format 3+a1 https://example.com/talk/manifest.mpd
+target/release/relay --format 3+a1 https://example.com/talk/manifest.mpd
 ```
 
 ```text
@@ -246,18 +245,18 @@ BitTorrent (through [librqbit](https://github.com/ikatson/rqbit)). `-o` is then 
 save into; a torrent with several files gets a sub-folder named after it.
 
 ```bash
-target/release/dm "magnet:?xt=urn:btih:…"
-target/release/dm ubuntu.iso.torrent -o ~/Downloads
+target/release/relay "magnet:?xt=urn:btih:…"
+target/release/relay ubuntu.iso.torrent -o ~/Downloads
 
 # list the files, then download only some of them
-target/release/dm some.torrent --list-files
-target/release/dm some.torrent --files 1,3-5
+target/release/relay some.torrent --list-files
+target/release/relay some.torrent --files 1,3-5
 
 # after downloading, it keeps sharing until as much is uploaded as was downloaded
 # (Ctrl+C stops it); or share until Ctrl+C, until twice the size, or not at all
-target/release/dm some.torrent --seed
-target/release/dm some.torrent --seed-ratio 2
-target/release/dm some.torrent --no-seed
+target/release/relay some.torrent --seed
+target/release/relay some.torrent --seed-ratio 2
+target/release/relay some.torrent --no-seed
 ```
 
 Peers come from the torrent's trackers, the DHT, local peer discovery and `--peer`. Every piece
@@ -292,8 +291,8 @@ To try it offline, seed a file or folder on localhost and download it from there
 (`SEED_TRACKERS=url,url` writes tracker URLs into the torrent, without contacting them):
 
 ```bash
-cargo run -p dm-engine --example seed -- some/folder /tmp/seed   # prints the peer address
-target/release/dm /tmp/seed/seed.torrent --no-dht --no-upnp --peer 127.0.0.1:PORT
+cargo run -p relay-engine --example seed -- some/folder /tmp/seed   # prints the peer address
+target/release/relay /tmp/seed/seed.torrent --no-dht --no-upnp --peer 127.0.0.1:PORT
 ```
 
 ### Tests
@@ -343,8 +342,8 @@ same checks on Linux, Windows and macOS, is currently started by hand only.
 ```
 crates/engine/   the download engine (library), with its tests in crates/engine/tests/
 crates/manager/  the download list and queue that front ends share
-crates/ipc/      the local API: protocol, server and client (examples/dmctl.rs)
-crates/cli/      the `dm` command-line program
+crates/ipc/      the local API: protocol, server and client (examples/relayctl.rs)
+crates/cli/      the `relay` command-line program
 vendor/          a patched dependency (librqbit's UDP tracker client, for machines without IPv6)
 ```
 
@@ -355,7 +354,7 @@ vendor/          a patched dependency (librqbit's UDP tracker client, for machin
 
 ## Supporting the project
 
-If the engine or `dm` is useful to you, you can support its development at
+If the engine or `relay` is useful to you, you can support its development at
 [buymeacoffee.com/dchole](https://buymeacoffee.com/dchole).
 
 ## License

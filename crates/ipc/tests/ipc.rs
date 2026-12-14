@@ -1,10 +1,10 @@
-use dm_ipc::{serve, AddLinks, Client, Endpoint, Request, Response};
+use relay_ipc::{serve, AddLinks, Client, Endpoint, Request, Response};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 fn data_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("dm-ipc-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("relay-ipc-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir

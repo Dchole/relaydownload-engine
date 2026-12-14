@@ -76,7 +76,7 @@ pub use verify::{Algorithm, Checksum, Checksums, Hasher, Pieces};
 use std::time::Duration;
 
 /// The `User-Agent` the engine sends, unless the browser's is given.
-pub const USER_AGENT: &str = concat!("dm/", env!("CARGO_PKG_VERSION"));
+pub const USER_AGENT: &str = concat!("Relay/", env!("CARGO_PKG_VERSION"));
 
 /// An HTTP client set up for downloading: keep-alive pool, HTTP/2 when the
 /// server offers it, the system's trusted certificates and proxy settings.

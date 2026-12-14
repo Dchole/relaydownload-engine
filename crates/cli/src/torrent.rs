@@ -7,7 +7,7 @@ pub use download::run;
 mod download {
     use crate::ui::{self, paint, Part, BOLD, DIM};
     use crate::Args;
-    use dm_engine::{
+    use relay_engine::{
         download_torrent, torrent_info, TorrentInfo, TorrentOptions, TorrentOutcome,
         TorrentProgress, TorrentState,
     };

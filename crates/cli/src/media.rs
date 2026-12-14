@@ -2,9 +2,9 @@
 
 use crate::ui::{self, paint, Part, BOLD, DIM};
 use crate::Args;
-use dm_engine::media::{Joined, MediaStage};
-use dm_engine::reqwest::Client;
-use dm_engine::{
+use relay_engine::media::{Joined, MediaStage};
+use relay_engine::reqwest::Client;
+use relay_engine::{
     download_media, media_info, stream_name, MediaChoice, MediaInfo, MediaOptions, MediaOutcome,
     MediaProgress, Quality, SpeedLimit,
 };
@@ -59,8 +59,8 @@ pub async fn run(args: &Args, client: Client, url: &str) -> anyhow::Result<ExitC
             (false, None) => "length unknown".to_owned(),
         };
         let kind = match info.kind {
-            dm_engine::media::StreamKind::Hls => "HLS",
-            dm_engine::media::StreamKind::Dash => "DASH",
+            relay_engine::media::StreamKind::Hls => "HLS",
+            relay_engine::media::StreamKind::Dash => "DASH",
         };
         ui::note(format!(
             "Downloading {} ({kind} video, {length})",

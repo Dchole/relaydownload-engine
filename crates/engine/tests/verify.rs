@@ -4,7 +4,7 @@
 mod common;
 
 use common::{serve, test_data, ServerOptions};
-use dm_engine::{
+use relay_engine::{
     build_client, download, probe, Algorithm, Checksum, Checksums, Error, Options, Outcome, Pieces,
     Progress, Target,
 };
@@ -17,7 +17,7 @@ use tokio_util::sync::CancellationToken;
 const PIECE: u64 = 256 * 1024;
 
 fn temp_dir(name: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("dm-verify-{name}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("relay-verify-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -63,7 +63,7 @@ async fn fetch(
     out: &Path,
     checksums: Checksums,
     cancel: CancellationToken,
-) -> dm_engine::Result<Outcome> {
+) -> relay_engine::Result<Outcome> {
     let client = build_client(Duration::from_secs(5)).unwrap();
     let mut target = Target::new(probe(&client, url).await.unwrap());
     target.checksums = checksums;

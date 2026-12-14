@@ -182,7 +182,7 @@ pub struct JobInfo {
 }
 
 /// Where the running instance listens. Derived from the data folder, so
-/// each data folder (`DM_DATA_DIR`) has its own instance.
+/// each data folder (`RELAY_DATA_DIR`) has its own instance.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Endpoint {
     /// A named pipe, `\\.\pipe\<name>` (Windows).
@@ -191,13 +191,29 @@ pub enum Endpoint {
     Socket(PathBuf),
 }
 
-/// The app's data folder: `DM_DATA_DIR`, or `DownloadManager` in the
-/// system's data folder.
+/// The app's data folder: `RELAY_DATA_DIR`, or `Relay` in the system's
+/// data folder.
+///
+/// Relay was called Download Manager before: its folder is moved over the
+/// first time. If that can't be done yet (a file in it is open), the old
+/// folder is used until it can.
 pub fn data_dir() -> Option<PathBuf> {
-    std::env::var_os("DM_DATA_DIR")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| dirs::data_dir().map(|d| d.join("DownloadManager")))
+    if let Some(dir) = std::env::var_os("RELAY_DATA_DIR").filter(|d| !d.is_empty()) {
+        return Some(PathBuf::from(dir));
+    }
+    let base = dirs::data_dir()?;
+    Some(move_old_data(
+        &base.join("DownloadManager"),
+        base.join("Relay"),
+    ))
+}
+
+/// Move `old` to `new` if only `old` exists; the folder to use.
+fn move_old_data(old: &Path, new: PathBuf) -> PathBuf {
+    if !new.exists() && old.is_dir() && std::fs::rename(old, &new).is_err() {
+        return old.to_owned();
+    }
+    new
 }
 
 impl Endpoint {
@@ -209,14 +225,14 @@ impl Endpoint {
                 .chars()
                 .filter(|c| c.is_ascii_alphanumeric())
                 .collect();
-            Endpoint::Pipe(format!("DownloadManager-{user}-{key:016x}"))
+            Endpoint::Pipe(format!("Relay-{user}-{key:016x}"))
         } else {
-            let path = data_dir.join("dm.sock");
+            let path = data_dir.join("relay.sock");
             // Socket paths are limited to about 100 bytes.
             if path.as_os_str().len() < 100 {
                 Endpoint::Socket(path)
             } else {
-                Endpoint::Socket(std::env::temp_dir().join(format!("dm-{key:016x}.sock")))
+                Endpoint::Socket(std::env::temp_dir().join(format!("relay-{key:016x}.sock")))
             }
         }
     }
@@ -360,6 +376,30 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_old_data_folder_moves_over_once() {
+        let base = std::env::temp_dir().join(format!("relay-move-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (old, new) = (base.join("DownloadManager"), base.join("Relay"));
+        // Nothing yet: the new folder, not created here.
+        assert_eq!(move_old_data(&old, new.clone()), new);
+        assert!(!new.exists());
+        // Only the old one: it moves, with its files.
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("jobs.json"), "[]").unwrap();
+        assert_eq!(move_old_data(&old, new.clone()), new);
+        assert!(!old.exists());
+        assert_eq!(
+            std::fs::read_to_string(new.join("jobs.json")).unwrap(),
+            "[]"
+        );
+        // Both: the new one wins, the old one is left alone.
+        std::fs::create_dir_all(&old).unwrap();
+        assert_eq!(move_old_data(&old, new.clone()), new);
+        assert!(old.exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn wire_format() {
         let r: Request =
             serde_json::from_str(r#"{"cmd":"add","sources":["https://x.org/a"],"ask":true}"#)
@@ -406,8 +446,8 @@ mod tests {
 
     #[test]
     fn endpoints_differ_by_data_dir() {
-        let a = Endpoint::for_data_dir(Path::new("/home/a/.local/share/DownloadManager"));
-        let b = Endpoint::for_data_dir(Path::new("/home/b/.local/share/DownloadManager"));
+        let a = Endpoint::for_data_dir(Path::new("/home/a/.local/share/Relay"));
+        let b = Endpoint::for_data_dir(Path::new("/home/b/.local/share/Relay"));
         assert_ne!(a, b);
         if cfg!(unix) {
             let long = Path::new("/x").join("y".repeat(120));

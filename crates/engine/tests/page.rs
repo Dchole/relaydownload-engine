@@ -1,6 +1,6 @@
 //! Telling pages from files, and what's found on a page, over HTTP.
 
-use dm_engine::{build_client, inspect, FoundKind, Inspection};
+use relay_engine::{build_client, inspect, FoundKind, Inspection};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
