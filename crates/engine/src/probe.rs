@@ -227,12 +227,12 @@ pub(crate) fn parse_digests(digest: Option<&str>, repr: Option<&str>) -> Option<
     found.into_iter().min_by_key(|c| c.algorithm)
 }
 
-fn decode(s: &str) -> String {
+pub(crate) fn decode(s: &str) -> String {
     percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 
 /// `attachment; filename*=UTF-8''na%C3%AFve.txt` or `filename="report.pdf"`.
-fn filename_from_disposition(value: &str) -> Option<String> {
+pub(crate) fn filename_from_disposition(value: &str) -> Option<String> {
     let mut plain = None;
     for part in value.split(';').map(str::trim) {
         let Some((key, val)) = part.split_once('=') else {

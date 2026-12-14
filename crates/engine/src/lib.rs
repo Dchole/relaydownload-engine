@@ -42,6 +42,7 @@ mod limit;
 pub mod media;
 pub mod metalink;
 pub mod page;
+mod peek;
 mod probe;
 mod schedule;
 mod sources;
@@ -62,14 +63,16 @@ pub use media::{
     MediaOptions, MediaOutcome, MediaProgress, MediaStage, MediaSummary, Quality,
 };
 pub use page::{inspect, is_web_page, unsupported_site, Found, FoundKind, Inspection, Page};
+pub use peek::{fetch_small, peek, Peek};
 pub use probe::{probe, sanitize_filename, RemoteFile};
 /// The HTTP client library the engine uses, for callers that need its types.
 pub use reqwest;
 pub use sources::{plan, select_sources, Plan, Rejected, Request, Selection, Target};
 #[cfg(feature = "torrent")]
 pub use torrent::{
-    download_torrent, torrent_info, ChooseFolder, PeerConnection, PeerInfo, TorrentFile,
-    TorrentInfo, TorrentOptions, TorrentOutcome, TorrentProgress, TorrentState, TorrentSummary,
+    download_torrent, magnet_glance, torrent_glance, torrent_info, ChooseFolder, PeerConnection,
+    PeerInfo, TorrentFile, TorrentGlance, TorrentInfo, TorrentOptions, TorrentOutcome,
+    TorrentProgress, TorrentState, TorrentSummary,
 };
 pub use verify::{Algorithm, Checksum, Checksums, Hasher, Pieces};
 

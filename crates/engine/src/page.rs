@@ -38,6 +38,9 @@ pub struct Page {
     /// Where the page ended up, after redirects.
     pub url: String,
     pub title: Option<String>,
+    /// A picture standing for the page: its sharing image, or else its
+    /// video's poster (an absolute address).
+    pub image: Option<String>,
     /// The main item first (when there is one), then the rest by kind, in
     /// page order.
     pub found: Vec<Found>,
@@ -275,6 +278,8 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
     let mut raw: Vec<Raw> = Vec::new();
     let mut title: Option<String> = None;
     let mut og_title: Option<String> = None;
+    let mut og_image: Option<String> = None;
+    let mut poster: Option<String> = None;
     let mut base: Option<String> = None;
     // The player the next `<source>` belongs to.
     let mut player: Vec<FoundKind> = Vec::new();
@@ -324,6 +329,9 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
                 if !tag.self_closing {
                     player.push(kind);
                 }
+                if poster.is_none() {
+                    poster = attr("poster");
+                }
                 if let Some(src) = attr("src") {
                     let kind = FoundKind::of(&src).filter(|k| k.playable()).unwrap_or(kind);
                     raw.push(Raw {
@@ -355,6 +363,13 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
                 let key = key.to_ascii_lowercase();
                 if key == "og:title" {
                     og_title = attr("content").map(|t| tidy(&t));
+                } else if matches!(
+                    key.as_str(),
+                    "og:image" | "og:image:url" | "og:image:secure_url" | "twitter:image"
+                ) {
+                    if og_image.is_none() {
+                        og_image = attr("content");
+                    }
                 } else if matches!(
                     key.as_str(),
                     "og:video"
@@ -406,6 +421,11 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
         .filter(|t| !t.is_empty())
         .or(title)
         .filter(|t| !t.is_empty());
+    let image = og_image
+        .or(poster)
+        .and_then(|i| base.join(&i).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(String::from);
     let mut found: Vec<(Found, Origin)> = Vec::new();
     for r in raw {
         let Ok(url) = base.join(&r.href) else {
@@ -464,6 +484,7 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
     Page {
         url: page_url.to_string(),
         title,
+        image,
         found,
         unsupported: None,
     }
@@ -703,6 +724,11 @@ mod tests {
         assert_eq!(p.found[1].kind, FoundKind::Document);
         assert_eq!(p.found[2].name, "Exercises 4.zip");
         assert_eq!(p.found[3].kind, FoundKind::Image);
+        // The poster stands for the page when it has no sharing image.
+        assert_eq!(
+            p.image.as_deref(),
+            Some("https://example.com/talks/thumb.jpg")
+        );
     }
 
     #[test]
@@ -722,10 +748,12 @@ mod tests {
         // og:video pointing at a player page is ignored; a file isn't.
         let p = page(
             r#"<meta property="og:title" content="Episode 142"><meta property="og:video" content="https://example.com/embed/142">
+            <meta property="og:image" content="/art/142.jpg">
             <meta property="og:audio" content="https://media.example.com/ep142.mp3">"#,
         );
         assert_eq!(urls(&p), ["https://media.example.com/ep142.mp3"]);
         assert_eq!(p.title.as_deref(), Some("Episode 142"));
+        assert_eq!(p.image.as_deref(), Some("https://example.com/art/142.jpg"));
         assert_eq!(p.found[0].kind, FoundKind::Audio);
 
         // Escaped addresses in a player's settings; only the first counts.

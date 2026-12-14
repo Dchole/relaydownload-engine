@@ -327,6 +327,56 @@ async fn resolve(
     }
 }
 
+/// A torrent at a glance, for showing it before it's added.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TorrentGlance {
+    pub name: Option<String>,
+    /// All its files together.
+    pub size: Option<u64>,
+    /// How many files; `None` when not known yet (a magnet link).
+    pub files: Option<usize>,
+}
+
+/// What a magnet link says about its torrent (`dn`, `xl`), without asking
+/// any peer.
+pub fn magnet_glance(link: &str) -> TorrentGlance {
+    TorrentGlance {
+        name: magnet_params(link, "dn")
+            .into_iter()
+            .map(|n| n.trim().to_owned())
+            .find(|n| !n.is_empty()),
+        size: magnet_params(link, "xl")
+            .iter()
+            .find_map(|v| v.trim().parse().ok()),
+        files: None,
+    }
+}
+
+/// A `.torrent` file's name, size and file count.
+pub fn torrent_glance(bytes: &[u8]) -> Result<TorrentGlance> {
+    let t = librqbit::torrent_from_bytes(bytes)
+        .map_err(|e| Error::Torrent(format!("not a torrent file: {e}")))?;
+    let info = &t.info.data;
+    let padding =
+        |attr: Option<&librqbit::ByteBuf<'_>>| attr.is_some_and(|a| a.as_ref().contains(&b'p'));
+    let (size, files) = match &info.files {
+        Some(files) => {
+            let real: Vec<u64> = files
+                .iter()
+                .filter(|f| !padding(f.attr.as_ref()))
+                .map(|f| f.length)
+                .collect();
+            (real.iter().sum(), real.len())
+        }
+        None => (info.length.unwrap_or(0), 1),
+    };
+    Ok(TorrentGlance {
+        name: text_field(info.name.as_ref()),
+        size: Some(size),
+        files: Some(files),
+    })
+}
+
 /// Values of one parameter of a magnet link, decoded.
 fn magnet_params(source: &str, key: &str) -> Vec<String> {
     if !source.trim().to_ascii_lowercase().starts_with("magnet:") {
@@ -858,6 +908,28 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn torrents_at_a_glance() {
+        let g = magnet_glance(
+            "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&dn=Big+Buck%20Bunny&xl=276134947",
+        );
+        assert_eq!(g.name.as_deref(), Some("Big Buck Bunny"));
+        assert_eq!(g.size, Some(276134947));
+        assert_eq!(g.files, None);
+        assert_eq!(
+            magnet_glance("magnet:?xt=urn:btih:00"),
+            TorrentGlance::default()
+        );
+
+        let mut t = b"d4:infod5:filesld6:lengthi3e4:pathl5:a.txteed6:lengthi5e4:pathl5:b.txteed4:attr1:p6:lengthi9e4:pathl4:.padeee4:name6:Photos12:piece lengthi16384e6:pieces20:".to_vec();
+        t.extend([0u8; 20]);
+        t.extend(b"ee");
+        let g = torrent_glance(&t).unwrap();
+        assert_eq!(g.name.as_deref(), Some("Photos"));
+        assert_eq!((g.size, g.files), (Some(8), Some(2)));
+        assert!(torrent_glance(b"not a torrent").is_err());
+    }
 
     #[test]
     fn peers_in_magnet_links() {

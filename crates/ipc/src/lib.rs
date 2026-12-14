@@ -88,6 +88,10 @@ pub struct AddLinks {
     /// the user picks the quality.
     #[serde(default, skip_serializing_if = "is_false")]
     pub stream: bool,
+    /// A picture standing for the download: the video's poster, or the
+    /// page's sharing image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     /// For a stream: "best", "worst" or a height such as "720p" (the
     /// app's setting if not given).
     #[serde(default, skip_serializing_if = "Option::is_none")]

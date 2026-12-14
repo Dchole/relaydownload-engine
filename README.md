@@ -50,6 +50,10 @@ It's written in **Rust** (`crates/`).
 - Sorting downloads into folders by type (Video, Music, Documents, Archives, Programs), from the
   file's name once the server has given it, else its `Content-Type`; a torrent by its largest
   file (`Settings::sort_by_type`, `relay_manager::Category`)
+- A look at a link before downloading it, from its headers alone (`peek`: the file's name,
+  size, type, whether it can resume, whether it's a web page; `HEAD`, or the first byte for
+  servers that refuse it), small files such as thumbnails (`fetch_small`), a page's cover
+  picture (`Page::image`), and a torrent at a glance (`torrent_glance`, `magnet_glance`)
 - Scheduler: downloads only in chosen hours and days, started by hand outside them
 - Batch links: `https://example.com/img[001-120].jpg` stands for 120 downloads
 - Local API for other programs to control the app (protocol and client)

@@ -106,6 +106,9 @@ pub struct Job {
     /// A video stream's chosen quality and sound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaPick>,
+    /// A picture standing for it, from [`AddRequest::image`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
     pub status: Status,
     /// Why it failed. Kept when it's tried again, until it completes.
     #[serde(default)]
@@ -267,6 +270,9 @@ pub struct AddRequest {
     /// Links ending in `.m3u8` or `.mpd` are streams anyway; this is for
     /// streams detected otherwise, and for choosing the quality.
     pub media: Option<MediaPick>,
+    /// A picture standing for the download, such as the cover of the page
+    /// it came from or a video's poster (a web address).
+    pub image: Option<String>,
 }
 
 fn is_false(b: &bool) -> bool {

@@ -32,11 +32,11 @@ pub use relay_engine::reqwest;
 pub use relay_engine::reqwest::Url;
 pub use relay_engine::{
     is_stream_type, is_stream_url, is_torrent, stream_name, unsupported_site, BrowserContext,
-    Cookie, Found, FoundKind, Inspection, Login, MediaChoice, MediaInfo, Page, Quality,
+    Cookie, Found, FoundKind, Inspection, Login, MediaChoice, MediaInfo, Page, Peek, Quality,
     SourceStatus,
 };
 #[cfg(feature = "torrent")]
-pub use relay_engine::{TorrentFile, TorrentInfo};
+pub use relay_engine::{magnet_glance, torrent_glance, TorrentFile, TorrentGlance, TorrentInfo};
 pub use schedule::{format_time, parse_time, Schedule};
 pub use settings::Settings;
 pub use sort::Category;
@@ -390,6 +390,35 @@ impl Manager {
             .map_err(|e| e.to_string())
     }
 
+    /// What a link is, from its headers alone (nothing is downloaded).
+    pub async fn peek(&self, url: &str, browser: Option<&BrowserContext>) -> Result<Peek, String> {
+        let settings = self.settings();
+        let client = match browser.filter(|b| !b.is_empty()) {
+            Some(b) => client_for(&settings, Some(b))?,
+            None => self.lock().client.clone()?,
+        };
+        relay_engine::peek(&client, &with_login(url.trim(), &settings.logins))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    /// A small file, such as a thumbnail; refused when larger than `max`.
+    pub async fn fetch_small(
+        &self,
+        url: &str,
+        browser: Option<&BrowserContext>,
+        max: usize,
+    ) -> Result<Vec<u8>, String> {
+        let settings = self.settings();
+        let client = match browser.filter(|b| !b.is_empty()) {
+            Some(b) => client_for(&settings, Some(b))?,
+            None => self.lock().client.clone()?,
+        };
+        relay_engine::fetch_small(&client, &with_login(url.trim(), &settings.logins), max)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     /// Whether a link is a web page rather than a file (its headers only).
     pub async fn is_web_page(
         &self,
@@ -540,6 +569,10 @@ impl Manager {
                 torrent_files: req.torrent_files,
                 torrent: None,
                 media: (kind == Kind::Media).then(|| req.media.unwrap_or_default()),
+                image: req.image.filter(|i| {
+                    let i = i.to_ascii_lowercase();
+                    i.starts_with("https://") || i.starts_with("http://")
+                }),
                 status: if req.paused {
                     Status::Paused
                 } else {
