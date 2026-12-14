@@ -7,6 +7,8 @@
 //! Writes `seed.torrent` into WORK_DIR (default: the current folder), prints
 //! the address to pass to `dm --peer` and a magnet link, then seeds until
 //! Ctrl+C. Only talks to localhost: no DHT, trackers or discovery.
+//! `SEED_TRACKERS` (comma-separated URLs) are written into the torrent, as
+//! any real torrent has them; they are never contacted.
 
 use librqbit::{CreateTorrentOptions, ListenerOptions, Session, SessionOptions};
 use std::net::Ipv4Addr;
@@ -44,7 +46,13 @@ async fn main() -> anyhow::Result<()> {
             &path,
             CreateTorrentOptions {
                 name: None,
-                trackers: vec![],
+                trackers: std::env::var("SEED_TRACKERS")
+                    .unwrap_or_default()
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|t| !t.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
                 piece_length: None,
             },
         )

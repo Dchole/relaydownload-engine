@@ -90,6 +90,10 @@ pub struct Job {
     /// A torrent's chosen files (indexes), `None` for all.
     #[serde(default)]
     pub torrent_files: Option<Vec<usize>>,
+    /// What a torrent says about itself, and how far each file got, once
+    /// the torrent has been read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub torrent: Option<TorrentMeta>,
     /// A video stream's chosen quality and sound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaPick>,
@@ -152,9 +156,71 @@ pub struct Live {
     pub pieces_repaired: usize,
     pub peers: u32,
     pub seeders: u32,
+    /// Peers found so far, connected or not.
+    pub known_peers: u32,
+    /// A torrent's connected peers, fastest first.
+    pub peer_list: Vec<Peer>,
     /// Remarks from planning: where mirrors and checksums came from, sources
     /// that were rejected.
     pub notes: Vec<String>,
+}
+
+/// A torrent's details, kept with the download.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TorrentMeta {
+    /// Hex.
+    pub info_hash: String,
+    /// Every file in the torrent, chosen or not.
+    pub files: Vec<TorrentEntry>,
+    /// Where the files go: the download folder, or a sub-folder of it.
+    pub folder: PathBuf,
+    /// Bytes per piece, and how many pieces.
+    pub piece_size: u32,
+    pub pieces: u32,
+    /// Peers come only from its trackers (no DHT).
+    pub private: bool,
+    pub trackers: Vec<String>,
+    pub comment: Option<String>,
+    /// The program that made the torrent.
+    pub created_by: Option<String>,
+    /// When it was made, Unix seconds.
+    pub created: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TorrentEntry {
+    /// The file's number in the torrent (what `torrent_files` lists).
+    pub index: usize,
+    /// Path inside the torrent's folder.
+    pub path: PathBuf,
+    pub size: u64,
+    /// Bytes on disk and checked, as last seen.
+    pub done: u64,
+}
+
+impl TorrentMeta {
+    pub fn is_chosen(choice: &Option<Vec<usize>>, index: usize) -> bool {
+        choice.as_ref().is_none_or(|c| c.contains(&index))
+    }
+}
+
+/// A peer a torrent is connected to.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Peer {
+    /// IP address and port.
+    pub addr: String,
+    /// The program it runs, if it said.
+    pub client: Option<String>,
+    /// "TCP", "uTP" or "Proxy".
+    pub connection: Option<&'static str>,
+    /// Bytes received from it and sent to it.
+    pub downloaded: u64,
+    pub uploaded: u64,
+    /// Bytes per second.
+    pub download_speed: u64,
+    pub upload_speed: u64,
 }
 
 /// What to download.

@@ -32,6 +32,9 @@ It's written in **Rust** (`crates/`).
 - Automatic connection tuning per mirror, learned server limits (429/503)
 - BitTorrent: magnet links, `.torrent` files and URLs, info hashes
 - BitTorrent: choosing files, seeding, speed limits, binding to a VPN interface
+- BitTorrent details for programs built on the engine: each peer's client, connection, amounts and
+  speeds; each file's progress; trackers, piece size, creator and comment; changing the chosen
+  files while it runs
 - Video streams: HLS (`.m3u8`) and DASH (`.mpd`), choice of quality and sound track,
   AES-128 encrypted HLS, separate video and sound joined into one MP4 without ffmpeg (fragmented
   MP4), ffmpeg used when it's there for the rest, live streams recorded until stopped, resume
@@ -272,7 +275,8 @@ stops instead of continuing over your normal connection.
 Not supported yet: web seeds (HTTP sources inside a torrent, BEP 19), which librqbit doesn't
 implement.
 
-To try it offline, seed a file or folder on localhost and download it from there:
+To try it offline, seed a file or folder on localhost and download it from there
+(`SEED_TRACKERS=url,url` writes tracker URLs into the torrent, without contacting them):
 
 ```bash
 cargo run -p dm-engine --example seed -- some/folder /tmp/seed   # prints the peer address

@@ -46,6 +46,10 @@ struct Seeder {
 
 /// Create a torrent of `path` (a file or folder) and seed it.
 async fn seed(path: &Path, work: &Path) -> Seeder {
+    seed_with(path, work, vec![]).await
+}
+
+async fn seed_with(path: &Path, work: &Path, trackers: Vec<String>) -> Seeder {
     let session = Session::new_with_opts(work.join("seeder"), local_session_options())
         .await
         .unwrap();
@@ -54,7 +58,7 @@ async fn seed(path: &Path, work: &Path) -> Seeder {
             path,
             CreateTorrentOptions {
                 name: None,
-                trackers: vec![],
+                trackers,
                 piece_length: Some(64 * 1024),
             },
         )
@@ -182,6 +186,90 @@ async fn lists_files_and_downloads_only_the_chosen_ones() {
     // they are removed afterwards, with folders left empty.
     assert!(!out.join("album").join("one.bin").exists());
     assert!(!out.join("album").join("extras").exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn details_peers_and_choosing_more_files_while_it_runs() {
+    let work = temp_dir("details");
+    let album = work.join("source").join("album");
+    std::fs::create_dir_all(&album).unwrap();
+    let one = test_data(1 << 20, 36);
+    let two = test_data(2 << 20, 37);
+    std::fs::write(album.join("one.bin"), &one).unwrap();
+    std::fs::write(album.join("two.bin"), &two).unwrap();
+    let tracker = "http://tracker.invalid/announce".to_owned();
+    let seeder = seed_with(&album, &work, vec![tracker.clone()]).await;
+
+    let out = work.join("out");
+    let mut opts = leecher(out.clone(), &seeder);
+    let source = seeder.torrent_file.to_str().unwrap().to_owned();
+    let info = torrent_info(&source, &opts, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(info.piece_size, 64 * 1024);
+    assert_eq!(info.pieces as u64, (3u64 << 20).div_ceil(64 * 1024));
+    assert_eq!(info.trackers, [tracker]);
+    assert!(!info.private);
+    let index = |name: &str| {
+        info.files
+            .iter()
+            .find(|f| f.path == Path::new(name))
+            .unwrap()
+            .index
+    };
+    let (one_i, two_i) = (index("one.bin"), index("two.bin"));
+
+    // Only two.bin, slowly, so there's time to look and change the choice.
+    opts.only_files = Some(vec![two_i]);
+    opts.download_limit = Some(1 << 20);
+    let (choose, choice) = watch::channel(None);
+    opts.file_choice = Some(choice);
+    let (tx, mut rx) = watch::channel(TorrentProgress::default());
+    let task = tokio::spawn({
+        let (source, opts) = (source.clone(), opts.clone());
+        async move { download_torrent(&source, &opts, CancellationToken::new(), tx).await }
+    });
+
+    // The seeder shows up in the peer list, with what came from it.
+    let seen = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            rx.changed().await.unwrap();
+            let p = rx.borrow().clone();
+            if let Some(peer) = p.peer_list.iter().find(|p| p.addr == seeder.addr) {
+                if peer.downloaded > 0 && p.file_progress.get(two_i).is_some_and(|&b| b > 0) {
+                    break (peer.clone(), p);
+                }
+            }
+        }
+    })
+    .await
+    .expect("no peer details");
+    let (peer, p) = seen;
+    assert!(peer.connection.is_some());
+    assert_eq!(p.file_progress[one_i], 0);
+
+    // Now both files.
+    choose.send(Some(vec![one_i, two_i])).unwrap();
+    let TorrentOutcome::Completed(s) = tokio::time::timeout(Duration::from_secs(60), task)
+        .await
+        .expect("download timed out")
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("not completed")
+    };
+    assert_eq!(s.size, 3 << 20);
+    assert_eq!(
+        std::fs::read(out.join("album").join("one.bin")).unwrap(),
+        one
+    );
+    assert_eq!(
+        std::fs::read(out.join("album").join("two.bin")).unwrap(),
+        two
+    );
+    let last = rx.borrow().clone();
+    assert_eq!(last.file_progress[one_i], one.len() as u64);
+    assert_eq!(last.file_progress[two_i], two.len() as u64);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

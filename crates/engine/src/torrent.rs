@@ -9,9 +9,10 @@
 
 use crate::error::{Error, Result};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ListOnlyResponse, ListenerOptions, Session,
-    SessionOptions, TorrentStats, TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ListOnlyResponse, ListenerOptions,
+    ManagedTorrent, Session, SessionOptions, TorrentStats, TorrentStatsState,
 };
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Component, Path, PathBuf};
@@ -54,6 +55,11 @@ pub struct TorrentOptions {
     /// Connect to peers through this SOCKS5 proxy (`socks5://host:port`).
     /// HTTP proxies can't carry peer connections and are ignored here.
     pub proxy: Option<String>,
+    /// Change the chosen files while it runs: send `Some(indexes)`, or
+    /// `None` for all of them. Files with names that aren't safe are left
+    /// out. Choosing more files after it completed goes back to
+    /// downloading (while seeding; otherwise run it again).
+    pub file_choice: Option<watch::Receiver<Option<Vec<usize>>>>,
 }
 
 impl Default for TorrentOptions {
@@ -74,6 +80,7 @@ impl Default for TorrentOptions {
             download_limit: None,
             upload_limit: None,
             proxy: None,
+            file_choice: None,
         }
     }
 }
@@ -110,6 +117,35 @@ pub struct TorrentProgress {
     pub known_peers: u32,
     /// The torrent's files and where they go, once known.
     pub info: Option<Arc<TorrentInfo>>,
+    /// Bytes on disk and checked for each file, by index (as in
+    /// [`TorrentInfo::files`]), once known.
+    pub file_progress: Vec<u64>,
+    /// Connected peers, fastest first. Refreshed about once a second.
+    pub peer_list: Vec<PeerInfo>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerConnection {
+    Tcp,
+    /// uTP, BitTorrent's own protocol over UDP.
+    Utp,
+    /// Through the SOCKS5 proxy.
+    Proxy,
+}
+
+/// A connected peer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerInfo {
+    pub addr: SocketAddr,
+    /// The program it runs, as it says ("qBittorrent 4.6.2"…), if it said.
+    pub client: Option<String>,
+    pub connection: Option<PeerConnection>,
+    /// Bytes received from it and sent to it since it was first found.
+    pub downloaded: u64,
+    pub uploaded: u64,
+    /// Bytes per second.
+    pub download_speed: u64,
+    pub upload_speed: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,6 +164,18 @@ pub struct TorrentInfo {
     pub files: Vec<TorrentFile>,
     /// Where the files go: the output folder, or a sub-folder of it.
     pub folder: PathBuf,
+    /// Bytes per piece (the last one can be shorter), and how many pieces.
+    pub piece_size: u32,
+    pub pieces: u32,
+    /// A private torrent: peers come only from its trackers (no DHT).
+    pub private: bool,
+    /// Tracker URLs, from the torrent or the magnet link.
+    pub trackers: Vec<String>,
+    pub comment: Option<String>,
+    /// The program that made the torrent.
+    pub created_by: Option<String>,
+    /// When it was made, Unix seconds.
+    pub created: Option<u64>,
 }
 
 impl TorrentInfo {
@@ -153,6 +201,8 @@ pub struct TorrentSummary {
     pub seeded: bool,
 }
 
+// Returned once per download: its size doesn't matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug)]
 pub enum TorrentOutcome {
     Completed(TorrentSummary),
@@ -259,23 +309,56 @@ async fn resolve(
     }
 }
 
-/// Peer addresses in a magnet link (`x.pe=IP:PORT`, BEP 9).
-fn magnet_peers(source: &str) -> Vec<SocketAddr> {
+/// Values of one parameter of a magnet link, decoded.
+fn magnet_params(source: &str, key: &str) -> Vec<String> {
     if !source.trim().to_ascii_lowercase().starts_with("magnet:") {
         return Vec::new();
     }
     let query = source.split_once('?').map_or("", |(_, q)| q);
+    let prefix = format!("{key}=");
     query
         .split('&')
-        .filter_map(|p| p.strip_prefix("x.pe="))
+        .filter_map(|p| p.strip_prefix(prefix.as_str()))
         .filter_map(|v| {
-            percent_encoding::percent_decode_str(v)
+            percent_encoding::percent_decode_str(&v.replace('+', " "))
                 .decode_utf8()
-                .ok()?
-                .parse()
                 .ok()
+                .map(|v| v.into_owned())
         })
         .collect()
+}
+
+/// Peer addresses in a magnet link (`x.pe=IP:PORT`, BEP 9).
+fn magnet_peers(source: &str) -> Vec<SocketAddr> {
+    magnet_params(source, "x.pe")
+        .iter()
+        .filter_map(|v| v.parse().ok())
+        .collect()
+}
+
+/// Tracker URLs from the torrent, then any more from the magnet link.
+fn trackers_of(
+    torrent: Option<&librqbit::TorrentMetaV1<librqbit::ByteBuf<'_>>>,
+    source: &str,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let from_torrent = torrent
+        .into_iter()
+        .flat_map(|t| t.iter_announce())
+        .map(|b| String::from_utf8_lossy(b.as_ref()).into_owned());
+    for t in from_torrent.chain(magnet_params(source, "tr")) {
+        let t = t.trim().to_owned();
+        if !t.is_empty() && !out.contains(&t) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// A text field of the torrent file, if it's there and not empty.
+fn text_field(b: Option<&librqbit::ByteBuf<'_>>) -> Option<String> {
+    let t = String::from_utf8_lossy(b?.as_ref()).trim().to_owned();
+    (!t.is_empty()).then_some(t)
 }
 
 /// Is `component` usable as a file or folder name on Windows, macOS and
@@ -305,8 +388,14 @@ fn safe_relative_path(p: &Path) -> bool {
     })
 }
 
-/// File list and folder, refusing names that are unsafe on any OS.
-fn info_of(list: &ListOnlyResponse, out_dir: &Path, only: Option<&[usize]>) -> Result<TorrentInfo> {
+/// File list, folder and the rest of what the torrent says, refusing names
+/// that are unsafe on any OS.
+fn info_of(
+    list: &ListOnlyResponse,
+    source: &str,
+    out_dir: &Path,
+    only: Option<&[usize]>,
+) -> Result<TorrentInfo> {
     let mut files = Vec::new();
     for (index, d) in list.info.iter_file_details().enumerate() {
         if d.attrs().padding {
@@ -340,11 +429,28 @@ fn info_of(list: &ListOnlyResponse, out_dir: &Path, only: Option<&[usize]>) -> R
             )));
         }
     }
+    let torrent = librqbit::torrent_from_bytes(&list.torrent_bytes).ok();
+    let lengths = list.info.lengths();
     Ok(TorrentInfo {
         name: list.info.name().map(|n| n.into_owned()),
         info_hash: list.info_hash.as_string(),
         files,
         folder,
+        piece_size: lengths.default_piece_length(),
+        pieces: lengths.total_pieces(),
+        private: list.info.info().private,
+        trackers: trackers_of(torrent.as_ref(), source),
+        comment: torrent
+            .as_ref()
+            .and_then(|t| text_field(t.comment.as_ref())),
+        created_by: torrent
+            .as_ref()
+            .and_then(|t| text_field(t.created_by.as_ref())),
+        created: torrent
+            .as_ref()
+            .and_then(|t| t.creation_date)
+            .map(|d| d as u64)
+            .filter(|&d| d > 0),
     })
 }
 
@@ -357,7 +463,7 @@ pub async fn torrent_info(
 ) -> Result<TorrentInfo> {
     let session = new_session(opts, &cancel).await?;
     let result = tokio::select! {
-        r = resolve(&session, source, opts) => r.and_then(|l| info_of(&l, &opts.out_dir, None)),
+        r = resolve(&session, source, opts) => r.and_then(|l| info_of(&l, source, &opts.out_dir, None)),
         _ = cancel.cancelled() => Err(Error::Torrent("cancelled".into())),
     };
     session.stop().await;
@@ -373,40 +479,123 @@ pub async fn download_torrent(
     progress: watch::Sender<TorrentProgress>,
 ) -> Result<TorrentOutcome> {
     let session = new_session(opts, &cancel).await?;
-    let mut created = Vec::new();
-    let result = run(&session, source, opts, &cancel, &progress, &mut created).await;
+    let mut left = Leftovers::default();
+    let result = run(&session, source, opts, &cancel, &progress, &mut left).await;
     session.stop().await;
     drop(session); // close the files before removing any (Windows)
-    remove_unselected(&created);
+    left.remove();
     result
 }
 
-/// Files that weren't selected still get the edges of pieces shared with
-/// selected ones. Remove those this run created (and folders left empty);
-/// files that were already there are left alone.
-fn remove_unselected(created: &[(PathBuf, PathBuf)]) {
-    for (folder, file) in created {
-        if std::fs::remove_file(file).is_err() {
-            continue;
-        }
-        let mut dir = file.parent();
-        while let Some(d) = dir {
-            if d == folder || !d.starts_with(folder) || std::fs::remove_dir(d).is_err() {
-                break;
+/// Files this run created, to remove those that end up not chosen.
+#[derive(Default)]
+struct Leftovers {
+    /// File index, the torrent's folder, the file.
+    created: Vec<(usize, PathBuf, PathBuf)>,
+    chosen: Option<Vec<usize>>,
+}
+
+impl Leftovers {
+    /// Files that weren't chosen still get the edges of pieces shared with
+    /// chosen ones. Remove those this run created (and folders left empty);
+    /// files that were already there are left alone.
+    fn remove(&self) {
+        let chosen = |i: usize| self.chosen.as_ref().is_none_or(|c| c.contains(&i));
+        for (_, folder, file) in self.created.iter().filter(|(i, ..)| !chosen(*i)) {
+            if std::fs::remove_file(file).is_err() {
+                continue;
             }
-            dir = d.parent();
+            let mut dir = file.parent();
+            while let Some(d) = dir {
+                if d == folder || !d.starts_with(folder) || std::fs::remove_dir(d).is_err() {
+                    break;
+                }
+                dir = d.parent();
+            }
         }
     }
 }
 
-fn snapshot(info: &Arc<TorrentInfo>, s: &TorrentStats) -> TorrentProgress {
-    let state = match s.state {
+fn state_of(s: &TorrentStats) -> TorrentState {
+    match s.state {
         TorrentStatsState::Initializing { .. } => TorrentState::Checking,
         TorrentStatsState::Paused => TorrentState::Paused,
         _ if s.finished => TorrentState::Seeding,
         _ => TorrentState::Downloading,
-    };
-    let (down, up, peers) = s.live.as_ref().map_or((0, 0, None), |l| {
+    }
+}
+
+/// Speeds of each peer, from how its byte counts grow.
+#[derive(Default)]
+struct PeerSpeeds {
+    last: Option<Instant>,
+    /// Address → bytes down, bytes up, speed down, speed up.
+    seen: HashMap<String, (u64, u64, f64, f64)>,
+    list: Vec<PeerInfo>,
+}
+
+impl PeerSpeeds {
+    /// Refresh the list, at most once a second.
+    fn update(&mut self, handle: &ManagedTorrent) {
+        let now = Instant::now();
+        let secs = match self.last {
+            Some(t) if now - t < Duration::from_millis(950) => return,
+            Some(t) => (now - t).as_secs_f64(),
+            None => 0.0,
+        };
+        self.last = Some(now);
+        let Some(live) = handle.live() else {
+            self.list.clear();
+            self.seen.clear();
+            return;
+        };
+        let snapshot = live.per_peer_stats_snapshot(Default::default());
+        let mut seen = HashMap::with_capacity(snapshot.peers.len());
+        let mut list = Vec::with_capacity(snapshot.peers.len());
+        for (addr, p) in snapshot.peers {
+            let (down, up) = (p.counters.fetched_bytes, p.counters.uploaded_bytes);
+            let (down_speed, up_speed) = match self.seen.get(&addr) {
+                Some(&(d0, u0, ds, us)) if secs > 0.0 => {
+                    // Smooth a little: pieces arrive in bursts.
+                    let rate = |now: u64, before: u64| now.saturating_sub(before) as f64 / secs;
+                    (
+                        ds * 0.4 + rate(down, d0) * 0.6,
+                        us * 0.4 + rate(up, u0) * 0.6,
+                    )
+                }
+                _ => (0.0, 0.0),
+            };
+            if let Ok(socket) = addr.parse() {
+                list.push(PeerInfo {
+                    addr: socket,
+                    client: p.client_name.filter(|c| !c.trim().is_empty()),
+                    // librqbit's type for it isn't public; its names are.
+                    connection: p.conn_kind.map(|k| match format!("{k:?}").as_str() {
+                        "Utp" => PeerConnection::Utp,
+                        "Socks" => PeerConnection::Proxy,
+                        _ => PeerConnection::Tcp,
+                    }),
+                    downloaded: down,
+                    uploaded: up,
+                    download_speed: down_speed as u64,
+                    upload_speed: up_speed as u64,
+                });
+            }
+            seen.insert(addr, (down, up, down_speed, up_speed));
+        }
+        list.sort_by(|a, b| {
+            (b.download_speed + b.upload_speed)
+                .cmp(&(a.download_speed + a.upload_speed))
+                .then(b.downloaded.cmp(&a.downloaded))
+                .then(a.addr.cmp(&b.addr))
+        });
+        self.seen = seen;
+        self.list = list;
+    }
+}
+
+fn snapshot(info: &Arc<TorrentInfo>, s: &TorrentStats, peers: &PeerSpeeds) -> TorrentProgress {
+    let (down, up, stats) = s.live.as_ref().map_or((0, 0, None), |l| {
         (
             l.download_speed.as_bytes(),
             l.upload_speed.as_bytes(),
@@ -416,16 +605,53 @@ fn snapshot(info: &Arc<TorrentInfo>, s: &TorrentStats) -> TorrentProgress {
     TorrentProgress {
         name: info.name.clone(),
         info: Some(info.clone()),
-        state,
+        state: state_of(s),
         total: s.total_bytes,
         downloaded: s.progress_bytes,
         uploaded: s.uploaded_bytes,
         download_speed: down,
         upload_speed: up,
-        peers: peers.map_or(0, |p| p.live),
-        seeders: peers.map_or(0, |p| p.live_seeders),
-        known_peers: peers.map_or(0, |p| p.seen),
+        peers: stats.map_or(0, |p| p.live),
+        seeders: stats.map_or(0, |p| p.live_seeders),
+        known_peers: stats.map_or(0, |p| p.seen),
+        file_progress: s.file_progress.clone(),
+        peer_list: peers.list.clone(),
     }
+}
+
+/// The files to download from a new choice: those that exist and have safe
+/// names (`None`, all of them, stays `None` when every name is safe).
+fn usable_choice(info: &TorrentInfo, choice: Option<Vec<usize>>) -> Option<Vec<usize>> {
+    let usable = |i: usize| {
+        info.files
+            .iter()
+            .any(|f| f.index == i && safe_relative_path(&f.path))
+    };
+    match choice {
+        Some(c) => Some(c.into_iter().filter(|&i| usable(i)).collect()),
+        None if info.files.iter().all(|f| safe_relative_path(&f.path)) => None,
+        None => Some(
+            info.files
+                .iter()
+                .map(|f| f.index)
+                .filter(|&i| usable(i))
+                .collect(),
+        ),
+    }
+}
+
+/// Is there a new file choice? (A closed channel never has one.)
+async fn choice_changed(
+    rx: &mut Option<watch::Receiver<Option<Vec<usize>>>>,
+) -> Option<Vec<usize>> {
+    let Some(r) = rx else {
+        return std::future::pending().await;
+    };
+    if r.changed().await.is_err() {
+        *rx = None;
+        return std::future::pending().await;
+    }
+    r.borrow_and_update().clone()
 }
 
 async fn run(
@@ -434,26 +660,27 @@ async fn run(
     opts: &TorrentOptions,
     cancel: &CancellationToken,
     progress: &watch::Sender<TorrentProgress>,
-    created: &mut Vec<(PathBuf, PathBuf)>,
+    left: &mut Leftovers,
 ) -> Result<TorrentOutcome> {
     let started = Instant::now();
+    let mut choice_rx = opts.file_choice.clone();
+    // A choice made before the metadata arrived wins over the options'.
+    let mut only = match &mut choice_rx {
+        Some(r) if r.has_changed().unwrap_or(false) => r.borrow_and_update().clone(),
+        _ => opts.only_files.clone(),
+    };
     let list = tokio::select! {
         r = resolve(session, source, opts) => r?,
         _ = cancel.cancelled() => return Ok(TorrentOutcome::Paused),
     };
-    let info = info_of(&list, &opts.out_dir, opts.only_files.as_deref())?;
-    let selected = |f: &TorrentFile| {
-        opts.only_files
-            .as_ref()
-            .is_none_or(|o| o.contains(&f.index))
-    };
-    created.extend(
+    let info = info_of(&list, source, &opts.out_dir, only.as_deref())?;
+    left.created.extend(
         info.files
             .iter()
-            .filter(|f| !selected(f))
-            .map(|f| (info.folder.clone(), info.folder.join(&f.path)))
-            .filter(|(_, p)| !p.exists()),
+            .map(|f| (f.index, info.folder.clone(), info.folder.join(&f.path)))
+            .filter(|(_, _, p)| !p.exists()),
     );
+    left.chosen = only.clone();
     let shared = Arc::new(info.clone());
     progress.send_modify(|p| {
         p.name = info.name.clone();
@@ -467,7 +694,7 @@ async fn run(
     let add = AddTorrentOptions {
         // Reuse what is on disk: that is how a paused download resumes.
         overwrite: true,
-        only_files: opts.only_files.clone(),
+        only_files: only.clone(),
         initial_peers: Some(peers),
         disable_trackers: !opts.trackers,
         ..Default::default()
@@ -482,8 +709,10 @@ async fn run(
         .into_handle()
         .ok_or_else(|| Error::Internal("torrent was not added".into()))?;
 
-    let publish = |s: &TorrentStats, seeding: bool| {
-        let mut p = snapshot(&shared, s);
+    let mut speeds = PeerSpeeds::default();
+    let mut publish = |s: &TorrentStats, seeding: bool| {
+        speeds.update(&handle);
+        let mut p = snapshot(&shared, s, &speeds);
         if p.state == TorrentState::Seeding && !seeding {
             p.state = TorrentState::Downloading; // complete, not yet seeding
         }
@@ -493,50 +722,77 @@ async fn run(
         Some(e) => Err(Error::Torrent(e.clone())),
         None => Ok(()),
     };
+    let size_of = |only: &Option<Vec<usize>>| -> u64 {
+        info.files
+            .iter()
+            .filter(|f| only.as_ref().is_none_or(|o| o.contains(&f.index)))
+            .map(|f| f.size)
+            .sum()
+    };
     let mut tick = tokio::time::interval(Duration::from_millis(250));
-    {
-        let completed = handle.wait_until_completed();
-        tokio::pin!(completed);
-        loop {
-            tokio::select! {
-                r = &mut completed => { r.map_err(torrent_error)?; break; }
-                _ = tick.tick() => {
-                    let s = handle.stats();
-                    check(&s)?;
-                    publish(&s, false);
-                }
-                _ = cancel.cancelled() => {
-                    publish(&handle.stats(), false);
-                    return Ok(TorrentOutcome::Paused);
-                }
-            }
-        }
-    }
-
-    let elapsed = started.elapsed();
-    // Seed until the ratio is reached, or until cancelled.
-    let size: u64 = info
-        .files
-        .iter()
-        .filter(|f| selected(f))
-        .map(|f| f.size)
-        .sum();
+    let mut elapsed;
     let mut seeded = false;
-    if let Some(ratio) = opts.seed_ratio {
-        seeded = true;
-        let goal = (ratio.max(0.0) * size as f64) as u64;
-        loop {
-            let s = handle.stats();
-            check(&s)?;
-            publish(&s, true);
-            if s.uploaded_bytes >= goal {
-                break;
-            }
-            tokio::select! {
-                _ = tick.tick() => {}
-                _ = cancel.cancelled() => break,
+    'download: loop {
+        {
+            let completed = handle.wait_until_completed();
+            tokio::pin!(completed);
+            loop {
+                tokio::select! {
+                    r = &mut completed => { r.map_err(torrent_error)?; break; }
+                    _ = tick.tick() => {
+                        let s = handle.stats();
+                        check(&s)?;
+                        publish(&s, false);
+                    }
+                    c = choice_changed(&mut choice_rx) => {
+                        only = usable_choice(&info, c);
+                        left.chosen = only.clone();
+                        let all: HashSet<usize> = info.files.iter().map(|f| f.index).collect();
+                        let set = only.as_ref().map_or(all, |o| o.iter().copied().collect());
+                        session.update_only_files(&handle, &set).await.map_err(torrent_error)?;
+                        // Waiting again: what "completed" means changed.
+                        continue 'download;
+                    }
+                    _ = cancel.cancelled() => {
+                        publish(&handle.stats(), false);
+                        return Ok(TorrentOutcome::Paused);
+                    }
+                }
             }
         }
+        elapsed = started.elapsed();
+
+        // Seed until the ratio is reached, or until cancelled.
+        if let Some(ratio) = opts.seed_ratio {
+            seeded = true;
+            let goal = (ratio.max(0.0) * size_of(&only) as f64) as u64;
+            loop {
+                let s = handle.stats();
+                check(&s)?;
+                publish(&s, true);
+                if s.uploaded_bytes >= goal {
+                    break;
+                }
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    c = choice_changed(&mut choice_rx) => {
+                        let new = usable_choice(&info, c);
+                        let more = size_of(&new) > size_of(&only) || new.is_none() != only.is_none();
+                        only = new;
+                        left.chosen = only.clone();
+                        let all: HashSet<usize> = info.files.iter().map(|f| f.index).collect();
+                        let set = only.as_ref().map_or(all, |o| o.iter().copied().collect());
+                        session.update_only_files(&handle, &set).await.map_err(torrent_error)?;
+                        if more {
+                            seeded = false;
+                            continue 'download;
+                        }
+                    }
+                    _ = cancel.cancelled() => break,
+                }
+            }
+        }
+        break;
     }
 
     let s = handle.stats();
@@ -545,9 +801,10 @@ async fn run(
     let files = info
         .files
         .iter()
-        .filter(|f| selected(f))
+        .filter(|f| only.as_ref().is_none_or(|o| o.contains(&f.index)))
         .map(|f| info.folder.join(&f.path))
         .collect();
+    let size = size_of(&only);
     Ok(TorrentOutcome::Completed(TorrentSummary {
         info,
         files,
@@ -573,6 +830,18 @@ mod tests {
             ]
         );
         assert!(magnet_peers("x.torrent").is_empty());
+    }
+
+    #[test]
+    fn trackers_in_magnet_links() {
+        assert_eq!(
+            trackers_of(
+                None,
+                "magnet:?xt=urn:btih:ab&tr=udp%3A%2F%2Fa.org%3A1337&tr=udp://a.org:1337&tr=http://b.org/announce"
+            ),
+            ["udp://a.org:1337", "http://b.org/announce"]
+        );
+        assert!(trackers_of(None, "x.torrent").is_empty());
     }
 
     #[test]

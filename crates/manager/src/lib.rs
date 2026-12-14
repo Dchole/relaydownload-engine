@@ -33,7 +33,9 @@ pub use dm_engine::{
 };
 #[cfg(feature = "torrent")]
 pub use dm_engine::{TorrentFile, TorrentInfo};
-pub use job::{AddRequest, Job, JobId, Kind, Live, MediaPick, Status};
+pub use job::{
+    AddRequest, Job, JobId, Kind, Live, MediaPick, Peer, Status, TorrentEntry, TorrentMeta,
+};
 pub use schedule::{format_time, parse_time, Schedule};
 pub use settings::Settings;
 pub use vault::Vault;
@@ -132,6 +134,8 @@ struct Running {
     cancel: CancellationToken,
     task: Option<JoinHandle<()>>,
     after: After,
+    /// A running torrent takes changes to its chosen files here.
+    file_choice: Option<watch::Sender<Option<Vec<usize>>>>,
 }
 
 /// What to do once a running download has stopped.
@@ -479,6 +483,7 @@ impl Manager {
                 path: None,
                 files: Vec::new(),
                 torrent_files: req.torrent_files,
+                torrent: None,
                 media: (kind == Kind::Media).then(|| req.media.unwrap_or_default()),
                 status: if req.paused {
                     Status::Paused
@@ -601,6 +606,67 @@ impl Manager {
             st.dirty = true;
         }
         self.notify();
+    }
+
+    /// Change which of a torrent's files to download (`None`: all), once
+    /// its file list is known. A running torrent carries on with the new
+    /// choice; a finished one goes back in the queue if files were added.
+    /// Files already downloaded and then left out stay on disk.
+    pub fn set_torrent_files(&self, id: JobId, choice: Option<Vec<usize>>) -> Result<(), String> {
+        {
+            let mut st = self.lock();
+            let running = st.running.get(&id).and_then(|r| r.file_choice.clone());
+            let j = st
+                .jobs
+                .iter_mut()
+                .find(|j| j.id == id && !j.removing)
+                .ok_or("That download is gone.")?;
+            let meta = j
+                .torrent
+                .as_ref()
+                .ok_or("The torrent's files aren't known yet.")?;
+            let choice = match choice {
+                Some(mut c) => {
+                    c.sort_unstable();
+                    c.dedup();
+                    if c.is_empty() {
+                        return Err("Choose at least one file.".into());
+                    }
+                    if let Some(bad) = c
+                        .iter()
+                        .find(|&&i| !meta.files.iter().any(|f| f.index == i))
+                    {
+                        return Err(format!("The torrent has no file number {bad}."));
+                    }
+                    (c.len() < meta.files.len()).then_some(c)
+                }
+                None => None,
+            };
+            if choice == j.torrent_files {
+                return Ok(());
+            }
+            let more = meta.files.iter().any(|f| {
+                TorrentMeta::is_chosen(&choice, f.index)
+                    && !TorrentMeta::is_chosen(&j.torrent_files, f.index)
+                    && (f.done < f.size || !meta.folder.join(&f.path).exists())
+            });
+            j.torrent_files = choice.clone();
+            apply_choice(j);
+            match running {
+                Some(tx) => {
+                    let _ = tx.send(choice);
+                }
+                None if more && j.status == Status::Completed => {
+                    j.status = Status::Queued;
+                    j.finished = None;
+                }
+                None => {}
+            }
+            st.dirty = true;
+        }
+        self.notify();
+        self.schedule();
+        Ok(())
     }
 
     /// Read a torrent's file list (for choosing files before adding it).
@@ -804,6 +870,7 @@ impl Manager {
                     cancel,
                     task: Some(task),
                     after: After::Pause,
+                    file_choice: None,
                 },
             );
             st.dirty = true;
@@ -845,6 +912,8 @@ impl Manager {
                 j.live.connections = 0;
                 j.live.peers = 0;
                 j.live.seeders = 0;
+                j.live.known_peers = 0;
+                j.live.peer_list.clear();
                 j.live.detail.clear();
                 j.forced = false;
                 if matches!(ended, Ended::Completed | Ended::Failed(_)) {
@@ -1355,6 +1424,96 @@ fn torrent_options(s: &Settings) -> dm_engine::TorrentOptions {
     }
 }
 
+/// A torrent's files, size and progress from its chosen files.
+fn apply_choice(j: &mut Job) {
+    let Some(meta) = &j.torrent else {
+        return;
+    };
+    let chosen = || {
+        meta.files
+            .iter()
+            .filter(|f| TorrentMeta::is_chosen(&j.torrent_files, f.index))
+    };
+    j.files = chosen().map(|f| meta.folder.join(&f.path)).collect();
+    j.total = Some(chosen().map(|f| f.size).sum());
+    j.downloaded = chosen().map(|f| f.done.min(f.size)).sum();
+    j.path = Some(if meta.files.len() == 1 && meta.folder == j.dir {
+        meta.folder.join(&meta.files[0].path)
+    } else {
+        meta.folder.clone()
+    });
+}
+
+/// Keep what the torrent says about itself, and each file's progress.
+#[cfg(feature = "torrent")]
+fn keep_torrent_meta(j: &mut Job, info: &TorrentInfo, progress: &[u64]) {
+    let known = j
+        .torrent
+        .as_ref()
+        .is_some_and(|t| t.info_hash == info.info_hash);
+    if !known {
+        j.torrent = Some(TorrentMeta {
+            info_hash: info.info_hash.clone(),
+            files: info
+                .files
+                .iter()
+                .map(|f| TorrentEntry {
+                    index: f.index,
+                    path: f.path.clone(),
+                    size: f.size,
+                    done: 0,
+                })
+                .collect(),
+            folder: info.folder.clone(),
+            piece_size: info.piece_size,
+            pieces: info.pieces,
+            private: info.private,
+            trackers: info.trackers.clone(),
+            comment: info.comment.clone(),
+            created_by: info.created_by.clone(),
+            created: info.created,
+        });
+    }
+    if let Some(t) = &mut j.torrent {
+        for f in &mut t.files {
+            if let Some(&b) = progress.get(f.index) {
+                f.done = b.min(f.size);
+            }
+        }
+    }
+    if known && !j.files.is_empty() {
+        // Only the progress moved (the file list is redone when the
+        // choice changes): a torrent can have thousands of files.
+        if let Some(t) = &j.torrent {
+            j.downloaded = t
+                .files
+                .iter()
+                .filter(|f| TorrentMeta::is_chosen(&j.torrent_files, f.index))
+                .map(|f| f.done)
+                .sum();
+        }
+    } else {
+        apply_choice(j);
+    }
+}
+
+#[cfg(feature = "torrent")]
+fn peer_of(p: &dm_engine::PeerInfo) -> Peer {
+    Peer {
+        addr: p.addr.to_string(),
+        client: p.client.clone(),
+        connection: p.connection.map(|c| match c {
+            dm_engine::PeerConnection::Tcp => "TCP",
+            dm_engine::PeerConnection::Utp => "uTP",
+            dm_engine::PeerConnection::Proxy => "Proxy",
+        }),
+        downloaded: p.downloaded,
+        uploaded: p.uploaded,
+        download_speed: p.download_speed,
+        upload_speed: p.upload_speed,
+    }
+}
+
 #[cfg(feature = "torrent")]
 async fn run_torrent(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
     use dm_engine::{download_torrent, TorrentOutcome, TorrentProgress, TorrentState};
@@ -1365,6 +1524,11 @@ async fn run_torrent(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ende
     let mut opts = torrent_options(&m.settings());
     opts.out_dir = job.dir.clone();
     opts.only_files = job.torrent_files.clone();
+    let (choose, choice) = watch::channel(job.torrent_files.clone());
+    opts.file_choice = Some(choice);
+    if let Some(r) = m.lock().running.get_mut(&id) {
+        r.file_choice = Some(choose);
+    }
     let magnet = !job.sources[0].to_ascii_lowercase().ends_with(".torrent");
     let (tx, rx) = watch::channel(TorrentProgress::default());
     let mut task = {
@@ -1379,15 +1543,18 @@ async fn run_torrent(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ende
             if let Some(name) = &p.name {
                 j.name = Some(name.clone());
             }
-            if p.total > 0 && j.files.is_empty() {
-                j.total = Some(p.total);
+            if let Some(info) = &p.info {
+                keep_torrent_meta(j, info, &p.file_progress);
+            } else {
+                j.downloaded = j.total.map_or(p.downloaded, |t| p.downloaded.min(t));
             }
-            j.downloaded = j.total.map_or(p.downloaded, |t| p.downloaded.min(t));
             j.uploaded = p.uploaded;
             j.live.speed = p.download_speed as f64;
             j.live.upload_speed = p.upload_speed as f64;
             j.live.peers = p.peers;
             j.live.seeders = p.seeders;
+            j.live.known_peers = p.known_peers;
+            j.live.peer_list = p.peer_list.iter().map(peer_of).collect();
             let (status, detail) = match p.state {
                 TorrentState::Metadata if magnet => (
                     Status::Starting,
@@ -1402,29 +1569,6 @@ async fn run_torrent(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ende
             };
             j.status = status;
             j.live.detail = detail;
-            if let (Some(info), true) = (&p.info, j.files.is_empty()) {
-                let chosen = |i: usize| j.torrent_files.as_ref().is_none_or(|o| o.contains(&i));
-                j.files = info
-                    .files
-                    .iter()
-                    .filter(|f| chosen(f.index))
-                    .map(|f| info.folder.join(&f.path))
-                    .collect();
-                // The chosen files' size (librqbit also counts the parts
-                // of other files that share pieces with them).
-                j.total = Some(
-                    info.files
-                        .iter()
-                        .filter(|f| chosen(f.index))
-                        .map(|f| f.size)
-                        .sum(),
-                );
-                j.path = Some(if info.files.len() == 1 && info.folder == j.dir {
-                    info.folder.join(&info.files[0].path)
-                } else {
-                    info.folder.clone()
-                });
-            }
         });
     };
     let mut tick = tokio::time::interval(Duration::from_millis(250));
