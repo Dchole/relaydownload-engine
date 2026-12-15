@@ -37,6 +37,12 @@ pub enum Request {
     Show,
     /// Add a download.
     Add(AddLinks),
+    /// The qualities and sound tracks a video offers, to choose one before
+    /// adding it (with `video` and `audio`). `sources` holds the link: a
+    /// video site's page or a stream; the browser's cookies, page and user
+    /// agent are used as for `add`, and the other fields are ignored. Can
+    /// take a while: the site is asked.
+    Formats(AddLinks),
     /// The downloads, newest first.
     List,
     Pause {
@@ -100,6 +106,18 @@ pub struct AddLinks {
     /// an extension for a stream: it depends on what is inside).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
+    /// For a video: this quality, by the id `formats` gave (the sound then
+    /// goes with it, in the preferred language).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<String>,
+    /// For a video: this sound track, by the id `formats` gave. Without
+    /// `video`: just the sound.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<String>,
+    /// The link is a video site's page, read by yt-dlp (as `formats` said),
+    /// not a stream.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub site: bool,
 }
 
 /// A cookie as the browser holds it.
@@ -147,6 +165,42 @@ pub struct Response {
     /// For `list`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub jobs: Option<Vec<JobInfo>>,
+    /// For `formats`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub formats: Option<Formats>,
+}
+
+/// What a video offers, as `formats` reports it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Formats {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// The site, as people know it ("YouTube").
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site: Option<String>,
+    /// Seconds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<String>,
+    /// Read by yt-dlp: pass `site` back with `add`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub from_site: bool,
+    /// Best first: each quality, then each sound track alone.
+    pub options: Vec<FormatOption>,
+}
+
+/// One thing to download from a video.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct FormatOption {
+    /// "1080p · 120 MB", "Sound only · English · 3.2 MB".
+    pub label: String,
+    /// For `add`'s `video` (`None`: sound only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video: Option<String>,
+    /// For `add`'s `audio`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio: Option<String>,
 }
 
 impl Response {
@@ -279,10 +333,15 @@ impl Client {
         self.stream.write_all(line.as_bytes()).await?;
         self.stream.flush().await?;
         let mut answer = String::new();
-        let read =
-            tokio::time::timeout(Duration::from_secs(10), self.stream.read_line(&mut answer))
-                .await
-                .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer"))??;
+        // Asking a site for its formats can take a while (and the first
+        // time, fetching what's needed to ask it).
+        let wait = match request {
+            Request::Formats(_) => Duration::from_secs(300),
+            _ => Duration::from_secs(10),
+        };
+        let read = tokio::time::timeout(wait, self.stream.read_line(&mut answer))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "no answer"))??;
         if read == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
@@ -429,6 +488,36 @@ mod tests {
             r#"{"ok":true}"#
         );
         assert!(serde_json::from_str::<Request>(r#"{"cmd":"format_disk"}"#).is_err());
+        // A video's formats, then one of them added.
+        let r: Request = serde_json::from_str(
+            r#"{"cmd":"formats","sources":["https://youtube.com/watch?v=x"]}"#,
+        )
+        .unwrap();
+        assert!(matches!(r, Request::Formats(f) if f.sources.len() == 1));
+        let r: Request = serde_json::from_str(
+            r#"{"cmd":"add","sources":["https://youtube.com/watch?v=x"],"video":"137","site":true}"#,
+        )
+        .unwrap();
+        let Request::Add(add) = r else { panic!() };
+        assert_eq!(add.video.as_deref(), Some("137"));
+        assert!(add.site && add.audio.is_none());
+        let answer = Response {
+            ok: true,
+            formats: Some(Formats {
+                title: Some("Talk".into()),
+                options: vec![FormatOption {
+                    label: "Sound only".into(),
+                    audio: Some("140".into()),
+                    ..FormatOption::default()
+                }],
+                ..Formats::default()
+            }),
+            ..Response::default()
+        };
+        assert_eq!(
+            serde_json::to_string(&answer).unwrap(),
+            r#"{"ok":true,"formats":{"title":"Talk","options":[{"label":"Sound only","audio":"140"}]}}"#
+        );
         // A video from the browser, and every link of a page.
         let r: Request = serde_json::from_str(
             r#"{"cmd":"add","sources":["https://x.org/v"],"stream":true,"name":"Talk","ask":true}"#,

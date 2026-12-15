@@ -41,7 +41,9 @@ It's written in **Rust** (`crates/`).
   [yt-dlp](https://github.com/yt-dlp/yt-dlp), when it's installed: the same quality and sound
   choice, sound only, joining, pause and resume. The manager sends such pages to it on its own,
   and can fetch the official yt-dlp and [Deno](https://deno.com) (which YouTube needs) into its
-  data folder and keep yt-dlp up to date (`Manager::get_video_helpers`)
+  data folder, by itself when a video needs them if the program allows it
+  (`Manager::fetch_video_helpers_when_needed`), and keep yt-dlp up to date
+  (`Manager::get_video_helpers`)
 - Web pages: telling a page from a file, and finding what a page offers to download (its
   `<video>` or `<audio>`, media in its sharing tags or player settings, and the documents,
   archives, programs and full-size pictures it links to), with sizes asked by `HEAD`
@@ -85,7 +87,8 @@ Linux (readable only by its owner). Each request is one line of JSON, and so is 
 |---|---|
 | `{"cmd":"ping"}` | Answers with the app's version and process id |
 | `{"cmd":"show"}` | Brings the window to the front |
-| `{"cmd":"add","sources":[…]}` | Adds a download; several sources are mirrors of one file. Optional: `dir`, `paused`, `ask: true` to show the add dialog instead, `name`, and what a browser would send: `referrer`, `user_agent`, and `cookies` (each `{name, value, domain, host_only, path, secure}`). `separate: true`: each source is a download of its own (answered with `ids`). `stream: true`: the source is a video stream, downloaded at `quality` (`best`, `worst`, `720p`…) |
+| `{"cmd":"add","sources":[…]}` | Adds a download; several sources are mirrors of one file. Optional: `dir`, `paused`, `ask: true` to show the add dialog instead, `name`, and what a browser would send: `referrer`, `user_agent`, and `cookies` (each `{name, value, domain, host_only, path, secure}`). `separate: true`: each source is a download of its own (answered with `ids`). `stream: true`: the source is a video stream, downloaded at `quality` (`best`, `worst`, `720p`…), or exactly `video` and `audio` by the ids `formats` gave (`audio` alone: just the sound; `site: true` when `formats` said `from_site`) |
+| `{"cmd":"formats","sources":[url]}` | What a video offers, to choose before adding: `formats` with its `title`, `site`, `duration`, `image`, `from_site` (read by yt-dlp) and `options`, each `{label, video, audio}` (every quality, then each sound track alone). Takes the browser's `referrer`, `user_agent` and `cookies` as `add` does. Can take a while: the site is asked |
 | `{"cmd":"list"}` | Lists downloads, newest first: `id`, `name`, `status`, `size`, `downloaded`, `speed`, `path`, `error` |
 | `{"cmd":"pause","id":N}`, `{"cmd":"resume","id":N}` | Pauses or resumes a download |
 | `{"cmd":"remove","id":N,"delete_files":false}` | Removes a download, and its files if asked |
@@ -276,8 +279,9 @@ yt-dlp, and `media::get_ytdlp` and `media::get_deno` fetch the official builds f
 computer from their releases, checked against their SHA-256 sums (`SiteOptions::deno` hands
 Deno to yt-dlp). In the manager, `media_info` sends a video site's page, or a page that isn't
 a stream, to yt-dlp, and answers `NEEDS_YTDLP` when yt-dlp or Deno is missing;
-`get_video_helpers` fetches them, and Relay's own yt-dlp is updated weekly, and again when a
-site fails.
+`get_video_helpers` fetches them (one fetch at a time, shared by whoever asks), or the manager
+does when they're needed once `fetch_video_helpers_when_needed(true)` is set. Relay's own
+yt-dlp is updated weekly, and again when a site fails.
 
 ### BitTorrent
 

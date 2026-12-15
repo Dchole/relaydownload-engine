@@ -82,6 +82,11 @@ struct Inner {
     limit: Arc<SpeedLimit>,
     /// Where passwords are kept, if not in the settings file.
     vault: Option<VaultWriter>,
+    /// One fetch of yt-dlp and Deno at a time.
+    helpers: tokio::sync::Mutex<()>,
+    /// Fetch them when a site's video needs them (see
+    /// [`Manager::fetch_video_helpers_when_needed`]).
+    auto_helpers: std::sync::atomic::AtomicBool,
 }
 
 /// Writes passwords to the vault away from the caller's thread: a system
@@ -266,6 +271,8 @@ impl Manager {
                 limit,
                 vault,
                 queue_done: watch::channel(0).0,
+                helpers: tokio::sync::Mutex::new(()),
+                auto_helpers: std::sync::atomic::AtomicBool::new(false),
                 state: Mutex::new(State {
                     jobs,
                     next_id,
@@ -415,10 +422,26 @@ impl Manager {
         relay_engine::media::find_deno(Some(&self.tools_dir()))
     }
 
+    /// Whether yt-dlp and Deno are both there.
+    pub fn video_helpers_ready(&self) -> bool {
+        self.ytdlp().is_some() && self.deno().is_some()
+    }
+
+    /// Fetch yt-dlp and Deno ([`Self::get_video_helpers`]) by itself when
+    /// a site's video needs them, instead of answering [`NEEDS_YTDLP`].
+    /// Off until turned on: a program using the manager decides whether it
+    /// may fetch programs.
+    pub fn fetch_video_helpers_when_needed(&self, yes: bool) {
+        self.inner
+            .auto_helpers
+            .store(yes, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Fetch what's missing of the official yt-dlp and Deno for this
     /// computer into [`Self::tools_dir`] (each checked against its
-    /// release's checksums).
+    /// release's checksums). Callers at the same time share one fetch.
     pub async fn get_video_helpers(&self) -> Result<(), String> {
+        let _one_at_a_time = self.inner.helpers.lock().await;
         let client = self.lock().client.clone()?;
         let dir = self.tools_dir();
         let (ytdlp, deno) = (self.ytdlp().is_none(), self.deno().is_none());
@@ -449,7 +472,7 @@ impl Manager {
         url: &str,
         browser: Option<&BrowserContext>,
     ) -> Result<MediaInfo, String> {
-        let opts = self.site_options(&self.settings(), browser)?;
+        let opts = self.ready_site_options(&self.settings(), browser).await?;
         self.site_info_with(url.trim(), &opts)
             .await
             .map_err(|e| e.to_string())
@@ -467,6 +490,28 @@ impl Manager {
             browser: browser.filter(|b| !b.is_empty()).cloned(),
             proxy: settings.proxy.clone().filter(|p| !p.trim().is_empty()),
         })
+    }
+
+    /// [`Self::site_options`], fetching yt-dlp and Deno first if they're
+    /// missing and that's allowed.
+    async fn ready_site_options(
+        &self,
+        settings: &Settings,
+        browser: Option<&BrowserContext>,
+    ) -> Result<relay_engine::media::SiteOptions, String> {
+        match self.site_options(settings, browser) {
+            Err(e)
+                if e == NEEDS_YTDLP
+                    && self
+                        .inner
+                        .auto_helpers
+                        .load(std::sync::atomic::Ordering::Relaxed) =>
+            {
+                self.get_video_helpers().await?;
+                self.site_options(settings, browser)
+            }
+            r => r,
+        }
     }
 
     /// Sites change and yt-dlp follows them: Relay's own copy is brought up
@@ -1561,7 +1606,17 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
     let site =
         job.media.as_ref().is_some_and(|p| p.site) || unsupported_site(&job.sources[0]).is_some();
     let site_opts = if site {
-        match m.site_options(&settings, job.browser.as_ref()) {
+        if !m.video_helpers_ready() {
+            m.edit(id, |j| {
+                j.live.detail = "Getting yt-dlp and Deno (once)".into()
+            });
+        }
+        let ready = m.ready_site_options(&settings, job.browser.as_ref());
+        let opts = tokio::select! {
+            r = ready => r,
+            _ = cancel.cancelled() => return Ended::Stopped,
+        };
+        match opts {
             Ok(o) => Some(o),
             Err(e) => return Ended::Failed(e),
         }
