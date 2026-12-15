@@ -807,6 +807,8 @@ import json, sys
 args = sys.argv[1:]
 log = open(__file__ + ".log", "a")
 log.write(" ".join(args) + "\n")
+import os
+log.write("ENCODING " + os.environ.get("PYTHONIOENCODING", "") + "\n")
 if "--version" in args:
     print("2026.01.01"); sys.exit(0)
 if "--update" in args:
@@ -829,7 +831,9 @@ for f in formats:
     with open(path, "wb") as out:
         out.write(b"\0\0\0\x18ftypisom" + bytes([ord(f[0])]) * (size - 12))
     print(f"RELAY|{f}|finished|{size}|{size}|NA", flush=True)
-    print(f"RELAYFILE|{f}|{path}", flush=True)
+    # As on Windows: the path in the ANSI code page, so “ and — aren't UTF-8.
+    sys.stdout.buffer.write(f"RELAYFILE|{f}|{path}\n".encode("cp1252", "replace"))
+    sys.stdout.flush()
 "#;
 
 #[cfg(unix)]
@@ -952,4 +956,28 @@ async fn videos_on_sites_go_through_ytdlp() {
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .collect();
     assert_eq!(left, ["talk.m4a"]);
+
+    // A name with “ and —: its file is found all the same.
+    let name = "Says “Free Will”—Then";
+    let id = m
+        .add(AddRequest {
+            sources: vec![page.into()],
+            name: Some(name.into()),
+            media: Some(relay_manager::MediaPick {
+                choice: relay_manager::MediaChoice {
+                    video: None,
+                    audio: Some("140".into()),
+                },
+                site: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let job = wait_for(&m, id, 30, completed).await;
+    let path = work.join("downloads/Music").join(format!("{name}.m4a"));
+    assert_eq!(job.path.as_deref(), Some(path.as_path()), "{:?}", job.path);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 2000);
+    let log = std::fs::read_to_string(work.join("yt-dlp.log")).unwrap();
+    assert!(log.contains("ENCODING utf-8"));
 }

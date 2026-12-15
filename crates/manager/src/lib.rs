@@ -87,7 +87,21 @@ struct Inner {
     /// Fetch them when a site's video needs them (see
     /// [`Manager::fetch_video_helpers_when_needed`]).
     auto_helpers: std::sync::atomic::AtomicBool,
+    /// Pages yt-dlp read lately, or is reading: the browser's menu, the add
+    /// dialog and the download all use one read.
+    site_reads: Mutex<HashMap<String, SiteRead>>,
+    /// At most this many pages read at once (each is a yt-dlp).
+    site_readers: tokio::sync::Semaphore,
 }
+
+/// When a page was read, and what yt-dlp made of it (once it has).
+type SiteRead = (
+    Instant,
+    Arc<tokio::sync::OnceCell<Result<MediaInfo, String>>>,
+);
+
+/// How long what a page offers is trusted (its links expire after hours).
+const SITE_READ_KEPT: Duration = Duration::from_secs(10 * 60);
 
 /// Writes passwords to the vault away from the caller's thread: a system
 /// vault can be slow, or wait for the user to unlock it. Only the latest
@@ -273,6 +287,8 @@ impl Manager {
                 queue_done: watch::channel(0).0,
                 helpers: tokio::sync::Mutex::new(()),
                 auto_helpers: std::sync::atomic::AtomicBool::new(false),
+                site_reads: Mutex::new(HashMap::new()),
+                site_readers: tokio::sync::Semaphore::new(2),
                 state: Mutex::new(State {
                     jobs,
                     next_id,
@@ -514,9 +530,42 @@ impl Manager {
         }
     }
 
+    /// What yt-dlp makes of a page: read lately (or being read now), or
+    /// read now.
+    async fn site_info_with(
+        &self,
+        url: &str,
+        opts: &relay_engine::media::SiteOptions,
+    ) -> relay_engine::Result<MediaInfo> {
+        let read = {
+            let mut reads = self.inner.site_reads.lock().unwrap();
+            reads.retain(|_, (at, _)| at.elapsed() < SITE_READ_KEPT);
+            reads
+                .entry(url.to_owned())
+                .or_insert_with(|| (Instant::now(), Arc::default()))
+                .1
+                .clone()
+        };
+        let result = read
+            .get_or_init(|| async {
+                let _turn = self.inner.site_readers.acquire().await;
+                self.read_site(url, opts).await.map_err(|e| e.to_string())
+            })
+            .await
+            .clone();
+        if result.is_err() {
+            // Not kept: the next try asks again.
+            let mut reads = self.inner.site_reads.lock().unwrap();
+            if reads.get(url).is_some_and(|(_, r)| Arc::ptr_eq(r, &read)) {
+                reads.remove(url);
+            }
+        }
+        result.map_err(relay_engine::Error::Media)
+    }
+
     /// Sites change and yt-dlp follows them: Relay's own copy is brought up
     /// to date once a week, and again (at most hourly) when it fails.
-    async fn site_info_with(
+    async fn read_site(
         &self,
         url: &str,
         opts: &relay_engine::media::SiteOptions,

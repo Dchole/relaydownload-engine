@@ -316,6 +316,10 @@ impl Drop for CookieFile {
 
 fn command(opts: &SiteOptions, cookies: &CookieFile) -> Command {
     let mut cmd = quiet(Command::new(&opts.ytdlp));
+    // What it prints in UTF-8, whatever the system's code page: on
+    // Windows it would otherwise be the ANSI one, and a title with “ or —
+    // makes the file it names unreadable.
+    cmd.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
     cmd.args(["--ignore-config", "--no-playlist", "--no-colors"]);
     if let Some(p) = &cookies.0 {
         cmd.arg("--cookies").arg(p);
@@ -631,6 +635,12 @@ fn info_from_json(json: &Value, ffmpeg: bool) -> Result<MediaInfo> {
             }
         }
     }
+    // The video's own language. YouTube's "default" follows where the
+    // request comes from and can be a dubbed one, so it counts only when
+    // no track is marked original.
+    let original =
+        |f: &Format| f.preference >= 10 || f.note.to_ascii_lowercase().contains("original");
+    let any_original = by_language.values().any(original);
     let mut audio: Vec<AudioTrack> = by_language
         .into_values()
         .map(|f| {
@@ -662,9 +672,7 @@ fn info_from_json(json: &Value, ffmpeg: bool) -> Result<MediaInfo> {
                     }),
                 bandwidth: (f.tbr * 1000.0) as u64,
                 codecs: f.audio.clone(),
-                default: f.preference >= 10
-                    || lower.contains("default")
-                    || lower.contains("original"),
+                default: original(&f) || (!any_original && lower.contains("default")),
                 size: f.size,
             }
         })
@@ -776,11 +784,12 @@ pub async fn download_site(
     if !dir.as_os_str().is_empty() {
         std::fs::create_dir_all(&dir)?;
     }
-    let stem = out
+    let out_name = out
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
-        .replace('%', "%%");
+        .into_owned();
+    let stem = out_name.replace('%', "%%");
     // Each track in its own file, joined afterwards; the names stay the
     // same so a later run picks up where this one stopped.
     let template = dir.join(format!("{stem}.part-%(format_id)s.%(ext)s"));
@@ -819,7 +828,8 @@ pub async fn download_site(
     // Per format: bytes in, bytes expected, bytes there at the start.
     let mut seen: HashMap<String, (u64, Option<u64>, u64)> = HashMap::new();
     let mut files: HashMap<String, PathBuf> = HashMap::new();
-    let mut lines = BufReader::new(stdout).lines();
+    // Read as bytes: a line that isn't UTF-8 must not end the reading.
+    let mut lines = BufReader::new(stdout).split(b'\n');
     let publish = |seen: &HashMap<String, (u64, Option<u64>, u64)>, stage| {
         let downloaded: u64 = seen.values().map(|s| s.0).sum();
         let resumed_from: u64 = seen.values().map(|s| s.2).sum();
@@ -846,8 +856,10 @@ pub async fn download_site(
     publish(&seen, MediaStage::Starting);
     let stopped = loop {
         tokio::select! {
-            line = lines.next_line() => match line {
+            line = lines.next_segment() => match line {
                 Ok(Some(line)) => {
+                    let line = String::from_utf8_lossy(&line);
+                    let line = line.trim_end_matches('\r');
                     let mut parts = line.splitn(6, '|');
                     match parts.next() {
                         Some("RELAY") => {
@@ -865,6 +877,11 @@ pub async fn download_site(
                         Some("RELAYFILE") => {
                             if let (Some(id), Some(path)) = (parts.next(), parts.next()) {
                                 let path = PathBuf::from(path);
+                                if !path.is_file() {
+                                    // Its name didn't come through; found by its
+                                    // pattern after the download.
+                                    continue;
+                                }
                                 if let Ok(meta) = std::fs::metadata(&path) {
                                     let entry = seen.entry(id.to_owned()).or_insert((0, None, meta.len()));
                                     entry.0 = meta.len();
@@ -899,6 +916,7 @@ pub async fn download_site(
         let path = files
             .get(id)
             .cloned()
+            .or_else(|| saved_part(&dir, &out_name, id))
             .ok_or_else(|| Error::Media(format!("yt-dlp didn't save format {id}")))?;
         let mut head = vec![0u8; 512];
         let n = {
@@ -931,6 +949,28 @@ pub async fn download_site(
         other_files,
         resumed_from,
     }))
+}
+
+/// The finished file of format `id` in `dir`, from the name pattern the
+/// download used ("{name}.part-{id}.{ext}"), for when yt-dlp's report of
+/// it didn't come through.
+fn saved_part(dir: &Path, name: &str, id: &str) -> Option<PathBuf> {
+    let start = format!("{name}.part-{id}.");
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .find(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.strip_prefix(&start).is_some_and(|ext| {
+                !ext.is_empty() && !ext.contains('.') && !ext.contains("-Frag") && ext != "ytdl"
+            }) && e.path().is_file()
+        })
+        .map(|e| e.path())
 }
 
 /// Stop yt-dlp and what it started, so the files it was writing are left
@@ -1083,6 +1123,46 @@ mod tests {
         assert_eq!(info.audio[1].name.as_deref(), Some("German"));
         let c = info.choose(super::super::Quality::Best, Some("de"));
         assert_eq!(c.audio.as_deref(), Some("140-1"));
+    }
+
+    #[test]
+    fn original_sound_over_default() {
+        // YouTube's "default" can be a dub, from where the request came.
+        let mut a = fmt("140-14", "m4a", "none", "mp4a.40.2", None, 129.0);
+        a["language"] = json!("pl");
+        a["format_note"] = json!("Polish (default), medium");
+        let mut b = fmt("140-0", "m4a", "none", "mp4a.40.2", None, 129.0);
+        b["language"] = json!("en");
+        b["format_note"] = json!("English original, medium");
+        b["language_preference"] = json!(10);
+        let json =
+            json!({"formats": [a, b, fmt("137", "mp4", "avc1", "none", Some(1080), 4000.0)]});
+        let info = info_from_json(&json, false).unwrap();
+        assert_eq!(info.audio[0].id, "140-0");
+        assert!(info.audio[0].default && !info.audio[1].default);
+        let c = info.choose(super::super::Quality::Best, None);
+        assert_eq!(c.audio.as_deref(), Some("140-0"));
+    }
+
+    #[test]
+    fn parts_found_by_name() {
+        let dir = std::env::temp_dir().join(format!("relay-parts-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let name = "Says “Free Will”—Then.m4a";
+        for f in [
+            ".part-140-14.m4a.part",
+            ".part-140-14.m4a.ytdl",
+            ".part-140-1.m4a",
+        ] {
+            std::fs::write(dir.join(format!("{name}{f}")), b"x").unwrap();
+        }
+        assert_eq!(saved_part(&dir, name, "140-14"), None);
+        std::fs::write(dir.join(format!("{name}.part-140-14.m4a")), b"x").unwrap();
+        assert_eq!(
+            saved_part(&dir, name, "140-14"),
+            Some(dir.join(format!("{name}.part-140-14.m4a")))
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

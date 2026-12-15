@@ -260,7 +260,8 @@ A page such as a YouTube video, or any page given with `--list-formats`, `--qual
 knows how a great many sites serve their videos. It has to be installed (on the `PATH`, beside
 `relay`, or given with `--ytdlp PATH`); it isn't part of Relay. Its formats are offered as a
 stream's are, one per height (H.264 where there is one, as it plays nearly everywhere) and one
-sound track per language; without ffmpeg only MP4 video with separate MP4 sound is offered, as
+sound track per language (the video's original language first, as its automatic sound;
+YouTube's "default" can be a dub, chosen by where the request comes from); without ffmpeg only MP4 video with separate MP4 sound is offered, as
 that is joined here (on YouTube that still reaches 4K, in AV1). A sound track alone
 (`--format 140`) downloads just the sound, as an `.m4a` when it's AAC. YouTube also needs
 [Deno](https://deno.com) on the `PATH`: yt-dlp runs YouTube's player code in it to get the
@@ -280,8 +281,11 @@ computer from their releases, checked against their SHA-256 sums (`SiteOptions::
 Deno to yt-dlp). In the manager, `media_info` sends a video site's page, or a page that isn't
 a stream, to yt-dlp, and answers `NEEDS_YTDLP` when yt-dlp or Deno is missing;
 `get_video_helpers` fetches them (one fetch at a time, shared by whoever asks), or the manager
-does when they're needed once `fetch_video_helpers_when_needed(true)` is set. Relay's own
-yt-dlp is updated weekly, and again when a site fails.
+does when they're needed once `fetch_video_helpers_when_needed(true)` is set. A page's
+reading is kept for 10 minutes and shared by whoever asks meanwhile (a browser reading ahead,
+then the add dialog), with at most two pages read at once. Relay's own yt-dlp is updated
+weekly, and again when a site fails. yt-dlp is asked to write in UTF-8, so a title with “ or —
+comes through on Windows too.
 
 ### BitTorrent
 
