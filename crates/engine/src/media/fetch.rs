@@ -37,6 +37,8 @@ pub struct MediaOptions {
     pub browser: Option<crate::browser::BrowserContext>,
     /// For a site's video (other downloads get it from the client).
     pub proxy: Option<String>,
+    /// Deno, for YouTube's videos ([`SiteOptions::deno`](super::SiteOptions)).
+    pub deno: Option<PathBuf>,
 }
 
 impl Default for MediaOptions {
@@ -48,6 +50,7 @@ impl Default for MediaOptions {
             limit: None,
             ffmpeg: None,
             ytdlp: None,
+            deno: None,
             browser: None,
             proxy: None,
         }
@@ -181,6 +184,7 @@ pub async fn download_media(
             ffmpeg: opts.ffmpeg.clone().or_else(output::find_ffmpeg),
             browser: opts.browser.clone(),
             proxy: opts.proxy.clone(),
+            deno: opts.deno.clone(),
         };
         return super::download_site(info, choice, out, opts, &site, cancel, progress).await;
     }

@@ -45,6 +45,8 @@ pub async fn run(args: &Args, client: Client, url: &str, site: bool) -> anyhow::
                 ffmpeg: ffmpeg.clone(),
                 browser: None,
                 proxy: proxy.clone(),
+                // yt-dlp finds Deno on the PATH itself.
+                deno: None,
             };
             site_info(url, &opts).await?
         }

@@ -120,8 +120,10 @@ pub(crate) async fn finish(
         let p = parts.pop().unwrap();
         if p.container == Container::Ts {
             if let Some(ff) = ffmpeg {
-                // A transport stream plays in fewer places than MP4: remux.
-                let dest = final_path(out, "mp4", "");
+                // A transport stream plays in fewer places than MP4: remux
+                // (sound alone is an .m4a).
+                let ext = if p.role == Role::Audio { "m4a" } else { "mp4" };
+                let dest = final_path(out, ext, "");
                 if run_ffmpeg(ff, &[&p.path], &dest, true).await.is_ok() {
                     let _ = std::fs::remove_file(&p.path);
                     return Ok((dest, Joined::Converted, Vec::new()));

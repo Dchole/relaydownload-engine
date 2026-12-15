@@ -25,7 +25,7 @@ pub use batch::{expand_batch, MAX_BATCH};
 pub use job::{
     AddRequest, Job, JobId, Kind, Live, MediaPick, Peer, Status, TorrentEntry, TorrentMeta,
 };
-pub use relay_engine::media::{find_ffmpeg, AudioTrack, StreamKind, Variant};
+pub use relay_engine::media::{find_ffmpeg, AudioTrack, StreamKind, Variant, DENO};
 /// The HTTP client library, for front ends that fetch something of their
 /// own through [`Manager::client`].
 pub use relay_engine::reqwest;
@@ -38,6 +38,12 @@ pub use relay_engine::{
 #[cfg(feature = "torrent")]
 pub use relay_engine::{magnet_glance, torrent_glance, TorrentFile, TorrentGlance, TorrentInfo};
 pub use schedule::{format_time, parse_time, Schedule};
+
+/// The answer for a site's video when yt-dlp or Deno isn't there
+/// ([`Manager::get_video_helpers`] fetches them).
+pub const NEEDS_YTDLP: &str = "Videos on this site need yt-dlp and Deno, free helper programs.";
+/// Touched when Relay's own yt-dlp was fetched or updated.
+const YTDLP_STAMP: &str = "yt-dlp.updated";
 pub use settings::Settings;
 pub use sort::Category;
 pub use vault::Vault;
@@ -356,20 +362,155 @@ impl Manager {
 
     /// What a video stream offers (qualities, sound tracks), for choosing
     /// before adding it. Uses the proxy and site logins from the settings,
-    /// and the browser's cookies if given.
+    /// and the browser's cookies if given. A video site's page (YouTube),
+    /// or a page that isn't a stream, is asked of yt-dlp
+    /// ([`StreamKind::Site`]); without it (or Deno) the answer is [`NEEDS_YTDLP`].
     pub async fn media_info(
         &self,
         url: &str,
         browser: Option<&BrowserContext>,
     ) -> Result<MediaInfo, String> {
+        let url = url.trim();
+        if unsupported_site(url).is_some() {
+            return self.site_info(url, browser).await;
+        }
         let settings = self.settings();
         let client = match browser.filter(|b| !b.is_empty()) {
             Some(b) => client_for(&settings, Some(b))?,
             None => self.lock().client.clone()?,
         };
-        relay_engine::media_info(&client, &with_login(url.trim(), &settings.logins))
+        match relay_engine::media_info(&client, &with_login(url, &settings.logins)).await {
+            Ok(info) => Ok(info),
+            // A page (even one that turned this away): perhaps a video
+            // yt-dlp knows how to get.
+            Err(e) if !is_stream_url(url) => {
+                let page = matches!(&e, relay_engine::Error::Media(m) if m.contains("isn't a video stream"));
+                if page || self.ytdlp().is_some() {
+                    self.site_info(url, browser).await
+                } else {
+                    Err(e.to_string())
+                }
+            }
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Where Relay keeps programs it fetched (yt-dlp, Deno).
+    pub fn tools_dir(&self) -> PathBuf {
+        self.inner.data_dir.join("tools")
+    }
+
+    /// yt-dlp: the one set in the settings, the copy Relay fetched, or one
+    /// beside the program or on the `PATH`.
+    pub fn ytdlp(&self) -> Option<PathBuf> {
+        self.settings()
+            .ytdlp
+            .filter(|p| p.is_file())
+            .or_else(|| relay_engine::media::find_ytdlp(Some(&self.tools_dir())))
+    }
+
+    /// Deno (yt-dlp runs YouTube's player code in it): the copy Relay
+    /// fetched, or one beside the program or on the `PATH`.
+    pub fn deno(&self) -> Option<PathBuf> {
+        relay_engine::media::find_deno(Some(&self.tools_dir()))
+    }
+
+    /// Fetch what's missing of the official yt-dlp and Deno for this
+    /// computer into [`Self::tools_dir`] (each checked against its
+    /// release's checksums).
+    pub async fn get_video_helpers(&self) -> Result<(), String> {
+        let client = self.lock().client.clone()?;
+        let dir = self.tools_dir();
+        let (ytdlp, deno) = (self.ytdlp().is_none(), self.deno().is_none());
+        let get_ytdlp = async {
+            if ytdlp {
+                relay_engine::media::get_ytdlp(&client, &dir)
+                    .await
+                    .map_err(|e| format!("Couldn't get yt-dlp: {e}"))?;
+                let _ = std::fs::write(dir.join(YTDLP_STAMP), b"");
+            }
+            Ok::<_, String>(())
+        };
+        let get_deno = async {
+            if deno {
+                relay_engine::media::get_deno(&client, &dir)
+                    .await
+                    .map_err(|e| format!("Couldn't get Deno: {e}"))?;
+            }
+            Ok::<_, String>(())
+        };
+        let (a, b) = tokio::join!(get_ytdlp, get_deno);
+        a.and(b)
+    }
+
+    /// What a site's page offers, through yt-dlp.
+    pub async fn site_info(
+        &self,
+        url: &str,
+        browser: Option<&BrowserContext>,
+    ) -> Result<MediaInfo, String> {
+        let opts = self.site_options(&self.settings(), browser)?;
+        self.site_info_with(url.trim(), &opts)
             .await
             .map_err(|e| e.to_string())
+    }
+
+    fn site_options(
+        &self,
+        settings: &Settings,
+        browser: Option<&BrowserContext>,
+    ) -> Result<relay_engine::media::SiteOptions, String> {
+        Ok(relay_engine::media::SiteOptions {
+            ytdlp: self.ytdlp().ok_or(NEEDS_YTDLP)?,
+            deno: Some(self.deno().ok_or(NEEDS_YTDLP)?),
+            ffmpeg: settings.ffmpeg.clone().or_else(find_ffmpeg),
+            browser: browser.filter(|b| !b.is_empty()).cloned(),
+            proxy: settings.proxy.clone().filter(|p| !p.trim().is_empty()),
+        })
+    }
+
+    /// Sites change and yt-dlp follows them: Relay's own copy is brought up
+    /// to date once a week, and again (at most hourly) when it fails.
+    async fn site_info_with(
+        &self,
+        url: &str,
+        opts: &relay_engine::media::SiteOptions,
+    ) -> relay_engine::Result<MediaInfo> {
+        self.update_own_ytdlp(&opts.ytdlp, Duration::from_secs(7 * 86_400))
+            .await;
+        match relay_engine::media::site_info(url, opts).await {
+            Ok(info) => Ok(info),
+            Err(e) => {
+                if self
+                    .update_own_ytdlp(&opts.ytdlp, Duration::from_secs(3600))
+                    .await
+                {
+                    relay_engine::media::site_info(url, opts).await
+                } else {
+                    Err(e)
+                }
+            }
+        }
+    }
+
+    /// Update yt-dlp if it's Relay's own copy and wasn't updated in `age`;
+    /// whether it was.
+    async fn update_own_ytdlp(&self, path: &Path, age: Duration) -> bool {
+        let dir = self.tools_dir();
+        if !path.starts_with(&dir) {
+            return false;
+        }
+        let stamp = dir.join(YTDLP_STAMP);
+        let recent = std::fs::metadata(&stamp)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|e| e < age);
+        if recent {
+            return false;
+        }
+        let _ = std::fs::write(&stamp, b"");
+        relay_engine::media::update_ytdlp(path).await.is_ok()
     }
 
     /// What a link is: a file, or a web page and what's on it to download
@@ -469,7 +610,7 @@ impl Manager {
         let first = sources.first().copied().unwrap_or("");
         let kind = if is_torrent(first) {
             Kind::Torrent
-        } else if req.media.is_some() || is_stream_url(first) {
+        } else if req.media.is_some() || is_stream_url(first) || unsupported_site(first).is_some() {
             Kind::Media
         } else {
             Kind::Http
@@ -494,7 +635,10 @@ impl Manager {
             return Err("Enter a link to download.".into());
         }
         let torrents = sources.iter().filter(|s| is_torrent(s)).count();
-        let stream = req.media.is_some() || sources.iter().any(|s| is_stream_url(s));
+        let stream = req.media.is_some()
+            || sources
+                .iter()
+                .any(|s| is_stream_url(s) || unsupported_site(s).is_some());
         let kind = match torrents {
             0 if stream && sources.len() == 1 => Kind::Media,
             0 if stream => {
@@ -1413,10 +1557,35 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
         Ok(c) => c,
         Err(e) => return Ended::Failed(e),
     };
-    m.edit(id, |j| j.live.detail = "Reading the stream".into());
-    let url = with_login(&job.sources[0], &settings.logins);
+    // A video on a site's page, through yt-dlp.
+    let site =
+        job.media.as_ref().is_some_and(|p| p.site) || unsupported_site(&job.sources[0]).is_some();
+    let site_opts = if site {
+        match m.site_options(&settings, job.browser.as_ref()) {
+            Ok(o) => Some(o),
+            Err(e) => return Ended::Failed(e),
+        }
+    } else {
+        None
+    };
+    m.edit(id, |j| {
+        j.live.detail = if site {
+            "Asking the site".into()
+        } else {
+            "Reading the stream".into()
+        }
+    });
+    let read = async {
+        match &site_opts {
+            Some(o) => m.site_info_with(&job.sources[0], o).await,
+            None => {
+                let url = with_login(&job.sources[0], &settings.logins);
+                relay_engine::media_info(&client, &url).await
+            }
+        }
+    };
     let info = tokio::select! {
-        r = relay_engine::media_info(&client, &url) => match r {
+        r = read => match r {
             Ok(i) => i,
             Err(e) => return e.into(),
         },
@@ -1444,6 +1613,20 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
         }
         j.sort = false;
         j.category = Some(category);
+        // The site's title names it better than its address.
+        let guessed = j.name.is_none()
+            || j.name.as_deref() == Some(relay_engine::stream_name(&j.sources[0]).as_str());
+        if site && guessed && j.path.is_none() {
+            if let Some(title) = info.title.as_deref().and_then(safe_name) {
+                j.name = Some(title);
+            }
+        }
+        // The site's thumbnail beats a still the browser took.
+        if let Some(image) = info.image.clone().filter(|i| usable_image(i)) {
+            if site || j.image.is_none() {
+                j.image = Some(image);
+            }
+        }
         let stem = j
             .name
             .clone()
@@ -1473,6 +1656,10 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
         read_timeout: timeout,
         limit: Some(m.inner.limit.clone()),
         ffmpeg: settings.ffmpeg.clone(),
+        ytdlp: site_opts.as_ref().map(|o| o.ytdlp.clone()),
+        browser: site_opts.as_ref().and_then(|o| o.browser.clone()),
+        proxy: site_opts.as_ref().and_then(|o| o.proxy.clone()),
+        deno: site_opts.as_ref().and_then(|o| o.deno.clone()),
         ..MediaOptions::default()
     };
     let (tx, rx) = watch::channel(MediaProgress::default());

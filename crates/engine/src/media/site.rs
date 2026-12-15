@@ -6,7 +6,8 @@
 //! [`MediaInfo`] a playlist gives ([`StreamKind::Site`]), so choosing works
 //! the same; [`download_media`](super::download_media) hands such a choice
 //! to [`download_site`]. [`find_ytdlp`] looks for the program and
-//! [`get_ytdlp`] fetches the official build from yt-dlp's releases.
+//! [`get_ytdlp`] fetches the official build from yt-dlp's releases;
+//! [`get_deno`] fetches Deno, which YouTube's links need.
 
 use super::fetch::{MediaOptions, MediaOutcome, MediaProgress, MediaStage, MediaSummary};
 use super::output::{self, Part};
@@ -31,20 +32,33 @@ pub const YTDLP: &str = if cfg!(windows) {
     "yt-dlp"
 };
 
+/// Deno's file name. yt-dlp runs YouTube's player code in it to work out
+/// the links to the video (without it YouTube refuses most of them).
+pub const DENO: &str = if cfg!(windows) { "deno.exe" } else { "deno" };
+
 /// yt-dlp in `dir` (where Relay keeps the copy it fetched), next to this
 /// program, or on the `PATH`.
 pub fn find_ytdlp(dir: Option<&Path>) -> Option<PathBuf> {
+    find_program(YTDLP, dir)
+}
+
+/// Deno, found the way [`find_ytdlp`] finds yt-dlp.
+pub fn find_deno(dir: Option<&Path>) -> Option<PathBuf> {
+    find_program(DENO, dir)
+}
+
+fn find_program(name: &str, dir: Option<&Path>) -> Option<PathBuf> {
     let beside = std::env::current_exe()
         .ok()
-        .and_then(|e| e.parent().map(|d| d.join(YTDLP)));
+        .and_then(|e| e.parent().map(|d| d.join(name)));
     let on_path = std::env::var_os("PATH")
         .map(|p| {
             std::env::split_paths(&p)
-                .map(|d| d.join(YTDLP))
+                .map(|d| d.join(name))
                 .collect::<Vec<_>>()
         })
         .unwrap_or_default();
-    dir.map(|d| d.join(YTDLP))
+    dir.map(|d| d.join(name))
         .into_iter()
         .chain(beside)
         .chain(on_path)
@@ -71,14 +85,7 @@ const RELEASES: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/downloa
 pub async fn get_ytdlp(client: &Client, dir: &Path) -> Result<PathBuf> {
     let asset = release_asset()
         .ok_or_else(|| Error::Media("yt-dlp has no ready-made build for this computer".into()))?;
-    let fetch = |url: String| async move {
-        let resp = client.get(&url).send().await?;
-        if !resp.status().is_success() {
-            return Err(Error::Status(resp.status().as_u16()));
-        }
-        Ok::<_, Error>(resp.bytes().await?)
-    };
-    let sums = fetch(format!("{RELEASES}/SHA2-256SUMS")).await?;
+    let sums = fetch_bytes(client, &format!("{RELEASES}/SHA2-256SUMS")).await?;
     let sums = String::from_utf8_lossy(&sums);
     let want = sums
         .lines()
@@ -86,20 +93,97 @@ pub async fn get_ytdlp(client: &Client, dir: &Path) -> Result<PathBuf> {
         .find(|(_, name)| name.trim().trim_start_matches('*') == asset)
         .map(|(sum, _)| sum.trim().to_ascii_lowercase())
         .ok_or_else(|| Error::Media(format!("the release lists no {asset}")))?;
-    let body = fetch(format!("{RELEASES}/{asset}")).await?;
-    let got = hex(&sha2::Digest::finalize(sha2::Digest::chain_update(
-        <sha2::Sha256 as sha2::Digest>::new(),
-        &body,
-    )));
-    if got != want {
+    let body = fetch_bytes(client, &format!("{RELEASES}/{asset}")).await?;
+    if sha256(&body) != want {
         return Err(Error::Media(
             "the yt-dlp download didn't match its checksum".into(),
         ));
     }
     std::fs::create_dir_all(dir)?;
-    let dest = dir.join(YTDLP);
-    let tmp = dir.join(format!("{YTDLP}.download"));
-    std::fs::write(&tmp, &body)?;
+    install(dir, YTDLP, &body)
+}
+
+/// Deno's release file for this computer.
+fn deno_asset() -> Option<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("windows", "x86_64") => Some("deno-x86_64-pc-windows-msvc.zip"),
+        ("windows", "aarch64") => Some("deno-aarch64-pc-windows-msvc.zip"),
+        ("macos", "x86_64") => Some("deno-x86_64-apple-darwin.zip"),
+        ("macos", "aarch64") => Some("deno-aarch64-apple-darwin.zip"),
+        ("linux", "x86_64") => Some("deno-x86_64-unknown-linux-gnu.zip"),
+        ("linux", "aarch64") => Some("deno-aarch64-unknown-linux-gnu.zip"),
+        _ => None,
+    }
+}
+
+const DENO_RELEASES: &str = "https://github.com/denoland/deno/releases/latest/download";
+
+/// Fetch the latest official Deno for this computer into `dir`, checked
+/// against the SHA-256 sum published beside it. Returns its path.
+pub async fn get_deno(client: &Client, dir: &Path) -> Result<PathBuf> {
+    let asset = deno_asset()
+        .ok_or_else(|| Error::Media("Deno has no ready-made build for this computer".into()))?;
+    let sum = fetch_bytes(client, &format!("{DENO_RELEASES}/{asset}.sha256sum")).await?;
+    let want = sha256_in(&String::from_utf8_lossy(&sum))
+        .ok_or_else(|| Error::Media(format!("the release has no checksum for {asset}")))?;
+    let body = fetch_bytes(client, &format!("{DENO_RELEASES}/{asset}")).await?;
+    if sha256(&body) != want {
+        return Err(Error::Media(
+            "the Deno download didn't match its checksum".into(),
+        ));
+    }
+    let program = unzip_one(&body, DENO)?;
+    std::fs::create_dir_all(dir)?;
+    install(dir, DENO, &program)
+}
+
+/// The first SHA-256 sum (64 hex digits) in a checksum file, whatever its
+/// layout ("<sum>  <name>", or PowerShell's "Hash : <SUM>").
+fn sha256_in(text: &str) -> Option<String> {
+    text.split(|c: char| !c.is_ascii_hexdigit())
+        .find(|w| w.len() == 64)
+        .map(str::to_ascii_lowercase)
+}
+
+/// The file called `name` in a zip archive, wherever it is in it.
+fn unzip_one(archive: &[u8], name: &str) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let bad = |e: zip::result::ZipError| Error::Media(format!("couldn't unpack the download: {e}"));
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).map_err(bad)?;
+    for i in 0..zip.len() {
+        let mut file = zip.by_index(i).map_err(bad)?;
+        let full = file.name().map_err(bad)?.into_owned();
+        let base = full.rsplit(['/', '\\']).next().unwrap_or("");
+        if file.is_file() && base == name {
+            let mut out = Vec::with_capacity(file.size() as usize);
+            file.read_to_end(&mut out)?;
+            return Ok(out);
+        }
+    }
+    Err(Error::Media(format!("the download has no {name}")))
+}
+
+async fn fetch_bytes(client: &Client, url: &str) -> Result<Vec<u8>> {
+    let resp = client.get(url).send().await?;
+    if !resp.status().is_success() {
+        return Err(Error::Status(resp.status().as_u16()));
+    }
+    Ok(resp.bytes().await?.to_vec())
+}
+
+fn sha256(body: &[u8]) -> String {
+    hex(&sha2::Digest::finalize(sha2::Digest::chain_update(
+        <sha2::Sha256 as sha2::Digest>::new(),
+        body,
+    )))
+}
+
+/// Put a program in place: written beside, made runnable, then moved over
+/// any older copy.
+fn install(dir: &Path, name: &str, body: &[u8]) -> Result<PathBuf> {
+    let dest = dir.join(name);
+    let tmp = dir.join(format!("{name}.download"));
+    std::fs::write(&tmp, body)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -164,6 +248,8 @@ pub struct SiteOptions {
     /// same visitor (signed in, past its checks).
     pub browser: Option<BrowserContext>,
     pub proxy: Option<String>,
+    /// Deno, for YouTube's player code (`None`: yt-dlp looks on the `PATH`).
+    pub deno: Option<PathBuf>,
 }
 
 /// The browser's cookies in the file format yt-dlp reads, removed when
@@ -247,6 +333,11 @@ fn command(opts: &SiteOptions, cookies: &CookieFile) -> Command {
     }
     if let Some(f) = &opts.ffmpeg {
         cmd.arg("--ffmpeg-location").arg(f);
+    }
+    if let Some(d) = &opts.deno {
+        let mut runtime = std::ffi::OsString::from("deno:");
+        runtime.push(d);
+        cmd.arg("--js-runtimes").arg(runtime);
     }
     cmd
 }
@@ -593,13 +684,53 @@ fn info_from_json(json: &Value, ffmpeg: bool) -> Result<MediaInfo> {
         title: text(json, "title").or_else(|| text(json, "fulltitle")),
         image: text(json, "thumbnail").filter(|t| t.starts_with("http")),
         site: text(json, "extractor_key")
-            .map(|k| match k.as_str() {
-                "Youtube" | "YoutubeTab" => "YouTube".into(),
-                "Generic" => String::new(),
-                _ => k,
-            })
+            .map(|k| site_name(&k))
             .filter(|k| !k.is_empty()),
     })
+}
+
+/// The name people know a site by, from yt-dlp's extractor key
+/// ("TedTalk" → "TED", "TwitchVod" → "Twitch"). Empty for the generic one.
+fn site_name(key: &str) -> String {
+    let lower = key.to_ascii_lowercase();
+    let known = [
+        ("youtube", "YouTube"),
+        ("ted", "TED"),
+        ("twitter", "X"),
+        ("twitch", "Twitch"),
+        ("reddit", "Reddit"),
+        ("instagram", "Instagram"),
+        ("facebook", "Facebook"),
+        ("tiktok", "TikTok"),
+        ("vimeo", "Vimeo"),
+        ("dailymotion", "Dailymotion"),
+        ("bilibili", "Bilibili"),
+        ("soundcloud", "SoundCloud"),
+        ("streamable", "Streamable"),
+        ("bluesky", "Bluesky"),
+        ("linkedin", "LinkedIn"),
+        ("ninegag", "9GAG"),
+        ("imgur", "Imgur"),
+        ("rumble", "Rumble"),
+        ("kick", "Kick"),
+        ("threads", "Threads"),
+        ("bandcamp", "Bandcamp"),
+        ("pinterest", "Pinterest"),
+        ("tumblr", "Tumblr"),
+        ("vk", "VK"),
+        ("bbc", "BBC"),
+        ("cnn", "CNN"),
+        ("nbc", "NBC"),
+        ("cbs", "CBS"),
+    ];
+    if lower == "generic" {
+        return String::new();
+    }
+    known
+        .iter()
+        .find(|(k, _)| lower.starts_with(k))
+        .map(|(_, name)| (*name).to_owned())
+        .unwrap_or_else(|| key.to_owned())
 }
 
 /// Progress lines asked of yt-dlp.
@@ -870,6 +1001,10 @@ mod tests {
         assert_eq!(info.kind, StreamKind::Site);
         assert_eq!(info.title.as_deref(), Some("A talk"));
         assert_eq!(info.site.as_deref(), Some("YouTube"));
+        assert_eq!(site_name("TedTalk"), "TED");
+        assert_eq!(site_name("TwitchVod"), "Twitch");
+        assert_eq!(site_name("Generic"), "");
+        assert_eq!(site_name("Odysee"), "Odysee");
         let ids: Vec<&str> = info.variants.iter().map(|v| v.id.as_str()).collect();
         // One per height: H.264 where there is one, VP9 above that; the
         // DRM format is left out, and video for separate sound beats the
@@ -1014,5 +1149,72 @@ mod tests {
         let version = ytdlp_version(&path).await.unwrap();
         assert!(version.starts_with("20"), "{version}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Deno from its releases: run with `--ignored`.
+    #[tokio::test]
+    #[ignore]
+    async fn fetches_deno() {
+        let dir = std::env::temp_dir().join(format!("relay-deno-{}", std::process::id()));
+        let path = get_deno(&Client::new(), &dir).await.unwrap();
+        assert_eq!(find_deno(Some(&dir)), Some(path.clone()));
+        let out = std::process::Command::new(&path)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(String::from_utf8_lossy(&out.stdout).starts_with("deno "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn checksums_in_either_layout() {
+        let sum = "09a92f9c78ae8f6215631156dd5585f038aa81f9e20d185d6f8a7dcfe925e17f";
+        assert_eq!(
+            sha256_in(&format!("{sum}  deno.zip\n")).as_deref(),
+            Some(sum)
+        );
+        let windows = format!(
+            "Algorithm : SHA256\r\nHash      : {}\r\nPath      : C:\\a\\deno.zip\r\n",
+            sum.to_ascii_uppercase()
+        );
+        assert_eq!(sha256_in(&windows).as_deref(), Some(sum));
+        assert_eq!(sha256_in("no sum here"), None);
+    }
+
+    #[test]
+    fn one_file_from_a_zip() {
+        use std::io::Write;
+        let mut buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut w = zip::ZipWriter::new(&mut buf);
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            w.start_file("README", stored).unwrap();
+            w.write_all(b"read me").unwrap();
+            w.start_file("bin/deno", stored).unwrap();
+            w.write_all(b"the program").unwrap();
+            w.finish().unwrap();
+        }
+        let zip = buf.into_inner();
+        assert_eq!(unzip_one(&zip, "deno").unwrap(), b"the program");
+        assert!(unzip_one(&zip, "deno.exe").is_err());
+        assert!(unzip_one(b"not a zip", "deno").is_err());
+    }
+
+    #[test]
+    fn deno_goes_to_ytdlp() {
+        let opts = SiteOptions {
+            ytdlp: "yt-dlp".into(),
+            deno: Some("/tools/deno".into()),
+            ..Default::default()
+        };
+        let cmd = command(&opts, &CookieFile(None));
+        let args: Vec<_> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let at = args.iter().position(|a| a == "--js-runtimes").unwrap();
+        assert_eq!(args[at + 1], "deno:/tools/deno");
     }
 }

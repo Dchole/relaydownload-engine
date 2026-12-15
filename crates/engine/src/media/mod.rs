@@ -20,8 +20,8 @@ pub use fetch::{
 pub use output::find_ffmpeg;
 pub use output::Joined;
 pub use site::{
-    download_site, find_ytdlp, get_ytdlp, site_info, update_ytdlp, ytdlp_version, SiteOptions,
-    YTDLP,
+    download_site, find_deno, find_ytdlp, get_deno, get_ytdlp, site_info, update_ytdlp,
+    ytdlp_version, SiteOptions, DENO, YTDLP,
 };
 
 use crate::error::{Error, Result};
@@ -91,6 +91,9 @@ impl Variant {
                 Some(f) => format!("{h}p{}", f.round()),
                 None => format!("{h}p"),
             });
+        } else if self.size.is_some() || self.bandwidth > 0 {
+            // A file the site doesn't give the picture size of.
+            parts.push("Other quality".into());
         }
         if let Some(size) = self.size {
             parts.push(bytes(size));
@@ -125,7 +128,7 @@ impl AudioTrack {
         match (&self.name, &self.language) {
             (Some(n), Some(l)) if !n.eq_ignore_ascii_case(l) => parts.push(format!("{n} ({l})")),
             (Some(n), _) => parts.push(n.clone()),
-            (None, Some(l)) => parts.push(l.clone()),
+            (None, Some(l)) => parts.push(language_name(l).unwrap_or_else(|| l.clone())),
             (None, None) => {}
         }
         if let Some(size) = self.size {
@@ -141,6 +144,63 @@ impl AudioTrack {
 }
 
 /// "245 MB", "1.2 GB".
+/// "English" for "en", "Portuguese (BR)" for "pt-BR"; None for codes this
+/// doesn't know.
+pub fn language_name(code: &str) -> Option<String> {
+    let mut parts = code.split(['-', '_']);
+    let main = parts.next()?.to_ascii_lowercase();
+    let name = match main.as_str() {
+        "en" | "eng" => "English",
+        "es" | "spa" => "Spanish",
+        "fr" | "fra" | "fre" => "French",
+        "de" | "deu" | "ger" => "German",
+        "it" | "ita" => "Italian",
+        "pt" | "por" => "Portuguese",
+        "nl" | "nld" | "dut" => "Dutch",
+        "ru" | "rus" => "Russian",
+        "uk" | "ukr" => "Ukrainian",
+        "pl" | "pol" => "Polish",
+        "cs" | "ces" | "cze" => "Czech",
+        "sv" | "swe" => "Swedish",
+        "no" | "nb" | "nor" | "nob" => "Norwegian",
+        "da" | "dan" => "Danish",
+        "fi" | "fin" => "Finnish",
+        "el" | "ell" | "gre" => "Greek",
+        "tr" | "tur" => "Turkish",
+        "ar" | "ara" => "Arabic",
+        "he" | "heb" => "Hebrew",
+        "fa" | "fas" | "per" => "Persian",
+        "hi" | "hin" => "Hindi",
+        "bn" | "ben" => "Bengali",
+        "ur" | "urd" => "Urdu",
+        "ta" | "tam" => "Tamil",
+        "te" | "tel" => "Telugu",
+        "th" | "tha" => "Thai",
+        "vi" | "vie" => "Vietnamese",
+        "id" | "ind" => "Indonesian",
+        "ms" | "msa" | "may" => "Malay",
+        "fil" | "tl" => "Filipino",
+        "zh" | "zho" | "chi" => "Chinese",
+        "ja" | "jpn" => "Japanese",
+        "ko" | "kor" => "Korean",
+        "hu" | "hun" => "Hungarian",
+        "ro" | "ron" | "rum" => "Romanian",
+        "sw" | "swa" => "Swahili",
+        "yo" | "yor" => "Yoruba",
+        "ha" | "hau" => "Hausa",
+        "ig" | "ibo" => "Igbo",
+        "am" | "amh" => "Amharic",
+        "zu" | "zul" => "Zulu",
+        "af" | "afr" => "Afrikaans",
+        "ak" | "aka" | "tw" | "twi" => "Akan",
+        _ => return None,
+    };
+    Some(match parts.next() {
+        Some(region) if !region.is_empty() => format!("{name} ({})", region.to_ascii_uppercase()),
+        _ => name.to_owned(),
+    })
+}
+
 fn bytes(n: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     let mut v = n as f64 / 1000.0;
@@ -786,7 +846,9 @@ mod tests {
         assert_eq!("720p".parse::<Quality>(), Ok(Quality::AtMost(720)));
         assert!("huge".parse::<Quality>().is_err());
         assert_eq!(i.variants[0].label(), "1080p · 5.0 Mb/s");
-        assert_eq!(i.audio[0].label(), "en · 128 kb/s");
+        assert_eq!(i.audio[0].label(), "English · 128 kb/s");
+        assert_eq!(language_name("pt-br").as_deref(), Some("Portuguese (BR)"));
+        assert_eq!(language_name("xx"), None);
     }
 
     #[test]

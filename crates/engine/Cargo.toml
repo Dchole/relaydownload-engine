@@ -22,6 +22,7 @@ sha2 = "0.11.3"
 thiserror = "2.0.21"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "process", "io-util"] }
 tokio-util = "0.7.20"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # TLS crypto backend. aws-lc (default) supports post-quantum key exchange
 # (X25519MLKEM768). On 64-bit Windows it builds without NASM thanks to rustls

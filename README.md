@@ -39,7 +39,9 @@ It's written in **Rust** (`crates/`).
   MP4), ffmpeg used when it's there for the rest, live streams recorded until stopped, resume
 - Videos on sites' pages (YouTube and the many other sites yt-dlp knows) through
   [yt-dlp](https://github.com/yt-dlp/yt-dlp), when it's installed: the same quality and sound
-  choice, sound only, joining, pause and resume
+  choice, sound only, joining, pause and resume. The manager sends such pages to it on its own,
+  and can fetch the official yt-dlp and [Deno](https://deno.com) (which YouTube needs) into its
+  data folder and keep yt-dlp up to date (`Manager::get_video_helpers`)
 - Web pages: telling a page from a file, and finding what a page offers to download (its
   `<video>` or `<audio>`, media in its sharing tags or player settings, and the documents,
   archives, programs and full-size pictures it links to), with sizes asked by `HEAD`
@@ -256,7 +258,10 @@ knows how a great many sites serve their videos. It has to be installed (on the 
 `relay`, or given with `--ytdlp PATH`); it isn't part of Relay. Its formats are offered as a
 stream's are, one per height (H.264 where there is one, as it plays nearly everywhere) and one
 sound track per language; without ffmpeg only MP4 video with separate MP4 sound is offered, as
-that is joined here. A sound track alone (`--format 140`) downloads just the sound. Ctrl+C
+that is joined here (on YouTube that still reaches 4K, in AV1). A sound track alone
+(`--format 140`) downloads just the sound, as an `.m4a` when it's AAC. YouTube also needs
+[Deno](https://deno.com) on the `PATH`: yt-dlp runs YouTube's player code in it to get the
+links, and without it YouTube refuses most downloads. Ctrl+C
 pauses, and the same command resumes from yt-dlp's partial files
 (`<name>.part-<format>.<ext>.part`).
 
@@ -267,8 +272,12 @@ target/release/relay --quality 480p https://www.youtube.com/watch?v=...
 
 In the library, `media::site_info` lists a page's formats as a `MediaInfo` of kind
 `StreamKind::Site` (with its title and thumbnail), `download_media` hands such a choice to
-yt-dlp, and `media::get_ytdlp` fetches the official build for the computer from yt-dlp's
-releases, checked against their SHA-256 sums.
+yt-dlp, and `media::get_ytdlp` and `media::get_deno` fetch the official builds for the
+computer from their releases, checked against their SHA-256 sums (`SiteOptions::deno` hands
+Deno to yt-dlp). In the manager, `media_info` sends a video site's page, or a page that isn't
+a stream, to yt-dlp, and answers `NEEDS_YTDLP` when yt-dlp or Deno is missing;
+`get_video_helpers` fetches them, and Relay's own yt-dlp is updated weekly, and again when a
+site fails.
 
 ### BitTorrent
 

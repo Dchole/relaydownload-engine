@@ -798,3 +798,158 @@ async fn a_slow_vault_does_not_hold_up_the_caller() {
         "hunter2"
     );
 }
+
+/// A stand-in for yt-dlp: answers what a YouTube page offers (one whole
+/// MP4 and a sound track) and "downloads" them, as the real one reports.
+#[cfg(unix)]
+const FAKE_YTDLP: &str = r#"#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+log = open(__file__ + ".log", "a")
+log.write(" ".join(args) + "\n")
+if "--version" in args:
+    print("2026.01.01"); sys.exit(0)
+if "--update" in args:
+    print("yt-dlp is up to date"); sys.exit(0)
+if "--cookies" in args:
+    log.write("COOKIES " + open(args[args.index("--cookies") + 1]).read().replace("\n", "|") + "\n")
+if "--dump-single-json" in args:
+    print(json.dumps({"title": "A Talk: Part 1/2", "duration": 60, "extractor_key": "Youtube",
+        "thumbnail": "https://i.ytimg.com/vi/x/hq.jpg", "webpage_url": args[-1], "formats": [
+        {"format_id": "140", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2", "filesize": 2000},
+        {"format_id": "18", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a.40.2", "height": 360, "filesize": 3000}]}))
+    sys.exit(0)
+formats = args[args.index("-f") + 1].split(",")
+template = args[args.index("-o") + 1]
+for f in formats:
+    ext = "m4a" if f == "140" else "mp4"
+    path = template.replace("%(format_id)s", f).replace("%(ext)s", ext).replace("%%", "%")
+    size = 2000 if f == "140" else 3000
+    print(f"RELAY|{f}|downloading|{size // 2}|{size}|NA", flush=True)
+    with open(path, "wb") as out:
+        out.write(b"\0\0\0\x18ftypisom" + bytes([ord(f[0])]) * (size - 12))
+    print(f"RELAY|{f}|finished|{size}|{size}|NA", flush=True)
+    print(f"RELAYFILE|{f}|{path}", flush=True)
+"#;
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn videos_on_sites_go_through_ytdlp() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = temp_dir("site");
+    let m = open(&work);
+    let page = "https://www.youtube.com/watch?v=abc";
+
+    // Without yt-dlp: said so, plainly.
+    m.set_settings(Settings {
+        ytdlp: Some(work.join("nowhere")),
+        ..m.settings()
+    })
+    .unwrap();
+    if m.ytdlp().is_none() {
+        assert_eq!(
+            m.media_info(page, None).await.unwrap_err(),
+            relay_manager::NEEDS_YTDLP
+        );
+    }
+
+    let fake = work.join("yt-dlp");
+    std::fs::write(&fake, FAKE_YTDLP).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    m.set_settings(Settings {
+        ytdlp: Some(fake.clone()),
+        ffmpeg: Some(work.join("no-ffmpeg")),
+        ..m.settings()
+    })
+    .unwrap();
+    assert_eq!(m.ytdlp(), Some(fake.clone()));
+    // Without Deno (YouTube needs it): asked for too.
+    if m.deno().is_none() {
+        assert_eq!(
+            m.media_info(page, None).await.unwrap_err(),
+            relay_manager::NEEDS_YTDLP
+        );
+    }
+    let deno = m.tools_dir().join(relay_manager::DENO);
+    std::fs::create_dir_all(m.tools_dir()).unwrap();
+    std::fs::write(&deno, "").unwrap();
+    assert_eq!(m.deno(), Some(deno.clone()));
+    let browser = relay_manager::BrowserContext {
+        cookies: vec![relay_manager::Cookie {
+            name: "SID".into(),
+            value: "secret".into(),
+            domain: ".youtube.com".into(),
+            host_only: false,
+            path: "/".into(),
+            secure: true,
+        }],
+        ..Default::default()
+    };
+    let info = m.media_info(page, Some(&browser)).await.unwrap();
+    assert_eq!(info.kind, relay_manager::StreamKind::Site);
+    assert_eq!(info.title.as_deref(), Some("A Talk: Part 1/2"));
+    assert_eq!(info.variants[0].id, "18");
+    assert!(info.variants[0].has_audio);
+    let log = std::fs::read_to_string(work.join("yt-dlp.log")).unwrap();
+    assert!(log.contains("COOKIES # Netscape HTTP Cookie File|.youtube.com\tTRUE\t/\tTRUE\t"));
+    assert!(log.contains(&format!("--js-runtimes deno:{}", deno.display())));
+    // The cookie file is gone afterwards.
+    assert!(!std::fs::read_dir(std::env::temp_dir())
+        .unwrap()
+        .flatten()
+        .any(|e| e
+            .file_name()
+            .to_string_lossy()
+            .starts_with(&format!("relay-cookies-{}-", std::process::id()))));
+
+    // Added without a choice: a video all the same, named after its title.
+    let id = m
+        .add(AddRequest {
+            sources: vec![page.into()],
+            browser: Some(browser.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(m.job(id).unwrap().kind, Kind::Media);
+    let job = wait_for(&m, id, 30, completed).await;
+    let path = work.join("downloads/Video").join("A Talk Part 1-2.mp4");
+    assert_eq!(job.path.as_deref(), Some(path.as_path()), "{:?}", job.path);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 3000);
+    assert_eq!(
+        job.image.as_deref(),
+        Some("https://i.ytimg.com/vi/x/hq.jpg")
+    );
+    assert!(
+        job.live.notes.iter().any(|n| n.contains("360p")),
+        "{:?}",
+        job.live.notes
+    );
+
+    // Only the sound.
+    let id = m
+        .add(AddRequest {
+            sources: vec![page.into()],
+            name: Some("talk".into()),
+            media: Some(relay_manager::MediaPick {
+                choice: relay_manager::MediaChoice {
+                    video: None,
+                    audio: Some("140".into()),
+                },
+                site: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    let job = wait_for(&m, id, 30, completed).await;
+    let path = work.join("downloads/Music").join("talk.m4a");
+    assert_eq!(job.path.as_deref(), Some(path.as_path()), "{:?}", job.path);
+    assert_eq!(std::fs::metadata(&path).unwrap().len(), 2000);
+    // yt-dlp's part files are gone.
+    let left: Vec<String> = std::fs::read_dir(work.join("downloads/Music"))
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left, ["talk.m4a"]);
+}
