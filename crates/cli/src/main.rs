@@ -1,13 +1,14 @@
 //! `relay`: command-line front end for the download engine.
 
 mod media;
+mod page;
 mod torrent;
 mod ui;
 
 use clap::Parser;
 use relay_engine::{
-    build_client_with, download, is_torrent, plan, with_credentials, Checksum, ClientOptions,
-    Event, Options, Outcome, Progress, Request, SourceStatus, SpeedLimit,
+    build_client_with, download, is_torrent, plan, with_credentials, BrowserContext, Checksum,
+    ClientOptions, Event, Options, Outcome, Progress, Request, SourceStatus, SpeedLimit,
 };
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,14 +21,15 @@ use ui::{paint, Part, BAD, BOLD, DIM};
 
 /// Download a file over many connections, from one server or several mirrors,
 /// or over BitTorrent.
-#[derive(Parser)]
+#[derive(Parser, Clone)]
 #[command(
     name = "relay",
     version,
     after_help = "Several URLs are mirrors of the same file. A .meta4 or .metalink path or URL \
                   is read as a Metalink. A .m3u8 (HLS) or .mpd (DASH) link is a video stream. \
                   A magnet link, a .torrent file or URL, or an info hash is downloaded over \
-                  BitTorrent."
+                  BitTorrent. A web page's link, in a terminal, shows the files found on the \
+                  page to tick and download (--list-page and --pick do it without asking)."
 )]
 struct Args {
     /// URLs of the file, a Metalink file or URL, or a torrent.
@@ -117,6 +119,19 @@ struct Args {
     )]
     ytdlp: Option<PathBuf>,
 
+    /// List the files found on a web page (its videos, sound, documents,
+    /// archives, programs and pictures), and exit.
+    #[arg(long, help_heading = "Web pages")]
+    list_page: bool,
+    /// Download these of a web page's files, without asking: numbers as
+    /// --list-page shows them (1,3,5-7), kinds (video, audio, document,
+    /// archive, program, image, stream), or all.
+    #[arg(long, value_name = "WHICH", value_parser = page::parse_pick, help_heading = "Web pages")]
+    pick: Option<page::Pick>,
+    /// Don't look at a link to see whether it's a web page: download it as it is.
+    #[arg(long, help_heading = "Web pages", conflicts_with_all = ["list_page", "pick"])]
+    no_page: bool,
+
     /// List the torrent's files and exit.
     #[arg(long, help_heading = "BitTorrent")]
     list_files: bool,
@@ -162,6 +177,11 @@ struct Args {
     /// Don't ask the router to forward the port (UPnP).
     #[arg(long, help_heading = "BitTorrent")]
     no_upnp: bool,
+
+    /// The folder files are saved into when several are downloaded (from
+    /// a page, with -o naming a folder).
+    #[arg(skip)]
+    into: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -229,17 +249,16 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     if !one && (args.list_formats || args.quality.is_some() || args.format.is_some()) {
         anyhow::bail!("--list-formats, --quality and --format take one video link");
     }
-    let timeout = Duration::from_secs(args.timeout);
+    let on_page = args.list_page || args.pick.is_some();
+    if on_page && (!one || args.metalink.is_some() || stream || site) {
+        anyhow::bail!("--list-page and --pick take one web page link");
+    }
     if let Some(p) = &args.proxy {
         if p != "direct" && p != "none" {
             relay_engine::parse_proxy(p)?;
         }
     }
-    let client = build_client_with(&ClientOptions {
-        connect_timeout: timeout,
-        proxy: args.proxy.clone(),
-        browser: None,
-    })?;
+    let client = client_for(&args, None)?;
     let urls: Vec<String> = match &args.user {
         Some(user) => {
             let (name, password) = user.split_once(':').unwrap_or((user, ""));
@@ -253,10 +272,40 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     if stream || site {
         return media::run(&args, client, &urls[0], site).await;
     }
-    let quiet = args.quiet;
+    if one
+        && args.metalink.is_none()
+        && (on_page || (!args.no_page && page::worth_a_look(&args, &urls[0])))
+    {
+        if let Some(code) = page::run(&args, &client, &urls[0]).await? {
+            return Ok(code);
+        }
+    }
+    download_file(&args, &client, urls).await
+}
 
+/// The HTTP client for these options; `browser` carries a referrer.
+fn client_for(
+    args: &Args,
+    browser: Option<BrowserContext>,
+) -> anyhow::Result<relay_engine::reqwest::Client> {
+    Ok(build_client_with(&ClientOptions {
+        connect_timeout: Duration::from_secs(args.timeout),
+        proxy: args.proxy.clone(),
+        browser,
+    })?)
+}
+
+/// Download one file over HTTP: from `urls` (mirrors of it), or the
+/// Metalink.
+async fn download_file(
+    args: &Args,
+    client: &relay_engine::reqwest::Client,
+    urls: Vec<String>,
+) -> anyhow::Result<ExitCode> {
+    let quiet = args.quiet;
+    let timeout = Duration::from_secs(args.timeout);
     let plan = plan(
-        &client,
+        client,
         &Request {
             urls,
             metalink: args.metalink.clone(),
@@ -267,10 +316,10 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     )
     .await?;
     let target = &plan.target;
-    let out = args
-        .output
-        .clone()
-        .unwrap_or_else(|| PathBuf::from(&plan.name));
+    let out = args.output.clone().unwrap_or_else(|| match &args.into {
+        Some(dir) => dir.join(&plan.name),
+        None => PathBuf::from(&plan.name),
+    });
     let name = out
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())

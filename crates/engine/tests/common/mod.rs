@@ -249,6 +249,10 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
         if sock.write_all(resp.as_bytes()).await.is_err() {
             return;
         }
+        if head.starts_with("head ") {
+            // A HEAD reply has no body.
+            continue;
+        }
 
         let cut = request_no > 0
             && stats.failed.load(Ordering::SeqCst) < opts.fail_responses

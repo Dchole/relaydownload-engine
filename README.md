@@ -232,6 +232,42 @@ Press Ctrl+C to pause; run the same command again to resume. Progress is kept in
 | `-v` | also show connection-tuning decisions |
 | `--color WHEN` | `auto` (the default), `always` or `never` |
 
+### Web pages
+
+Given a web page's link in a terminal, `relay` looks at it first and lists what's on it (its
+videos, sound, documents, archives, programs and pictures) as a checklist: the page's own
+video or file is ticked to start with, Space ticks others, and Enter downloads them one after
+another, with the page as their referrer, as a browser sends it. The last line is the page
+itself, saved as an `.html` file. Esc downloads nothing.
+
+```text
+Relay 1.2 downloads  5 files found
+? Download which?
+  [x] video       2.4 MiB  intro.mp4
+  [ ] document  293.0 KiB  manual.pdf
+> [x] archive     5.7 MiB  relay-1.2-x86_64.zip
+  [ ] image     195.3 KiB  screenshot-1.png
+  [ ] image     146.5 KiB  screenshot-2.png
+  [ ] page                 the page itself, as an .html file
+```
+
+The question is only asked when someone can answer it. In a script, a pipe or with `-q`, a
+page's link is downloaded as it is (named `index.html`, or after its address with `.html`), and
+`--list-page` and `--pick` make the same choice without a prompt:
+
+```bash
+# what's on the page, numbered, with each file's address
+target/release/relay --list-page https://example.com/downloads
+
+# these, by number, kind or all: into the folder -o names when there are several
+target/release/relay --pick 2,3 -o manuals https://example.com/downloads
+target/release/relay --pick video,image https://example.com/downloads
+```
+
+A link that plainly names a file (`.zip`, `.mp4`, `.pdf`…) isn't looked at first, so a plain
+download isn't held up; `--no-page` skips the look for any link. Only what the page's HTML
+holds is found, not files its scripts load later.
+
 ### Video streams
 
 A link to an HLS playlist (`.m3u8`) or a DASH manifest (`.mpd`) is downloaded as a video: every

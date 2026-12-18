@@ -69,11 +69,20 @@ pub async fn probe(client: &Client, url: &str) -> Result<RemoteFile> {
     let content_type = text(header::CONTENT_TYPE)
         .and_then(|t| Some(t.split(';').next()?.trim().to_ascii_lowercase()))
         .filter(|t| !t.is_empty());
-    let filename = text(header::CONTENT_DISPOSITION)
-        .and_then(|cd| filename_from_disposition(&cd))
-        .or_else(|| final_url.path_segments()?.next_back().map(decode))
-        .and_then(|name| sanitize_filename(&name))
-        .unwrap_or_else(|| "download.bin".to_owned());
+    let named = text(header::CONTENT_DISPOSITION).and_then(|cd| filename_from_disposition(&cd));
+    let filename = match named {
+        Some(name) => sanitize_filename(&name),
+        None => final_url
+            .path_segments()
+            .and_then(|mut s| s.next_back())
+            .map(decode)
+            .and_then(|name| sanitize_filename(&name))
+            .map(|name| page_name(name, content_type.as_deref())),
+    }
+    .unwrap_or_else(|| match content_type.as_deref() {
+        Some("text/html" | "application/xhtml+xml") => "index.html".to_owned(),
+        _ => "download.bin".to_owned(),
+    });
 
     if status == StatusCode::PARTIAL_CONTENT {
         let size = text(header::CONTENT_RANGE)
@@ -115,6 +124,17 @@ pub async fn probe(client: &Client, url: &str) -> Result<RemoteFile> {
             digest,
             content_type,
         })
+    }
+}
+
+/// A web page's name from its address gets `.html` when it has no
+/// extension ("downloads" -> "downloads.html"), so it opens as a page.
+fn page_name(name: String, content_type: Option<&str>) -> String {
+    let page = matches!(content_type, Some("text/html" | "application/xhtml+xml"));
+    if page && !name.contains('.') {
+        format!("{name}.html")
+    } else {
+        name
     }
 }
 
@@ -278,6 +298,18 @@ pub fn sanitize_filename(name: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pages_get_html_names() {
+        let html = Some("text/html");
+        assert_eq!(page_name("downloads".into(), html), "downloads.html");
+        assert_eq!(page_name("index.php".into(), html), "index.php");
+        assert_eq!(
+            page_name("setup".into(), Some("application/octet-stream")),
+            "setup"
+        );
+        assert_eq!(page_name("setup".into(), None), "setup");
+    }
 
     #[test]
     fn content_range() {

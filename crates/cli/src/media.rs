@@ -66,12 +66,15 @@ pub async fn run(args: &Args, client: Client, url: &str, site: bool) -> anyhow::
     }
     let choice = pick(&info, args)?;
     let name = args.output.clone().unwrap_or_else(|| {
-        PathBuf::from(
-            info.title
-                .as_deref()
-                .and_then(sanitize_filename)
-                .unwrap_or_else(|| stream_name(url)),
-        )
+        let name = info
+            .title
+            .as_deref()
+            .and_then(sanitize_filename)
+            .unwrap_or_else(|| stream_name(url));
+        match &args.into {
+            Some(dir) => dir.join(name),
+            None => PathBuf::from(name),
+        }
     });
     let shown = name
         .file_name()
