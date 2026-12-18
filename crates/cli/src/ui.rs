@@ -84,6 +84,21 @@ pub fn arrows() -> (&'static str, &'static str) {
     }
 }
 
+/// Can a person answer a question here: are input and the messages both
+/// a terminal?
+pub fn can_ask() -> bool {
+    std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+}
+
+/// How questions look: plain when colours are off.
+pub fn prompt_look() -> inquire::ui::RenderConfig<'static> {
+    if Look::stderr().color {
+        inquire::ui::RenderConfig::default()
+    } else {
+        inquire::ui::RenderConfig::empty()
+    }
+}
+
 /// Is standard error a terminal (a status line can be redrawn)?
 pub fn live() -> bool {
     static LIVE: OnceLock<bool> = OnceLock::new();

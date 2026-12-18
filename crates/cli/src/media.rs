@@ -3,7 +3,9 @@
 
 use crate::ui::{self, paint, Part, BOLD, DIM};
 use crate::Args;
-use relay_engine::media::{find_ffmpeg, find_ytdlp, site_info, Joined, MediaStage, SiteOptions};
+use relay_engine::media::{
+    find_ffmpeg, find_ytdlp, site_info, Joined, MediaStage, SiteOptions, Variant,
+};
 use relay_engine::reqwest::Client;
 use relay_engine::{
     download_media, media_info, sanitize_filename, stream_name, MediaChoice, MediaInfo,
@@ -17,40 +19,57 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
 pub async fn run(args: &Args, client: Client, url: &str, site: bool) -> anyhow::Result<ExitCode> {
+    run_with(args, client, url, site, None).await
+}
+
+/// yt-dlp, from --ytdlp or found beside relay or on the PATH.
+pub fn ytdlp(args: &Args) -> Option<PathBuf> {
+    args.ytdlp.clone().or_else(|| find_ytdlp(None))
+}
+
+/// What yt-dlp makes of a page: its video's qualities, if it has one.
+pub async fn site_video(args: &Args, ytdlp: PathBuf, url: &str) -> anyhow::Result<MediaInfo> {
+    let opts = SiteOptions {
+        ytdlp,
+        ffmpeg: args.ffmpeg.clone().or_else(find_ffmpeg),
+        browser: None,
+        proxy: args.proxy.clone().filter(|p| p != "direct" && p != "none"),
+        // yt-dlp finds Deno on the PATH itself.
+        deno: None,
+    };
+    Ok(site_info(url, &opts).await?)
+}
+
+/// As `run`, with what the stream or page offers already read (`known`).
+pub async fn run_with(
+    args: &Args,
+    client: Client,
+    url: &str,
+    site: bool,
+    known: Option<MediaInfo>,
+) -> anyhow::Result<ExitCode> {
     let quiet = args.quiet;
     let ffmpeg = args.ffmpeg.clone().or_else(find_ffmpeg);
     let proxy = args.proxy.clone().filter(|p| p != "direct" && p != "none");
     let ytdlp = if site {
-        Some(
-            args.ytdlp
-                .clone()
-                .or_else(|| find_ytdlp(None))
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
+        Some(ytdlp(args).ok_or_else(|| {
+            anyhow::anyhow!(
                 "videos on this site need yt-dlp: install it (https://github.com/yt-dlp/yt-dlp) \
                  or give its path with --ytdlp"
             )
-                })?,
-        )
+        })?)
     } else {
         None
     };
-    let info = match &ytdlp {
-        Some(ytdlp) => {
+    let info = match (known, &ytdlp) {
+        (Some(info), _) => info,
+        (None, Some(ytdlp)) => {
             if !quiet {
                 ui::note(paint(DIM, "Asking yt-dlp what the page offers…"));
             }
-            let opts = SiteOptions {
-                ytdlp: ytdlp.clone(),
-                ffmpeg: ffmpeg.clone(),
-                browser: None,
-                proxy: proxy.clone(),
-                // yt-dlp finds Deno on the PATH itself.
-                deno: None,
-            };
-            site_info(url, &opts).await?
+            site_video(args, ytdlp.clone(), url).await?
         }
-        None => {
+        (None, None) => {
             if !quiet {
                 ui::note(paint(DIM, "Reading the stream's playlist…"));
             }
@@ -64,7 +83,17 @@ pub async fn run(args: &Args, client: Client, url: &str, site: bool) -> anyhow::
     if info.protected {
         anyhow::bail!("this video is protected with DRM and can't be downloaded");
     }
-    let choice = pick(&info, args)?;
+    let choice = if args.interactive && args.format.is_none() {
+        match ask(&info, args).await? {
+            Some(choice) => choice,
+            None => {
+                ui::note("Nothing downloaded.");
+                return Ok(ExitCode::from(130));
+            }
+        }
+    } else {
+        pick(&info, args)?
+    };
     let name = args.output.clone().unwrap_or_else(|| {
         let name = info
             .title
@@ -237,6 +266,132 @@ fn pick(info: &MediaInfo, args: &Args) -> anyhow::Result<MediaChoice> {
         }
     }
     Ok(choice)
+}
+
+/// One line of a menu.
+pub struct Line<T> {
+    pub value: T,
+    pub text: String,
+}
+
+impl<T> std::fmt::Display for Line<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+/// A menu of `lines`, starting at `at`. `None`: cancelled.
+pub async fn choose_from<T: Send + 'static>(
+    question: &'static str,
+    lines: Vec<Line<T>>,
+    at: usize,
+) -> anyhow::Result<Option<T>> {
+    let unicode = ui::Look::stderr().unicode;
+    let size = lines.len().clamp(3, 12);
+    let answer = tokio::task::spawn_blocking(move || {
+        inquire::Select::new(question, lines)
+            .with_render_config(ui::prompt_look())
+            .with_starting_cursor(at)
+            .with_page_size(size)
+            .with_help_message(if unicode {
+                "↑↓ move, Enter downloads, Esc cancels"
+            } else {
+                "arrows move, Enter downloads, Esc cancels"
+            })
+            .prompt()
+    })
+    .await?;
+    match answer {
+        Ok(line) => Ok(Some(line.value)),
+        Err(inquire::InquireError::OperationCanceled)
+        | Err(inquire::InquireError::OperationInterrupted) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Ask which quality, then which sound when there's a choice; the cursor
+/// starts on what the options would take (the best). `None`: cancelled.
+async fn ask(info: &MediaInfo, args: &Args) -> anyhow::Result<Option<MediaChoice>> {
+    let usual = info.choose(
+        args.quality.unwrap_or(Quality::Best),
+        args.audio_lang.as_deref(),
+    );
+    // The sound that goes with a quality unless another is asked for.
+    let sound_with = |video: Option<&Variant>| info.sound_for(video, args.audio_lang.as_deref());
+    let about = |choice: &MediaChoice| match info.estimate(choice) {
+        Some(n) if info.variants.iter().all(|v| v.size.is_none()) => {
+            format!("~{}", ui::size(n))
+        }
+        Some(n) => ui::size(n),
+        None => String::new(),
+    };
+    let mut lines: Vec<Line<Option<String>>> = info
+        .variants
+        .iter()
+        .map(|v| {
+            let choice = MediaChoice {
+                video: Some(v.id.clone()),
+                audio: sound_with(Some(v)),
+            };
+            // The size is shown on its own; the label without it.
+            let label = v.label();
+            let label = label
+                .split(" · ")
+                .filter(|p| v.size.is_none_or(|s| *p != relay_engine::media::bytes(s)))
+                .collect::<Vec<_>>()
+                .join(" · ");
+            Line {
+                value: Some(v.id.clone()),
+                text: format!("{label:<26} {:>11}", about(&choice)),
+            }
+        })
+        .collect();
+    if !info.audio.is_empty() && !info.variants.is_empty() {
+        let choice = MediaChoice {
+            video: None,
+            audio: sound_with(None),
+        };
+        lines.push(Line {
+            value: None,
+            text: format!("{:<26} {:>11}", "Sound only", about(&choice)),
+        });
+    }
+    let video = if lines.len() > 1 {
+        let at = usual
+            .video
+            .as_ref()
+            .and_then(|id| info.variants.iter().position(|v| &v.id == id))
+            .unwrap_or(0);
+        match choose_from("Quality", lines, at).await? {
+            Some(video) => video,
+            None => return Ok(None),
+        }
+    } else {
+        usual.video.clone()
+    };
+    let variant = video
+        .as_ref()
+        .and_then(|id| info.variants.iter().find(|v| &v.id == id));
+    let sounds = info.sounds_for(variant);
+    let mut audio = sound_with(variant);
+    if sounds.len() > 1 {
+        let at = sounds
+            .iter()
+            .position(|a| Some(&a.id) == audio.as_ref())
+            .unwrap_or(0);
+        let lines = sounds
+            .iter()
+            .map(|a| Line {
+                value: a.id.clone(),
+                text: a.label(),
+            })
+            .collect();
+        match choose_from("Sound", lines, at).await? {
+            Some(id) => audio = Some(id),
+            None => return Ok(None),
+        }
+    }
+    Ok(Some(MediaChoice { video, audio }))
 }
 
 fn print_formats(info: &MediaInfo) {

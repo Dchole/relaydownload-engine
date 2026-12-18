@@ -97,6 +97,14 @@ struct Args {
         help_heading = "Video streams and sites (HLS, DASH, yt-dlp)"
     )]
     format: Option<String>,
+    /// Ask which quality and sound to download, in a menu (in a terminal;
+    /// without it the best is taken). On a page, asked for each video ticked.
+    #[arg(
+        short,
+        long,
+        help_heading = "Video streams and sites (HLS, DASH, yt-dlp)"
+    )]
+    interactive: bool,
     /// Preferred audio language, e.g. en or de.
     #[arg(
         long,
@@ -238,9 +246,11 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     let one = args.urls.len() == 1;
     let stream = one && relay_engine::is_stream_url(&args.urls[0]);
     // A video on a site's page: a site known for them, or asked for with
-    // the video options.
+    // the video options (unless the page's files are listed or picked, when
+    // --quality chooses among its videos' qualities).
     let site = one
         && !stream
+        && !(args.list_page || args.pick.is_some())
         && (relay_engine::unsupported_site(&args.urls[0]).is_some()
             || args.list_formats
             || args.quality.is_some()
@@ -248,6 +258,12 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
             || args.audio_lang.is_some());
     if !one && (args.list_formats || args.quality.is_some() || args.format.is_some()) {
         anyhow::bail!("--list-formats, --quality and --format take one video link");
+    }
+    if args.interactive && !ui::can_ask() {
+        anyhow::bail!(
+            "-i asks in a menu, so it needs a terminal; in a script choose with --quality or \
+             --format"
+        );
     }
     let on_page = args.list_page || args.pick.is_some();
     if on_page && (!one || args.metalink.is_some() || stream || site) {

@@ -9,8 +9,10 @@
 use crate::ui::{self, paint, BAD, BOLD, DIM};
 use crate::{client_for, download_file, media, Args};
 use relay_engine::reqwest::{Client, Url};
-use relay_engine::{inspect, BrowserContext, Found, FoundKind, Inspection, Page};
-use std::io::IsTerminal;
+use relay_engine::{
+    inspect, sanitize_filename, BrowserContext, Found, FoundKind, Inspection, MediaInfo, Page,
+    Quality,
+};
 use std::process::ExitCode;
 
 /// What `--pick` takes: numbers, ranges, kinds, or all.
@@ -122,7 +124,7 @@ fn count(n: usize) -> String {
 
 /// Can a person answer a question here?
 fn someone_there(args: &Args) -> bool {
-    !args.quiet && std::io::stdin().is_terminal() && std::io::stderr().is_terminal()
+    !args.quiet && ui::can_ask()
 }
 
 /// Whether `url` should be looked at before it's downloaded: when someone
@@ -153,6 +155,8 @@ fn may_be_page(url: &str) -> bool {
 struct Choice {
     /// Into the page's found files; `None` for the page itself.
     index: Option<usize>,
+    /// What it's called, for the answer's line.
+    name: String,
     text: String,
 }
 
@@ -167,6 +171,13 @@ enum Chosen {
     Files(Vec<usize>),
     /// Of the found files, and the page itself.
     FilesAndPage(Vec<usize>),
+}
+
+/// A page and what was found on it, with the video yt-dlp found on it
+/// when its HTML had none (the last of `page.found`).
+struct Looked {
+    page: Page,
+    site: Option<MediaInfo>,
 }
 
 /// Look at `url`, and if it's a web page, list it, or download what's picked
@@ -193,8 +204,10 @@ pub async fn run(args: &Args, client: &Client, url: &str) -> anyhow::Result<Opti
     if let Some(site) = page.unsupported {
         anyhow::bail!("{site} pages aren't read for files; give the video's link on its own");
     }
+    let looked = with_site_video(args, page).await;
+    let page = &looked.page;
     if args.list_page {
-        print_list(&page);
+        print_list(&looked);
         return Ok(Some(ExitCode::SUCCESS));
     }
     if page.found.is_empty() {
@@ -211,7 +224,7 @@ pub async fn run(args: &Args, client: &Client, url: &str) -> anyhow::Result<Opti
     }
     let chosen = match &args.pick {
         Some(pick) => Chosen::Files(select(&page.found, pick).map_err(anyhow::Error::msg)?),
-        None => match ask(&page).await? {
+        None => match ask(&looked).await? {
             Some(chosen) => chosen,
             None => {
                 ui::note("Nothing downloaded.");
@@ -228,11 +241,75 @@ pub async fn run(args: &Args, client: &Client, url: &str) -> anyhow::Result<Opti
         return Ok(None);
     }
     Ok(Some(
-        download(args, client, url, &page, &files, with_page).await?,
+        download(args, client, url, &looked, &files, with_page).await?,
     ))
 }
 
-fn print_list(page: &Page) {
+/// When the page has a player whose file its HTML doesn't give, ask yt-dlp
+/// (if there is one) for its video, and offer that first.
+async fn with_site_video(args: &Args, mut page: Page) -> Looked {
+    let ytdlp = if page.player {
+        media::ytdlp(args)
+    } else {
+        None
+    };
+    let Some(ytdlp) = ytdlp else {
+        return Looked { page, site: None };
+    };
+    if !args.quiet && ui::live() {
+        ui::status(&paint(DIM, "Asking yt-dlp about the page's video…"));
+    }
+    let info = tokio::time::timeout(SITE_TIME, media::site_video(args, ytdlp, &page.url)).await;
+    ui::clear_status();
+    let info = match info {
+        Ok(Ok(info)) if !info.variants.is_empty() || !info.audio.is_empty() => info,
+        _ => return Looked { page, site: None },
+    };
+    let best = info.choose(Quality::Best, args.audio_lang.as_deref());
+    let name = info
+        .title
+        .clone()
+        .or_else(|| page.title.clone())
+        .unwrap_or_else(|| "video".into());
+    page.found.iter_mut().for_each(|f| f.main = false);
+    page.found.insert(
+        0,
+        Found {
+            url: page.url.clone(),
+            name,
+            kind: FoundKind::Video,
+            main: true,
+            size: info.estimate(&best),
+            versions: Vec::new(),
+        },
+    );
+    Looked {
+        page,
+        site: Some(info),
+    }
+}
+
+/// How long yt-dlp may take to read a page.
+const SITE_TIME: std::time::Duration = std::time::Duration::from_secs(40);
+
+/// "1080p, 720p, 480p": the versions offered, for a list line.
+fn versions_line(f: &Found, site: Option<&MediaInfo>) -> Option<String> {
+    let labels: Vec<String> = match site {
+        Some(info) => info
+            .variants
+            .iter()
+            .filter_map(|v| v.height)
+            .map(|h| format!("{h}p"))
+            .collect(),
+        None => f.versions.iter().map(|v| v.label.clone()).collect(),
+    };
+    let mut labels = labels;
+    labels.dedup();
+    (labels.len() > 1).then(|| labels.join(", "))
+}
+
+fn print_list(looked: &Looked) {
+    let page = &looked.page;
     let title = page.title.as_deref().unwrap_or(&page.url);
     anstream::println!(
         "{}  {}",
@@ -240,6 +317,7 @@ fn print_list(page: &Page) {
         paint(DIM, format!("{} found", count(page.found.len())))
     );
     for (i, f) in page.found.iter().enumerate() {
+        let site = (i == 0).then_some(looked.site.as_ref()).flatten();
         let size = f.size.map(ui::size).unwrap_or_else(|| "?".into());
         let mut line = format!(
             "{}  {:<8} {:>10}  {}",
@@ -248,11 +326,28 @@ fn print_list(page: &Page) {
             size,
             f.name
         );
-        if f.main {
+        if site.is_some() {
+            line += &format!("  {}", paint(DIM, "(the page's video, through yt-dlp)"));
+        } else if f.main {
             line += &format!("  {}", paint(DIM, "(the page's own)"));
         }
         anstream::println!("{line}");
-        anstream::println!("{}", paint(DIM, format!("{:25}{}", "", f.url)));
+        if let Some(qualities) = site.and_then(|_| versions_line(f, site)) {
+            anstream::println!("{}", paint(DIM, format!("{:25}{qualities}", "")));
+        } else if f.versions.len() > 1 {
+            for v in &f.versions {
+                let size = v.size.map(ui::size).unwrap_or_default();
+                anstream::println!(
+                    "{}",
+                    paint(
+                        DIM,
+                        format!("{:12}{:>12} {size:>10}  {}", "", v.label, v.url)
+                    )
+                );
+            }
+        } else {
+            anstream::println!("{}", paint(DIM, format!("{:25}{}", "", f.url)));
+        }
     }
     if page.found.is_empty() {
         anstream::println!(
@@ -267,14 +362,16 @@ fn print_list(page: &Page) {
             "{}",
             paint(
                 DIM,
-                "Pick with --pick, e.g. --pick 1,3-5, --pick video or --pick all"
+                "Pick with --pick, e.g. --pick 1,3-5, --pick video or --pick all; -i asks \
+                 which quality or size"
             )
         );
     }
 }
 
 /// The checklist. `None`: cancelled.
-async fn ask(page: &Page) -> anyhow::Result<Option<Chosen>> {
+async fn ask(looked: &Looked) -> anyhow::Result<Option<Chosen>> {
+    let page = &looked.page;
     let width = ui::width();
     let look = ui::Look::stderr();
     // "> [ ] " before each line, the kind and size columns, a margin.
@@ -285,19 +382,26 @@ async fn ask(page: &Page) -> anyhow::Result<Option<Chosen>> {
         .enumerate()
         .map(|(i, f)| {
             let size = f.size.map(ui::size).unwrap_or_default();
+            let mut text = f.name.clone();
+            let site = (i == 0).then_some(looked.site.as_ref()).flatten();
+            if let Some(more) = versions_line(f, site) {
+                text = format!("{text}  ({more})");
+            }
             Choice {
                 index: Some(i),
+                name: f.name.clone(),
                 text: format!(
                     "{:<8} {:>10}  {}",
                     kind_word(f.kind),
                     size,
-                    ui::shorten(&f.name, name_width, look)
+                    ui::shorten(&text, name_width, look)
                 ),
             }
         })
         .collect();
     options.push(Choice {
         index: None,
+        name: "the page itself".into(),
         text: format!(
             "{:<8} {:>10}  the page itself, as an .html file",
             "page", ""
@@ -318,10 +422,10 @@ async fn ask(page: &Page) -> anyhow::Result<Option<Chosen>> {
         paint(DIM, format!("{} found", count(page.found.len())))
     ));
     let page_size = options.len().clamp(3, 15);
-    let (plain, unicode) = (!look.color, look.unicode);
-    let answer =
-        tokio::task::spawn_blocking(move || {
-            let mut prompt = inquire::MultiSelect::new("Download which?", options)
+    let unicode = look.unicode;
+    let answer = tokio::task::spawn_blocking(move || {
+        inquire::MultiSelect::new("Download which?", options)
+            .with_render_config(ui::prompt_look())
             .with_default(&ticked)
             .with_page_size(page_size)
             .with_help_message(if unicode {
@@ -340,15 +444,12 @@ async fn ask(page: &Page) -> anyhow::Result<Option<Chosen>> {
                 })
             })
             .with_formatter(&|ticked| match ticked.len() {
-                1 => ticked[0].value.text.split("  ").last().unwrap_or("").trim().to_owned(),
+                1 => ticked[0].value.name.clone(),
                 n => count(n),
-            });
-            if plain {
-                prompt = prompt.with_render_config(inquire::ui::RenderConfig::empty());
-            }
-            prompt.prompt()
-        })
-        .await?;
+            })
+            .prompt()
+    })
+    .await?;
     let ticked = match answer {
         Ok(ticked) => ticked,
         Err(inquire::InquireError::OperationCanceled)
@@ -363,16 +464,55 @@ async fn ask(page: &Page) -> anyhow::Result<Option<Chosen>> {
     }))
 }
 
+/// Which version of `f` to download: asked with -i, else for a video the
+/// best up to --quality, else the best. `None`: cancelled.
+async fn version_of(args: &Args, f: &Found) -> anyhow::Result<Option<String>> {
+    if f.versions.len() < 2 {
+        return Ok(Some(f.url.clone()));
+    }
+    let usual = match (f.kind, args.quality) {
+        (FoundKind::Video, Some(Quality::Worst)) => f.versions.len() - 1,
+        (FoundKind::Video, Some(Quality::AtMost(h))) => f
+            .versions
+            .iter()
+            .position(|v| v.height.is_some_and(|vh| vh <= h))
+            .unwrap_or(f.versions.len() - 1),
+        _ => 0,
+    };
+    if !args.interactive {
+        return Ok(Some(f.versions[usual].url.clone()));
+    }
+    let lines = f
+        .versions
+        .iter()
+        .map(|v| media::Line {
+            value: v.url.clone(),
+            text: format!(
+                "{:<16} {:>10}",
+                v.label,
+                v.size.map(ui::size).unwrap_or_default()
+            ),
+        })
+        .collect();
+    let question = if f.kind == FoundKind::Image {
+        "Size"
+    } else {
+        "Quality"
+    };
+    media::choose_from(question, lines, usual).await
+}
+
 /// Download the chosen files one after another (and the page itself), with
 /// the page as their referrer, as a browser would send it.
 async fn download(
     args: &Args,
     client: &Client,
     url: &str,
-    page: &Page,
+    looked: &Looked,
     files: &[usize],
     with_page: bool,
 ) -> anyhow::Result<ExitCode> {
+    let page = &looked.page;
     let total = files.len() + usize::from(with_page);
     let mut each = args.clone();
     each.pick = None;
@@ -396,26 +536,43 @@ async fn download(
     let mut done = 0;
     let jobs = files
         .iter()
-        .map(|&i| {
-            (
-                page.found[i].url.as_str(),
-                page.found[i].name.as_str(),
-                Some(page.found[i].kind),
-            )
-        })
-        .chain(with_page.then_some((url, "the page itself", None)));
-    for (n, (link, name, kind)) in jobs.enumerate() {
+        .map(|&i| Some(i))
+        .chain(with_page.then_some(None));
+    for (n, job) in jobs.enumerate() {
+        let name = job.map_or("the page itself", |i| page.found[i].name.as_str());
         if total > 1 && !args.quiet {
             ui::note(paint(DIM, format!("[{}/{total}] {name}", n + 1)));
         }
-        let result = match kind {
-            Some(FoundKind::Stream) => media::run(&each, from_page.clone(), link, false).await,
-            Some(_) => download_file(&each, &from_page, vec![link.to_owned()]).await,
-            None => download_file(&each, client, vec![link.to_owned()]).await,
+        let result = match job {
+            None => download_file(&each, client, vec![url.to_owned()]).await,
+            Some(0) if looked.site.is_some() => {
+                let info = looked.site.clone();
+                media::run_with(&each, from_page.clone(), &page.url, true, info).await
+            }
+            Some(i) => {
+                let f = &page.found[i];
+                match version_of(args, f).await {
+                    Ok(Some(link)) if f.kind == FoundKind::Stream => {
+                        // Named as it's listed: the page's title.
+                        let mut named = each.clone();
+                        if named.output.is_none() {
+                            let name = sanitize_filename(&f.name).unwrap_or_else(|| "video".into());
+                            named.output = Some(named.into.clone().unwrap_or_default().join(name));
+                        }
+                        media::run(&named, from_page.clone(), &link, false).await
+                    }
+                    Ok(Some(link)) => download_file(&each, &from_page, vec![link]).await,
+                    Ok(None) => {
+                        ui::note("Nothing downloaded.");
+                        return Ok(ExitCode::from(130));
+                    }
+                    Err(e) => Err(e),
+                }
+            }
         };
         match result {
             Ok(code) if code == ExitCode::SUCCESS => done += 1,
-            // Stopped with Ctrl+C: the rest wait too.
+            // Stopped with Ctrl+C or Esc: the rest wait too.
             Ok(code) => return Ok(code),
             Err(e) => {
                 ui::clear_status();
@@ -425,15 +582,16 @@ async fn download(
         }
     }
     if total > 1 && !args.quiet {
-        let mut line = format!("{} Downloaded {done} of {}", ui::ok_mark(), count(total));
-        if !failed.is_empty() {
-            line = format!(
+        let line = if failed.is_empty() {
+            format!("{} Downloaded {done} of {}", ui::ok_mark(), count(total))
+        } else {
+            format!(
                 "{} Downloaded {done} of {}; failed: {}",
                 ui::fail_mark(),
                 count(total),
                 failed.join(", ")
-            );
-        }
+            )
+        };
         anstream::println!("{line}");
     }
     Ok(if failed.is_empty() {
@@ -457,6 +615,7 @@ mod tests {
                 kind,
                 main: false,
                 size: None,
+                versions: Vec::new(),
             })
             .collect()
     }

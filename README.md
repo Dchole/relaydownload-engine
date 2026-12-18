@@ -265,8 +265,38 @@ target/release/relay --pick video,image https://example.com/downloads
 ```
 
 A link that plainly names a file (`.zip`, `.mp4`, `.pdf`…) isn't looked at first, so a plain
-download isn't held up; `--no-page` skips the look for any link. Only what the page's HTML
-holds is found, not files its scripts load later.
+download isn't held up; `--no-page` skips the look for any link.
+
+What's found: the page's players (`<video>`, `<audio>` and their sources), the files it links
+to, media addresses in its scripts and sharing tags, and the pictures it shows (`<img>`,
+`<picture>`, lazily loaded ones too), leaving out icons, logos and small pictures. One thing in
+several versions is one line, with its versions offered best first:
+
+- a player's sources in several qualities (labelled by the player, or by `1080p` in their
+  names), and links to one video in several qualities (`talk_1080p.mp4`, `talk_480p.mp4`);
+- a picture's sizes (its `srcset`, a `<picture>`'s sources), and a small copy shown inside a
+  link to the full-size one.
+
+The best is downloaded unless `-i` asks which (or, for a video, `--quality 720p` takes the best
+up to that height). When the page has a player whose file its HTML doesn't give (one its
+scripts fill in, or an embedded one) and yt-dlp is installed, yt-dlp is asked for the page's
+video, which is offered first, with its qualities. Files a page's scripts load later aren't
+seen otherwise; the browser extension, which sees the live page, finds those.
+
+```text
+$ relay --list-page https://example.com/keynote
+Spring keynote  3 files found
+   1  video     167.9 KiB  talk-1080.mp4  (the page's own)
+                   1080p  167.9 KiB  https://example.com/v/talk-1080.mp4
+                    720p  146.0 KiB  https://example.com/v/talk-720.mp4
+                    360p  135.8 KiB  https://example.com/v/talk-360.mp4
+   2  image      55.5 KiB  lake-1600.jpg
+            1600 px wide   55.5 KiB  https://example.com/img/lake-1600.jpg
+             800 px wide   14.2 KiB  https://example.com/img/lake-800.jpg
+   3  image     117.7 KiB  bridge-full.jpg
+               Full size  117.7 KiB  https://example.com/img/bridge-full.jpg
+                As shown    9.1 KiB  https://example.com/img/bridge-small.jpg
+```
 
 ### Video streams
 
@@ -276,6 +306,23 @@ separately are joined into one MP4 when they are fragmented MP4 (as most are tod
 anything else, such as HLS in transport-stream parts with separate sound, ffmpeg is used if it
 is beside `relay` or on the `PATH`, and they are kept as two files if not. A single transport
 stream is turned into an MP4 with ffmpeg when there is one, and kept as `.ts` otherwise.
+
+The best quality is downloaded, with the default sound (or the one `--audio-lang` names).
+`-i` asks instead, in a menu, with the best already chosen so Enter takes it: the quality
+(with its size, or an estimate), then the sound when there are several languages. It works for
+videos on sites' pages too, and on a web page for each video ticked there. `-i` needs a
+terminal; scripts choose with `--quality` or `--format`.
+
+```text
+$ relay -i https://example.com/talk/master.m3u8
+? Quality
+> 720p · 2.5 Mb/s         ~2.4 MiB
+  360p · 800 kb/s       ~781.2 KiB
+  Sound only
+? Sound
+> English (en)
+  Français (fr)
+```
 
 ```bash
 # what it offers

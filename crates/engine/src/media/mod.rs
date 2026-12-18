@@ -101,7 +101,8 @@ impl Variant {
             parts.push(bitrate(self.bandwidth));
         }
         if parts.is_empty() {
-            parts.push(self.id.clone());
+            // Nothing known of it (yt-dlp's reading of a page's player).
+            parts.push("Video".into());
         }
         parts.join(" · ")
     }
@@ -290,26 +291,38 @@ impl MediaInfo {
                 .find(|v| v.height.is_none_or(|vh| vh <= h))
                 .or(self.variants.last()),
         };
-        let group = video.and_then(|v| v.audio_group.clone());
-        let own_sound = video.is_some_and(|v| v.has_audio);
-        let candidates: Vec<&AudioTrack> = self
-            .audio
+        MediaChoice {
+            video: video.map(|v| v.id.clone()),
+            audio: self.sound_for(video, language),
+        }
+    }
+
+    /// The audio tracks that can go with `video` (any, for sound only):
+    /// none when it has its own sound, else those of its HLS group.
+    pub fn sounds_for(&self, video: Option<&Variant>) -> Vec<&AudioTrack> {
+        if video.is_some_and(|v| v.has_audio) {
+            return Vec::new();
+        }
+        let group = video.and_then(|v| v.audio_group.as_ref());
+        self.audio
             .iter()
-            .filter(|a| !own_sound && (group.is_none() || a.group == group))
-            .collect();
+            .filter(|a| group.is_none() || a.group.as_ref() == group)
+            .collect()
+    }
+
+    /// The audio track to take with `video`: in `language` if there's one,
+    /// else the default, else the best.
+    pub fn sound_for(&self, video: Option<&Variant>, language: Option<&str>) -> Option<String> {
+        let candidates = self.sounds_for(video);
         let lang_ok = |a: &&&AudioTrack| {
             language.is_some_and(|l| a.language.as_deref().is_some_and(|al| same_language(al, l)))
         };
-        let audio = candidates
+        candidates
             .iter()
             .find(lang_ok)
             .or_else(|| candidates.iter().find(|a| a.default))
             .or_else(|| candidates.iter().max_by_key(|a| a.bandwidth))
-            .map(|a| a.id.clone());
-        MediaChoice {
-            video: video.map(|v| v.id.clone()),
-            audio,
-        }
+            .map(|a| a.id.clone())
     }
 
     /// Bytes to expect for this choice, from the bandwidths and the length.

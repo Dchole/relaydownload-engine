@@ -516,8 +516,15 @@ impl Format {
         }
         let ext = text(f, "ext").unwrap_or_default();
         let protocol = text(f, "protocol").unwrap_or_default();
-        // Storyboards (thumbnail sheets), not video.
+        // Storyboards (thumbnail sheets), and web pages (a player's page
+        // that yt-dlp couldn't see into), not video.
         if ext == "mhtml" || protocol == "mhtml" {
+            return None;
+        }
+        if matches!(
+            ext.as_str(),
+            "html" | "htm" | "xhtml" | "php" | "asp" | "aspx"
+        ) {
             return None;
         }
         // "none" means there's none; a missing codec means unknown.

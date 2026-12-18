@@ -47,6 +47,10 @@ pub struct Page {
     /// A site this engine doesn't download from (its name); nothing was
     /// fetched.
     pub unsupported: Option<&'static str>,
+    /// It has a video player whose file its HTML doesn't give (an embedded
+    /// player, or one its scripts fill in): a site-video reader such as
+    /// yt-dlp may find it.
+    pub player: bool,
 }
 
 /// Something on a page worth downloading.
@@ -58,6 +62,22 @@ pub struct Found {
     pub kind: FoundKind,
     /// The page's own video or sound, or its one file: offered first.
     pub main: bool,
+    /// When the server said.
+    pub size: Option<u64>,
+    /// Other versions of it, when the page offers several: a video's
+    /// qualities, a picture's sizes. Best first; `url` is the first's.
+    /// Empty when there's just the one.
+    pub versions: Vec<Version>,
+}
+
+/// One version of something on a page.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Version {
+    pub url: String,
+    /// "1080p", "WebM", "1280 px wide", "Full size".
+    pub label: String,
+    pub width: Option<u32>,
+    pub height: Option<u32>,
     /// When the server said.
     pub size: Option<u64>,
 }
@@ -116,7 +136,8 @@ impl FoundKind {
         }
     }
 
-    fn playable(self) -> bool {
+    /// A video, a stream or sound.
+    pub fn playable(self) -> bool {
         matches!(
             self,
             FoundKind::Video | FoundKind::Stream | FoundKind::Audio
@@ -222,13 +243,23 @@ async fn open(client: &Client, url: &str) -> Result<Opened> {
 /// Ask the servers how large the found files are, briefly (`HEAD`, so
 /// nothing is downloaded and one-time links aren't used up).
 async fn fill_sizes(client: &Client, found: &mut [Found]) {
-    let asks = found
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.kind != FoundKind::Stream)
+    // Each thing's own (best) version first, then the other versions.
+    let mut wanted: Vec<(usize, Option<usize>, String)> = Vec::new();
+    for (i, f) in found.iter().enumerate() {
+        if f.kind != FoundKind::Stream {
+            wanted.push((i, f.versions.first().map(|_| 0), f.url.clone()));
+        }
+    }
+    for (i, f) in found.iter().enumerate() {
+        for (v, version) in f.versions.iter().enumerate().skip(1) {
+            wanted.push((i, Some(v), version.url.clone()));
+        }
+    }
+    let asks = wanted
+        .into_iter()
         .take(MAX_SIZED)
-        .map(|(i, f)| {
-            let req = client.head(&f.url).timeout(SIZE_TIME);
+        .map(|(i, v, url)| {
+            let req = client.head(&url).timeout(SIZE_TIME);
             async move {
                 let resp = req.send().await.ok()?;
                 if !resp.status().is_success() {
@@ -241,15 +272,23 @@ async fn fill_sizes(client: &Client, found: &mut [Found]) {
                     .ok()?
                     .parse()
                     .ok()?;
-                (size > 0).then_some((i, size))
+                (size > 0).then_some((i, v, size))
             }
         })
         .collect::<Vec<_>>();
     let mut sizes = futures_util::stream::iter(asks).buffer_unordered(6);
     let deadline = tokio::time::Instant::now() + SIZE_TIME;
     while let Ok(Some(answer)) = tokio::time::timeout_at(deadline, sizes.next()).await {
-        if let Some((i, size)) = answer {
-            found[i].size = Some(size);
+        if let Some((i, v, size)) = answer {
+            match v {
+                Some(v) => {
+                    found[i].versions[v].size = Some(size);
+                    if v == 0 {
+                        found[i].size = Some(size);
+                    }
+                }
+                None => found[i].size = Some(size),
+            }
         }
     }
 }
@@ -270,6 +309,46 @@ struct Raw {
     kind: FoundKind,
     from: Origin,
     name: Option<String>,
+    /// Versions of one thing share a group: a player's sources, a
+    /// picture's sizes.
+    group: Option<usize>,
+    hint: Hint,
+}
+
+impl Raw {
+    fn new(href: String, kind: FoundKind, from: Origin) -> Raw {
+        Raw {
+            href,
+            kind,
+            from,
+            name: None,
+            group: None,
+            hint: Hint::default(),
+        }
+    }
+}
+
+/// What the page says about one version.
+#[derive(Clone, Default)]
+struct Hint {
+    label: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    /// A `2x` in a `srcset`.
+    density: Option<f32>,
+    /// A link to the picture itself, around a smaller copy of it.
+    full: bool,
+}
+
+/// A found thing as it's gathered: where it came from, its group, and its
+/// versions with what the page said of them.
+type Gathered = (Found, Origin, Option<usize>, Vec<(Version, Hint)>);
+
+/// A player or a picture whose versions are being gathered.
+#[derive(Clone, Copy)]
+enum Holder {
+    Player(FoundKind, usize),
+    Picture(usize),
 }
 
 /// What on this page (its HTML, from `page_url`) is worth downloading.
@@ -281,8 +360,17 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
     let mut og_image: Option<String> = None;
     let mut poster: Option<String> = None;
     let mut base: Option<String> = None;
-    // The player the next `<source>` belongs to.
-    let mut player: Vec<FoundKind> = Vec::new();
+    // The players and pictures the tags are inside of.
+    let mut holders: Vec<Holder> = Vec::new();
+    // Inside a link to a picture: its group, for the copies shown in it.
+    let mut picture_link: Option<usize> = None;
+    // Signs of a player whose file isn't in the HTML.
+    let mut player_hint = false;
+    let mut groups = 0;
+    let mut new_group = || {
+        groups += 1;
+        groups
+    };
 
     let mut i = 0;
     while let Some(p) = lower[i..].find('<').map(|p| p + i) {
@@ -303,8 +391,12 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
                 .filter(|v| !v.is_empty())
         };
         if tag.closing {
-            if matches!(tag.name.as_str(), "video" | "audio") {
-                player.pop();
+            match tag.name.as_str() {
+                "video" | "audio" | "picture" => {
+                    holders.pop();
+                }
+                "a" => picture_link = None,
+                _ => {}
             }
             continue;
         }
@@ -320,40 +412,132 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
                 i = end;
             }
             "base" if base.is_none() => base = attr("href"),
+            "iframe" | "embed" => player_hint |= attr("src").is_some(),
             "video" | "audio" => {
+                player_hint = true;
                 let kind = if tag.name == "video" {
                     FoundKind::Video
                 } else {
                     FoundKind::Audio
                 };
-                if !tag.self_closing {
-                    player.push(kind);
+                let group = (!tag.self_closing).then(&mut new_group);
+                if let Some(g) = group {
+                    holders.push(Holder::Player(kind, g));
                 }
                 if poster.is_none() {
                     poster = attr("poster");
                 }
                 if let Some(src) = attr("src") {
                     let kind = FoundKind::of(&src).filter(|k| k.playable()).unwrap_or(kind);
+                    let hint = Hint {
+                        height: height_in(&src),
+                        ..Hint::default()
+                    };
                     raw.push(Raw {
-                        href: src,
-                        kind,
-                        from: Origin::Player,
-                        name: None,
+                        group: group.filter(|_| kind != FoundKind::Stream),
+                        hint,
+                        ..Raw::new(src, kind, Origin::Player)
                     });
                 }
             }
-            "source" => {
-                if let (Some(src), Some(&outer)) = (attr("src"), player.last()) {
-                    let kind = attr("type")
-                        .and_then(|t| FoundKind::of_type(&t))
-                        .or_else(|| FoundKind::of(&src).filter(|k| k.playable()))
-                        .unwrap_or(outer);
-                    raw.push(Raw {
-                        href: src,
-                        kind,
-                        from: Origin::Player,
-                        name: None,
+            "picture" if !tag.self_closing => holders.push(Holder::Picture(new_group())),
+            "source" => match holders.last() {
+                Some(&Holder::Player(outer, group)) => {
+                    if let Some(src) = attr("src") {
+                        let kind = attr("type")
+                            .and_then(|t| FoundKind::of_type(&t))
+                            .or_else(|| FoundKind::of(&src).filter(|k| k.playable()))
+                            .unwrap_or(outer);
+                        // Players' quality menus label their sources.
+                        let label = ["label", "data-label", "data-quality", "title", "res"]
+                            .iter()
+                            .find_map(|a| attr(a));
+                        let height = ["res", "size", "data-res", "height"]
+                            .iter()
+                            .find_map(|a| attr(a)?.trim_end_matches(['p', 'P']).parse().ok())
+                            .filter(|h| (100..=8640).contains(h))
+                            .or_else(|| label.as_deref().and_then(height_in))
+                            .or_else(|| height_in(&src));
+                        raw.push(Raw {
+                            group: (kind != FoundKind::Stream).then_some(group),
+                            hint: Hint {
+                                label,
+                                height,
+                                ..Hint::default()
+                            },
+                            ..Raw::new(src, kind, Origin::Player)
+                        });
+                    }
+                }
+                Some(&Holder::Picture(group)) => {
+                    if let Some(set) = attr("srcset").or_else(|| attr("data-srcset")) {
+                        raw.extend(picture_sizes(&set, group, Origin::Link));
+                    }
+                }
+                None => {}
+            },
+            "img" => {
+                let src = ["src", "data-src", "data-lazy-src", "data-original"]
+                    .iter()
+                    .find_map(|a| attr(a).filter(|s| !s.starts_with("data:")));
+                let set = attr("srcset").or_else(|| attr("data-srcset"));
+                let in_picture = match holders.last() {
+                    Some(&Holder::Picture(g)) => Some(g),
+                    _ => None,
+                };
+                let group = in_picture.or(picture_link);
+                // A copy shown on its own is only taken when it's a picture
+                // worth having, not an icon or a logo.
+                let worth = group.is_some()
+                    || set.is_some()
+                    || src.as_deref().is_some_and(|src| {
+                        let small = |a: &str| {
+                            attr(a)
+                                .and_then(|v| v.trim_end_matches("px").parse::<u32>().ok())
+                                .is_some_and(|n| n < 150)
+                        };
+                        let named = |text: &str| {
+                            let t = text.to_ascii_lowercase();
+                            [
+                                "logo",
+                                "icon",
+                                "sprite",
+                                "avatar",
+                                "badge",
+                                "emoji",
+                                "spinner",
+                                "pixel",
+                                "spacer",
+                                "tracking",
+                                "placeholder",
+                                "blank",
+                            ]
+                            .iter()
+                            .any(|w| t.contains(w))
+                        };
+                        !small("width")
+                            && !small("height")
+                            && !named(src)
+                            && !["class", "id", "alt"]
+                                .iter()
+                                .any(|a| attr(a).is_some_and(|v| named(&v)))
                     });
+                if worth {
+                    let group = group.unwrap_or_else(&mut new_group);
+                    if let Some(set) = &set {
+                        raw.extend(picture_sizes(set, group, Origin::Link));
+                    }
+                    if let Some(src) = src.filter(|s| shown_picture(s)) {
+                        let width = attr("width").and_then(|v| v.parse().ok());
+                        raw.push(Raw {
+                            group: Some(group),
+                            hint: Hint {
+                                width: width.filter(|_| set.is_none()),
+                                ..Hint::default()
+                            },
+                            ..Raw::new(src, FoundKind::Image, Origin::Link)
+                        });
+                    }
                 }
             }
             "meta" => {
@@ -361,6 +545,9 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
                     .or_else(|| attr("name"))
                     .unwrap_or_default();
                 let key = key.to_ascii_lowercase();
+                if key == "twitter:player" {
+                    player_hint = true;
+                }
                 if key == "og:title" {
                     og_title = attr("content").map(|t| tidy(&t));
                 } else if matches!(
@@ -380,6 +567,7 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
                         | "og:audio:secure_url"
                         | "twitter:player:stream"
                 ) {
+                    player_hint = true;
                     // Only a media file: many sites put their player page here.
                     if let Some(content) = attr("content") {
                         let kind = attr("type")
@@ -387,25 +575,29 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
                             .or_else(|| FoundKind::of(&content))
                             .filter(|k| k.playable());
                         if let Some(kind) = kind {
-                            raw.push(Raw {
-                                href: content,
-                                kind,
-                                from: Origin::Player,
-                                name: None,
-                            });
+                            raw.push(Raw::new(content, kind, Origin::Player));
                         }
                     }
                 }
             }
             "a" => {
+                picture_link = None;
                 if let Some(href) = attr("href") {
                     if let Some(kind) = FoundKind::of(&href) {
-                        raw.push(Raw {
-                            href,
-                            kind,
-                            from: Origin::Link,
+                        let mut r = Raw {
                             name: attr("download"),
-                        });
+                            ..Raw::new(href, kind, Origin::Link)
+                        };
+                        if kind == FoundKind::Image && !tag.self_closing {
+                            // The pictures shown in it are smaller copies.
+                            let g = new_group();
+                            picture_link = Some(g);
+                            r.group = Some(g);
+                            r.hint.full = true;
+                        } else if kind == FoundKind::Video {
+                            r.hint.height = height_in(&r.href);
+                        }
+                        raw.push(r);
                     }
                 }
             }
@@ -426,7 +618,9 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
         .and_then(|i| base.join(&i).ok())
         .filter(|u| matches!(u.scheme(), "http" | "https"))
         .map(String::from);
-    let mut found: Vec<(Found, Origin)> = Vec::new();
+    // Each found thing, where it came from, its group, and its versions
+    // with what the page said of them.
+    let mut found: Vec<Gathered> = Vec::new();
     for r in raw {
         let Ok(url) = base.join(&r.href) else {
             continue;
@@ -435,9 +629,28 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
             continue;
         }
         let url = url.to_string();
-        if let Some((_, from)) = found.iter_mut().find(|(f, _)| f.url == url) {
+        let seen = found
+            .iter_mut()
+            .find(|(f, _, _, versions)| f.url == url || versions.iter().any(|(v, _)| v.url == url));
+        if let Some((_, from, _, _)) = seen {
             *from = (*from).min(r.from);
             continue;
+        }
+        let version = Version {
+            url: url.clone(),
+            label: String::new(),
+            width: r.hint.width,
+            height: r.hint.height,
+            size: None,
+        };
+        if let Some(g) = r.group {
+            if let Some((_, from, _, versions)) =
+                found.iter_mut().find(|(_, _, group, _)| *group == Some(g))
+            {
+                *from = (*from).min(r.from);
+                versions.push((version, r.hint));
+                continue;
+            }
         }
         let name = if r.kind == FoundKind::Stream {
             title.clone().unwrap_or_else(|| crate::stream_name(&url))
@@ -455,10 +668,31 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
                 kind: r.kind,
                 main: false,
                 size: None,
+                versions: Vec::new(),
             },
             r.from,
+            r.group,
+            vec![(version, r.hint)],
         ));
     }
+    group_linked_qualities(&mut found);
+    for (f, _, _, versions) in &mut found {
+        if versions.len() < 2 {
+            continue;
+        }
+        order_versions(f.kind, versions);
+        f.versions = versions.iter().map(|(v, _)| v.clone()).collect();
+        let best = &f.versions[0];
+        if best.url != f.url {
+            f.url = best.url.clone();
+            if f.kind != FoundKind::Stream {
+                if let Some(name) = file_name(&f.url) {
+                    f.name = name;
+                }
+            }
+        }
+    }
+    let mut found: Vec<(Found, Origin)> = found.into_iter().map(|(f, o, _, _)| (f, o)).collect();
 
     // The main item: the player's video or sound, else one in a script,
     // else the page's only file.
@@ -481,13 +715,191 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
     found.retain(|(f, from)| f.main || *from != Origin::Script);
     let mut found: Vec<Found> = found.into_iter().map(|(f, _)| f).collect();
     found.sort_by_key(|f| (!f.main, f.kind));
+    let player = player_hint && !found.iter().any(|f| f.kind.playable());
     Page {
         url: page_url.to_string(),
         title,
         image,
         found,
         unsupported: None,
+        player,
     }
+}
+
+/// Links to one video in several qualities ("talk-1080p.mp4",
+/// "talk-480p.mp4") become one, with those versions.
+fn group_linked_qualities(found: &mut Vec<Gathered>) {
+    let key = |f: &Found, versions: &[(Version, Hint)]| -> Option<String> {
+        if f.kind != FoundKind::Video || versions.len() != 1 {
+            return None;
+        }
+        versions[0].0.height?;
+        Some(without_quality(&f.name))
+    };
+    let mut i = 0;
+    while i < found.len() {
+        let Some(k) = key(&found[i].0, &found[i].3) else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + 1;
+        while j < found.len() {
+            if key(&found[j].0, &found[j].3).as_ref() == Some(&k) {
+                let (_, from, _, versions) = found.remove(j);
+                found[i].1 = found[i].1.min(from);
+                found[i].3.extend(versions);
+            } else {
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+}
+
+/// Best first, with a label each: for a video by its height (the player's
+/// own order when it gives none); for a picture the full one, then by width.
+fn order_versions(kind: FoundKind, versions: &mut [(Version, Hint)]) {
+    if kind == FoundKind::Image {
+        versions.sort_by_key(|(v, h)| {
+            (
+                !h.full,
+                std::cmp::Reverse(v.width.unwrap_or(0)),
+                std::cmp::Reverse((h.density.unwrap_or(0.0) * 100.0) as u32),
+            )
+        });
+    } else {
+        versions.sort_by_key(|(v, _)| (v.height.is_none(), std::cmp::Reverse(v.height)));
+    }
+    let mut used: Vec<String> = Vec::new();
+    for (n, (v, h)) in versions.iter_mut().enumerate() {
+        let format = || {
+            Url::parse(&v.url)
+                .ok()
+                .and_then(|u| {
+                    u.path()
+                        .rsplit_once('.')
+                        .map(|(_, e)| e.to_ascii_uppercase())
+                })
+                .filter(|e| e.len() <= 5)
+        };
+        let label = if kind == FoundKind::Image {
+            if h.full {
+                Some("Full size".to_owned())
+            } else if let Some(w) = v.width {
+                Some(format!("{w} px wide"))
+            } else if let Some(d) = h.density {
+                Some(format!("{d}x"))
+            } else {
+                Some("As shown".to_owned())
+            }
+        } else {
+            h.label
+                .clone()
+                .filter(|l| l.chars().count() <= 20)
+                .or_else(|| v.height.map(|h| format!("{h}p")))
+                .or_else(format)
+        };
+        let mut label = label.unwrap_or_else(|| format!("Version {}", n + 1));
+        if used.contains(&label) {
+            label = format!("{label} ({})", n + 1);
+        }
+        used.push(label.clone());
+        v.label = label;
+    }
+}
+
+/// A `srcset`'s pictures: "a.jpg 640w, b.jpg 1280w" or "a.jpg 1x, b.jpg 2x".
+fn picture_sizes(set: &str, group: usize, from: Origin) -> Vec<Raw> {
+    let mut out = Vec::new();
+    let mut rest = set.trim();
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c: char| c == ',' || c.is_whitespace());
+        let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+        let (mut url, mut after) = (&rest[..end], &rest[end..]);
+        let descriptor;
+        if let Some(u) = url.strip_suffix(',') {
+            url = u;
+            descriptor = "";
+        } else {
+            let stop = after.find(',').unwrap_or(after.len());
+            descriptor = after[..stop].trim();
+            after = &after[stop..];
+        }
+        rest = after;
+        if url.is_empty() || url.starts_with("data:") || !shown_picture(url) {
+            continue;
+        }
+        let mut hint = Hint::default();
+        if let Some(w) = descriptor.strip_suffix('w') {
+            hint.width = w.parse().ok();
+        } else if let Some(d) = descriptor.strip_suffix('x') {
+            hint.density = d.parse().ok();
+        }
+        out.push(Raw {
+            group: Some(group),
+            hint,
+            ..Raw::new(url.to_owned(), FoundKind::Image, from)
+        });
+    }
+    out
+}
+
+/// A shown picture's address names a picture, or nothing else: not a
+/// vector drawing or an icon.
+fn shown_picture(url: &str) -> bool {
+    let path = url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(url)
+        .to_ascii_lowercase();
+    if path.ends_with(".svg") || path.ends_with(".ico") {
+        return false;
+    }
+    matches!(FoundKind::of(url), Some(FoundKind::Image) | None)
+}
+
+/// A video's height in a name or label: "1080p", "1280x720", "4K", "HD".
+fn height_in(text: &str) -> Option<u32> {
+    let t = text.to_ascii_lowercase();
+    let words: Vec<&str> = t
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    for w in &words {
+        if let Some(n) = w.strip_suffix('p').and_then(|n| n.parse::<u32>().ok()) {
+            if (144..=4320).contains(&n) {
+                return Some(n);
+            }
+        }
+        if let Some((a, b)) = w.split_once('x') {
+            if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                if (100..=8000).contains(&a) && (100..=8000).contains(&b) {
+                    return Some(a.min(b));
+                }
+            }
+        }
+    }
+    words.iter().find_map(|w| match *w {
+        "8k" => Some(4320),
+        "4k" | "uhd" => Some(2160),
+        "fhd" | "fullhd" => Some(1080),
+        "hd" => Some(720),
+        "sd" => Some(480),
+        _ => None,
+    })
+}
+
+/// A name without its quality: "talk-1080p.mp4" and "talk_480p.mp4" are
+/// both "talk".
+fn without_quality(name: &str) -> String {
+    let stem = name
+        .rsplit_once('.')
+        .map_or(name, |(s, _)| s)
+        .to_ascii_lowercase();
+    stem.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty() && height_in(w).is_none())
+        .collect::<Vec<_>>()
+        .join("-")
 }
 
 /// Media addresses written into scripts (players' settings, JSON), with
@@ -513,12 +925,7 @@ fn script_media(html: &str) -> Vec<Raw> {
         let url = &rest[..end];
         i = p + end.max(4);
         if let Some(kind) = FoundKind::of(url).filter(|k| k.playable()) {
-            out.push(Raw {
-                href: url.to_owned(),
-                kind,
-                from: Origin::Script,
-                name: None,
-            });
+            out.push(Raw::new(url.to_owned(), kind, Origin::Script));
         }
     }
     out
@@ -729,6 +1136,95 @@ mod tests {
             p.image.as_deref(),
             Some("https://example.com/talks/thumb.jpg")
         );
+    }
+
+    fn labels(f: &Found) -> Vec<&str> {
+        f.versions.iter().map(|v| v.label.as_str()).collect()
+    }
+
+    #[test]
+    fn a_players_qualities_are_one_video() {
+        let p = page(
+            r#"<video controls>
+              <source src="/v/talk-480.mp4" type="video/mp4" label="480p">
+              <source src="/v/talk-1080.mp4" type="video/mp4" label="1080p" res="1080">
+              <source src="/v/talk-720.mp4" type="video/mp4" size="720">
+            </video>
+            <video><source src="/v/other.webm" type="video/webm"><source src="/v/other.mp4"></video>"#,
+        );
+        assert_eq!(p.found.len(), 2, "{:#?}", p.found);
+        let talk = &p.found[0];
+        assert!(talk.main);
+        assert_eq!(talk.url, "https://example.com/v/talk-1080.mp4");
+        assert_eq!(talk.name, "talk-1080.mp4");
+        assert_eq!(labels(talk), ["1080p", "720p", "480p"]);
+        assert_eq!(talk.versions[1].height, Some(720));
+        // Without heights the player's own order stands, named by format.
+        assert_eq!(p.found[1].url, "https://example.com/v/other.webm");
+        assert_eq!(labels(&p.found[1]), ["WEBM", "MP4"]);
+    }
+
+    #[test]
+    fn links_to_one_video_in_several_qualities() {
+        let p = page(
+            r#"<a href="dl/Keynote_1080p.mp4">HD</a> <a href="dl/Keynote_360p.mp4">Low</a>
+            <a href="dl/Keynote_720p.mp4">Medium</a> <a href="dl/Trailer.mp4">Trailer</a>"#,
+        );
+        assert_eq!(p.found.len(), 2, "{:#?}", p.found);
+        assert_eq!(
+            p.found[0].url,
+            "https://example.com/talks/dl/Keynote_1080p.mp4"
+        );
+        assert_eq!(labels(&p.found[0]), ["1080p", "720p", "360p"]);
+        assert!(p.found[1].versions.is_empty());
+    }
+
+    #[test]
+    fn pictures_shown_and_their_sizes() {
+        let p = page(
+            r#"<img src="/img/logo.png" alt="Logo"> <img src="/i/arrow.svg">
+            <img src="/i/thumb.jpg" width="64" height="64">
+            <img src="/photos/lake-800.jpg" srcset="/photos/lake-400.jpg 400w, /photos/lake-1600.jpg 1600w,/photos/lake-800.jpg 800w">
+            <picture><source srcset="/p/hill.avif 1x, /p/hill@2x.avif 2x" type="image/avif"><img src="/p/hill.jpg"></picture>
+            <a href="/full/bridge.jpg"><img src="/small/bridge.jpg"></a>
+            <img data-src="/lazy/forest.webp" src="data:image/gif;base64,R0lGOD">"#,
+        );
+        let names: Vec<&str> = p.found.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["lake-1600.jpg", "hill@2x.avif", "bridge.jpg", "forest.webp"],
+            "{:#?}",
+            p.found
+        );
+        assert!(p.found.iter().all(|f| f.kind == FoundKind::Image));
+        assert_eq!(
+            labels(&p.found[0]),
+            ["1600 px wide", "800 px wide", "400 px wide"]
+        );
+        assert_eq!(labels(&p.found[1]), ["2x", "1x", "As shown"]);
+        assert_eq!(p.found[2].url, "https://example.com/full/bridge.jpg");
+        assert_eq!(labels(&p.found[2]), ["Full size", "As shown"]);
+        assert!(p.found[3].versions.is_empty());
+    }
+
+    #[test]
+    fn players_without_files() {
+        assert!(page(r#"<iframe src="https://player.example.net/embed/9"></iframe>"#).player);
+        assert!(page(r#"<div id="p"></div><video id="v"></video>"#).player);
+        assert!(!page(r#"<video src="/a.mp4"></video>"#).player);
+        assert!(!page(r#"<a href="/a.pdf">a</a>"#).player);
+    }
+
+    #[test]
+    fn heights_in_names() {
+        assert_eq!(height_in("talk_1080p.mp4"), Some(1080));
+        assert_eq!(height_in("clip-1280x720.mp4"), Some(720));
+        assert_eq!(height_in("Movie 4K.mkv"), Some(2160));
+        assert_eq!(height_in("HD"), Some(720));
+        assert_eq!(height_in("report-2024.pdf"), None);
+        assert_eq!(height_in("episode-12.mp4"), None);
+        assert_eq!(without_quality("Keynote_1080p.mp4"), "keynote");
+        assert_eq!(without_quality("keynote-360p.mp4"), "keynote");
     }
 
     #[test]
