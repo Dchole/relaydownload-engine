@@ -102,6 +102,22 @@ pub async fn select_sources(
                 format!("no source could be reached; the first: {}", unreachable(e))
             }));
         }
+        if let Some(code) = first_error
+            .as_ref()
+            .filter(|_| infos.is_empty())
+            .and_then(status_of)
+            .filter(|&c| crate::error::dead_status(c))
+        {
+            let e = first_error.as_ref().unwrap();
+            return Err(Error::LinkDead(
+                code,
+                if candidates.len() == 1 {
+                    unreachable(e)
+                } else {
+                    format!("no source could be reached; the first: {}", unreachable(e))
+                },
+            ));
+        }
         return Err(Error::NoSources(match (expected_size, infos.is_empty()) {
             (_, true) => match first_error {
                 Some(e) if candidates.len() == 1 => unreachable(&e),
@@ -187,13 +203,16 @@ pub async fn select_sources(
 
 /// An error without the URL (already shown) and without nested detail.
 /// Why a source can't be used, for someone who isn't an HTTP expert.
-fn unreachable(e: &Error) -> String {
-    let status = match e {
+fn status_of(e: &Error) -> Option<u16> {
+    match e {
         Error::Http(h) => h.status().map(|s| s.as_u16()),
         Error::Status(s) => Some(*s),
         _ => None,
-    };
-    match status {
+    }
+}
+
+fn unreachable(e: &Error) -> String {
+    match status_of(e) {
         Some(401) => "the site asks for a user name and password (HTTP 401)".into(),
         Some(s @ 403) => format!(
             "the server refused access (HTTP {s}); the link may need a sign-in, \

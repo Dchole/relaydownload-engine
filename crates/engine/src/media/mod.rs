@@ -208,7 +208,7 @@ pub fn language_name(code: &str) -> Option<String> {
 }
 
 /// In powers of 1024, as the app's list and file managers count.
-fn bytes(n: u64) -> String {
+pub fn bytes(n: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
     let mut v = n as f64 / 1024.0;
     let mut unit = 0;

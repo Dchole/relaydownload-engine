@@ -155,6 +155,9 @@ struct State {
     /// Only progress changed; saved now and then.
     progress_dirty: bool,
     stopping: bool,
+    /// A download whose next link from the browser, whatever its name, is
+    /// taken as its new link, and since when.
+    awaiting_link: Option<(JobId, Instant)>,
 }
 
 struct Running {
@@ -183,17 +186,42 @@ enum Ended {
     Failed(String),
     /// Failed because of the network: trying again later may work.
     Network(String),
+    /// The link no longer leads to the file: a new one may let it go on.
+    Expired(String),
 }
 
 impl From<relay_engine::Error> for Ended {
     fn from(e: relay_engine::Error) -> Self {
-        if e.is_transient() {
+        if e.is_link_dead() {
+            Ended::Expired(dead_link(&e))
+        } else if e.is_transient() {
             Ended::Network(e.to_string())
         } else {
             Ended::Failed(e.to_string())
         }
     }
 }
+
+/// Why a link stopped leading to its file, in words.
+fn dead_link(e: &relay_engine::Error) -> String {
+    use relay_engine::Error as E;
+    let code = match e {
+        E::LinkDead(_, text) => return text.clone(),
+        E::Status(c) | E::RangeIgnored(c) => Some(*c),
+        E::Http(h) => h.status().map(|s| s.as_u16()),
+        _ => None,
+    };
+    match code {
+        Some(c) => format!("the link stopped working (HTTP {c}); it may have expired"),
+        None => e.to_string(),
+    }
+}
+
+const RELINKED: &str = "Its link had expired: a new one was found on its page.";
+
+/// How long a download waits for its new link from the browser
+/// ([`Manager::wait_for_new_link`]).
+const NEW_LINK_WAIT: Duration = Duration::from_secs(10 * 60);
 
 /// When to try a download again by itself after its `n`th network failure
 /// (from 0): after 1, 5, then 15 minutes.
@@ -302,6 +330,7 @@ impl Manager {
                     dirty: moved,
                     progress_dirty: false,
                     stopping: false,
+                    awaiting_link: None,
                 }),
                 changed: watch::channel(0).0,
             }),
@@ -721,6 +750,148 @@ impl Manager {
         self.lock().client.clone()
     }
 
+    /// Give a stopped download a new link to its file (or stream), as when
+    /// the old one expired, with the browser's cookies for it. The link
+    /// must lead to the same file (the same size, once that's known); the
+    /// download then goes on from where it stopped.
+    pub async fn use_new_link(
+        &self,
+        id: JobId,
+        url: &str,
+        browser: Option<BrowserContext>,
+    ) -> Result<(), String> {
+        let url = url.trim();
+        let job = self.job(id).ok_or("that download is gone")?;
+        if self.lock().running.contains_key(&id) {
+            return Err("pause it first".into());
+        }
+        if job.kind == Kind::Torrent {
+            return Err("a torrent has no link to change".into());
+        }
+        let file = check_new_link(self, &job, url, browser.as_ref()).await?;
+        if !self.take_new_link(id, url, browser, &file) {
+            return Err("that download is gone".into());
+        }
+        {
+            let mut st = self.lock();
+            if st.awaiting_link.is_some_and(|(a, _)| a == id) {
+                st.awaiting_link = None;
+            }
+            if let Some(j) = st.jobs.iter_mut().find(|j| j.id == id && !j.removing) {
+                if matches!(j.status, Status::Paused | Status::Failed) {
+                    j.status = Status::Queued;
+                    j.retries = 0;
+                    j.retry_at = None;
+                }
+            }
+            st.dirty = true;
+        }
+        self.notify();
+        self.schedule();
+        Ok(())
+    }
+
+    /// Put a checked new link in place; false if the download is gone.
+    fn take_new_link(
+        &self,
+        id: JobId,
+        url: &str,
+        browser: Option<BrowserContext>,
+        file: &NewLink,
+    ) -> bool {
+        let mut st = self.lock();
+        let Some(j) = st.jobs.iter_mut().find(|j| j.id == id && !j.removing) else {
+            return false;
+        };
+        if let (NewLink::File(file), Some(path)) = (file, &j.path) {
+            if let Some(size) = file.size {
+                // Its progress, kept for the new link (the server may tag
+                // the file differently there).
+                let _ = relay_engine::keep_progress_for_new_link(
+                    path,
+                    &file.url,
+                    size,
+                    &file.validator,
+                );
+            }
+        }
+        j.sources = vec![url.to_owned()];
+        if let Some(b) = browser {
+            j.browser = Some(b);
+        }
+        j.link_expired = false;
+        j.error = None;
+        st.dirty = true;
+        true
+    }
+
+    /// The next link the browser hands over, whatever its name, is tried as
+    /// download `id`'s new link (for the next ten minutes): the user opens
+    /// its page and clicks its link again. See [`Manager::download_for_new_link`].
+    pub fn wait_for_new_link(&self, id: JobId) {
+        self.lock().awaiting_link = Some((id, Instant::now()));
+        self.notify();
+    }
+
+    /// Stop waiting for a new link from the browser.
+    pub fn stop_waiting_for_new_link(&self) {
+        self.lock().awaiting_link = None;
+    }
+
+    /// The download waiting for its new link from the browser, if any.
+    pub fn waiting_for_new_link(&self) -> Option<JobId> {
+        let st = self.lock();
+        let (id, since) = st.awaiting_link?;
+        let job = st.jobs.iter().find(|j| j.id == id && !j.removing)?;
+        (since.elapsed() < NEW_LINK_WAIT
+            && !st.running.contains_key(&id)
+            && job.status != Status::Completed)
+            .then_some(id)
+    }
+
+    /// A stopped download that a link handed over from the browser may be a
+    /// new link for: the one waiting for it, or one whose link expired with
+    /// a file of the same name. Then try [`Manager::use_new_link`], and add
+    /// it as a new download only if that fails.
+    pub fn download_for_new_link(&self, req: &AddRequest) -> Option<JobId> {
+        let first = req.sources.first()?.trim();
+        if req.sources.len() != 1 || is_torrent(first) {
+            return None;
+        }
+        if !first.starts_with("http://") && !first.starts_with("https://") {
+            return None;
+        }
+        // A stream for a video stream, a file for a file.
+        let stream = req.media.is_some() || is_stream_url(first);
+        if let Some(id) = self.waiting_for_new_link() {
+            let kind = self.job(id)?.kind;
+            return ((kind == Kind::Media) == stream).then_some(id);
+        }
+        if stream {
+            return None;
+        }
+        let name = req
+            .name
+            .as_deref()
+            .and_then(safe_name)
+            .or_else(|| guess_name(Kind::Http, first))?
+            .to_lowercase();
+        let st = self.lock();
+        st.jobs
+            .iter()
+            .rev()
+            .filter(|j| j.kind == Kind::Http && j.link_expired && !j.removing)
+            .filter(|j| matches!(j.status, Status::Failed | Status::Paused))
+            .filter(|j| !st.running.contains_key(&j.id))
+            .find(|j| {
+                [j.name.as_deref(), j.file_name.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(|n| n.to_lowercase() == name)
+            })
+            .map(|j| j.id)
+    }
+
     /// Start a download now, whatever the schedule and however many are
     /// running.
     pub fn start_now(&self, id: JobId) {
@@ -859,6 +1030,7 @@ impl Manager {
                     Status::Queued
                 },
                 error: None,
+                link_expired: false,
                 retry_at: None,
                 retries: 0,
                 total: None,
@@ -1241,6 +1413,7 @@ impl Manager {
             let j = &mut st.jobs[i];
             j.status = Status::Starting;
             j.retry_at = None;
+            j.link_expired = false;
             j.live = Live::default();
             let (id, kind) = (j.id, j.kind);
             let cancel = CancellationToken::new();
@@ -1322,7 +1495,10 @@ impl Manager {
                     Ended::Network(e) => Ended::Failed(e),
                     other => other,
                 };
-                if matches!(ended, Ended::Completed | Ended::Failed(_)) {
+                if matches!(
+                    ended,
+                    Ended::Completed | Ended::Failed(_) | Ended::Expired(_)
+                ) {
                     st.finished_any = true;
                 }
                 let j = &mut st.jobs[i];
@@ -1330,6 +1506,7 @@ impl Manager {
                     Ended::Completed => {
                         j.status = Status::Completed;
                         j.error = None;
+                        j.link_expired = false;
                         j.retries = 0;
                         j.finished = Some(now_secs());
                         if let Some(b) = &mut j.browser {
@@ -1345,6 +1522,11 @@ impl Manager {
                     Ended::Failed(e) | Ended::Network(e) => {
                         j.status = Status::Failed;
                         j.error = Some(e);
+                    }
+                    Ended::Expired(e) => {
+                        j.status = Status::Failed;
+                        j.error = Some(e);
+                        j.link_expired = true;
                     }
                 }
                 None
@@ -1552,7 +1734,173 @@ fn delete_files_of(job: &Job) {
     }
 }
 
+/// A web download. If its link has expired, a new one from the page it
+/// came from (with the same file at it) is tried before giving up.
 async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
+    let ended = run_http_once(m, id, cancel).await;
+    let Ended::Expired(why) = ended else {
+        return ended;
+    };
+    m.edit(id, |j| {
+        j.live.detail = "Looking for a new link on its page".into();
+        j.live.waiting = None;
+    });
+    let found = tokio::select! {
+        f = new_link_on_page(m, id) => f,
+        _ = cancel.cancelled() => return Ended::Stopped,
+    };
+    match found {
+        Some((url, file)) if m.take_new_link(id, &url, None, &file) => {
+            m.edit(id, |j| j.live.notes.push(RELINKED.into()));
+            run_http_once(m, id, cancel).await
+        }
+        _ => Ended::Expired(why),
+    }
+}
+
+/// What a new link for a download leads to, once checked.
+enum NewLink {
+    File(relay_engine::RemoteFile),
+    Stream,
+}
+
+/// Check that `url` leads to the file download `job` is of (or to a
+/// stream, for a video stream): not a web page, and the same size once the
+/// size is known.
+async fn check_new_link(
+    m: &Manager,
+    job: &Job,
+    url: &str,
+    browser: Option<&BrowserContext>,
+) -> Result<NewLink, String> {
+    if Url::parse(url).map_or(true, |u| !matches!(u.scheme(), "http" | "https")) {
+        return Err("that isn't a web link".into());
+    }
+    let settings = m.settings();
+    let client = match browser.or(job.browser.as_ref()) {
+        Some(b) => client_for(&settings, Some(b))?,
+        None => m.client()?,
+    };
+    let url = with_login(url, &settings.logins);
+    let timeout = Duration::from_secs(settings.timeout_secs.max(1));
+    if job.kind == Kind::Media {
+        return match tokio::time::timeout(timeout * 2, relay_engine::media_info(&client, &url))
+            .await
+        {
+            Ok(Ok(_)) => Ok(NewLink::Stream),
+            Ok(Err(e)) => Err(format!("that link doesn't work: {e}")),
+            Err(_) => Err("that link doesn't answer".into()),
+        };
+    }
+    let file = match tokio::time::timeout(timeout, relay_engine::probe(&client, &url)).await {
+        Ok(Ok(f)) => f,
+        Ok(Err(e)) if e.is_link_dead() => {
+            return Err(format!("that link doesn't work either: {}", dead_link(&e)))
+        }
+        Ok(Err(e)) => return Err(format!("that link doesn't work: {}", e.brief())),
+        Err(_) => return Err("that link doesn't answer".into()),
+    };
+    if is_page_type(file.content_type.as_deref()) && expects_file(job) {
+        return Err("that link leads to a web page, not the file".into());
+    }
+    match job.total {
+        Some(t) if file.size != Some(t) => Err(format!(
+            "that link is to another file: {} instead of {}",
+            file.size
+                .map_or("an unknown size".into(), relay_engine::media::bytes),
+            relay_engine::media::bytes(t)
+        )),
+        _ => Ok(NewLink::File(file)),
+    }
+}
+
+/// Look on the page a download came from for a new link to its file: one
+/// with the same name and size.
+async fn new_link_on_page(m: &Manager, id: JobId) -> Option<(String, NewLink)> {
+    let job = m.job(id)?;
+    let page = job.browser.as_ref()?.referrer.clone()?;
+    let old = job.sources.first()?.clone();
+    if old == page {
+        return None;
+    }
+    let settings = m.settings();
+    let client = m.client_for(&job, &settings).ok()?;
+    let page = with_login(&page, &settings.logins);
+    let read = relay_engine::inspect(&client, &page);
+    let Inspection::Page(found) = tokio::time::timeout(Duration::from_secs(30), read)
+        .await
+        .ok()?
+        .ok()?
+    else {
+        return None;
+    };
+    let names: Vec<String> = [
+        job.name.clone(),
+        job.file_name.clone(),
+        guess_name(Kind::Http, &old),
+    ]
+    .into_iter()
+    .flatten()
+    .map(|n| n.to_lowercase())
+    .collect();
+    let same_name = |f: &Found| {
+        [Some(f.name.clone()), guess_name(Kind::Http, &f.url)]
+            .into_iter()
+            .flatten()
+            .any(|n| names.contains(&n.to_lowercase()))
+    };
+    for f in found
+        .found
+        .iter()
+        .filter(|f| f.url != old && same_name(f))
+        .take(5)
+    {
+        if let Ok(file) = check_new_link(m, &job, &f.url, None).await {
+            return Some((f.url.clone(), file));
+        }
+    }
+    None
+}
+
+/// Why the file at a download's link isn't the one it began (or was
+/// added) with: another size, or a web page where a file was expected, as
+/// an expired link often leads to a sign-in page.
+fn changed_file(job: &Job, file: &relay_engine::RemoteFile) -> Option<String> {
+    if let Some(t) = job.total.filter(|_| job.downloaded > 0) {
+        if file.size != Some(t) {
+            return Some(format!(
+                "the link now leads to another file ({} instead of {}); it may have expired",
+                file.size
+                    .map_or("an unknown size".into(), relay_engine::media::bytes),
+                relay_engine::media::bytes(t)
+            ));
+        }
+    }
+    (is_page_type(file.content_type.as_deref()) && expects_file(job))
+        .then(|| "the link now leads to a web page, not the file; it may have expired".into())
+}
+
+fn is_page_type(mime: Option<&str>) -> bool {
+    matches!(mime, Some("text/html" | "application/xhtml+xml"))
+}
+
+/// The download is of a file that isn't a web page, by its name.
+fn expects_file(job: &Job) -> bool {
+    let name = job
+        .file_name
+        .clone()
+        .or_else(|| job.name.clone())
+        .or_else(|| guess_name(Kind::Http, job.sources.first()?));
+    name.is_some_and(|n| {
+        let n = n.to_lowercase();
+        let page = [".htm", ".html", ".xhtml", ".php", ".asp", ".aspx", ".jsp"]
+            .iter()
+            .any(|e| n.ends_with(e));
+        !page && Category::of_name(&n) != Category::Other
+    })
+}
+
+async fn run_http_once(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
     let Some(job) = m.job(id) else {
         return Ended::Stopped;
     };
@@ -1596,6 +1944,10 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
         },
         _ = cancel.cancelled() => return Ended::Stopped,
     };
+    // Not a different file (or a sign-in page) in place of the one begun.
+    if let Some(why) = changed_file(&job, &plan.target.file) {
+        return Ended::Expired(why);
+    }
     let category = Category::of_file(
         job.file_name.as_deref().unwrap_or(&plan.name),
         plan.target.file.content_type.as_deref(),
@@ -1628,7 +1980,11 @@ async fn run_http(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended {
             .clone();
         j.name = path.file_name().map(|n| n.to_string_lossy().into_owned());
         j.total = plan.target.file.size;
+        let relinked = j.live.notes.iter().any(|n| n == RELINKED);
         j.live.notes = plan.notes.clone();
+        if relinked {
+            j.live.notes.insert(0, RELINKED.into());
+        }
         j.live.notes.extend(
             plan.rejected
                 .iter()

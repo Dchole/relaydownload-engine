@@ -6,6 +6,7 @@ mod common;
 use common::{serve, test_data, ServerOptions};
 use relay_manager::{AddRequest, Category, Job, JobId, Kind, Manager, Schedule, Settings, Status};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
@@ -980,4 +981,186 @@ async fn videos_on_sites_go_through_ytdlp() {
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 2000);
     let log = std::fs::read_to_string(work.join("yt-dlp.log")).unwrap();
     assert!(log.contains("ENCODING utf-8"));
+}
+
+/// A server for `data` whose link can be made to expire (403) at will.
+async fn expiring(data: &Arc<Vec<u8>>, rate: Option<u64>) -> (common::TestServer, Arc<AtomicBool>) {
+    let expired = Arc::new(AtomicBool::new(false));
+    let server = serve(
+        data.clone(),
+        ServerOptions {
+            rate,
+            expired: Some(expired.clone()),
+            ..Default::default()
+        },
+    )
+    .await;
+    (server, expired)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_expired_link_takes_a_new_one_and_goes_on() {
+    let work = temp_dir("expired");
+    let data = Arc::new(test_data(3_000_000, 21));
+    let (old, expired) = expiring(&data, Some(400_000)).await;
+    let m = open(&work);
+    let id = add(&m, &old.url);
+    wait_for(&m, id, 20, |j| j.downloaded > 600_000).await;
+    expired.store(true, Ordering::SeqCst);
+    let job = wait_for(&m, id, 60, |j| j.status == Status::Failed).await;
+    assert!(job.link_expired, "{job:?}");
+    assert!(
+        job.error.as_deref().unwrap().contains("HTTP 403"),
+        "{:?}",
+        job.error
+    );
+    let done = job.downloaded;
+    assert!(done > 600_000);
+
+    // A link to another file (another size) is turned down.
+    let other = serve(Arc::new(test_data(1_000, 1)), ServerOptions::default()).await;
+    let e = m.use_new_link(id, &other.url, None).await.unwrap_err();
+    assert!(e.contains("another file"), "{e}");
+    // So is one that has expired too.
+    let e = m.use_new_link(id, &old.url, None).await.unwrap_err();
+    assert!(e.contains("doesn't work either"), "{e}");
+
+    // The browser hands over a new link to the same file (the same name):
+    // it's taken as this download's, which goes on where it stopped, though
+    // the server tags the file differently there.
+    let new = serve(
+        data.clone(),
+        ServerOptions {
+            etag: Some("\"elsewhere\"".into()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let req = AddRequest {
+        sources: vec![new.url.clone()],
+        ..Default::default()
+    };
+    assert_eq!(m.download_for_new_link(&req), Some(id));
+    m.use_new_link(id, &new.url, None).await.unwrap();
+    let job = wait_for(&m, id, 60, completed).await;
+    assert!(!job.link_expired && job.error.is_none());
+    assert_eq!(job.sources, vec![new.url.clone()]);
+    assert_eq!(std::fs::read(job.path.unwrap()).unwrap(), *data);
+    let sent = new.stats.sent.load(Ordering::SeqCst);
+    assert!(
+        sent <= data.len() - done as usize + 64 * 1024,
+        "sent {sent} of {}",
+        data.len()
+    );
+    // Done: nothing waits for a link any more.
+    assert_eq!(m.download_for_new_link(&req), None);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_next_link_from_the_browser_is_taken_when_waiting_for_one() {
+    let work = temp_dir("awaiting");
+    let data = Arc::new(test_data(500_000, 22));
+    let (old, expired) = expiring(&data, None).await;
+    expired.store(true, Ordering::SeqCst);
+    let m = open(&work);
+    let id = add(&m, &old.url);
+    let job = wait_for(&m, id, 30, |j| j.status == Status::Failed).await;
+    assert!(job.link_expired);
+    // Another name: not matched by itself…
+    let req = AddRequest {
+        sources: vec!["https://example.com/get?id=7".into()],
+        ..Default::default()
+    };
+    assert_eq!(m.download_for_new_link(&req), None);
+    // …but taken when the user asked for its new link from the browser.
+    m.wait_for_new_link(id);
+    assert_eq!(m.download_for_new_link(&req), Some(id));
+    assert_eq!(m.waiting_for_new_link(), Some(id));
+    let new = serve(data.clone(), ServerOptions::default()).await;
+    m.use_new_link(id, &new.url, None).await.unwrap();
+    assert_eq!(m.waiting_for_new_link(), None);
+    let job = wait_for(&m, id, 30, completed).await;
+    assert_eq!(std::fs::read(job.path.unwrap()).unwrap(), *data);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finds_a_new_link_on_the_page_it_came_from() {
+    let work = temp_dir("relink");
+    let data = Arc::new(test_data(2_000_000, 23));
+    // Pages list files of the kinds people download (a .zip, not a .bin).
+    let expired = Arc::new(AtomicBool::new(false));
+    let zip = |expired: Option<Arc<AtomicBool>>, rate| ServerOptions {
+        filename: Some("file.zip".into()),
+        expired,
+        rate,
+        ..Default::default()
+    };
+    let old = serve(data.clone(), zip(Some(expired.clone()), Some(400_000))).await;
+    let new = serve(data.clone(), zip(None, None)).await;
+    let new_url = new.url.replace("file.bin", "file.zip");
+    let page = serve(
+        Arc::new(Vec::new()),
+        ServerOptions {
+            page: Some(format!(
+                "<html><body><a href=\"{new_url}\">Download</a></body></html>"
+            )),
+            ..Default::default()
+        },
+    )
+    .await;
+    let m = open(&work);
+    let id = m
+        .add(AddRequest {
+            sources: vec![old.url.clone()],
+            browser: Some(relay_manager::BrowserContext {
+                referrer: Some(page.page.clone()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .unwrap();
+    wait_for(&m, id, 20, |j| j.downloaded > 400_000).await;
+    expired.store(true, Ordering::SeqCst);
+    let job = wait_for(&m, id, 60, completed).await;
+    assert_eq!(job.sources, vec![new_url]);
+    assert!(
+        job.live
+            .notes
+            .iter()
+            .any(|n| n.contains("new one was found")),
+        "{:?}",
+        job.live.notes
+    );
+    assert_eq!(std::fs::read(job.path.unwrap()).unwrap(), *data);
+    assert!(new.stats.sent.load(Ordering::SeqCst) < data.len());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_that_now_leads_to_a_page_is_not_saved_as_the_file() {
+    let work = temp_dir("signin");
+    let page = serve(
+        Arc::new(b"<html>Please sign in</html>".to_vec()),
+        ServerOptions {
+            content_type: Some("text/html; charset=utf-8".into()),
+            filename: Some(String::new()),
+            ..Default::default()
+        },
+    )
+    .await;
+    let m = open(&work);
+    let id = m
+        .add(AddRequest {
+            sources: vec![page.url.replace("file.bin", "movie.mkv")],
+            ..Default::default()
+        })
+        .unwrap();
+    let job = wait_for(&m, id, 30, |j| j.status == Status::Failed).await;
+    assert!(job.link_expired);
+    assert!(job.error.unwrap().contains("web page"));
+    assert!(!work
+        .join("downloads")
+        .join("Video")
+        .join("movie.mkv")
+        .exists());
+    assert!(!work.join("downloads").join("movie.mkv").exists());
 }

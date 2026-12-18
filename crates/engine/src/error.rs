@@ -30,6 +30,11 @@ pub enum Error {
     /// No source answered, because of the network or a failing server.
     #[error("{0}")]
     Unreachable(String),
+    /// The link no longer leads to the file: the server refuses it or has
+    /// nothing there (HTTP 401, 403, 404 or 410), as when a link that
+    /// works for a while has expired.
+    #[error("{1}")]
+    LinkDead(u16, String),
     #[error("torrent: {0}")]
     Torrent(String),
     #[error("bad metalink {0}")]
@@ -63,6 +68,25 @@ impl Error {
             _ => false,
         }
     }
+}
+
+impl Error {
+    /// The link stopped leading to the file ([`Error::LinkDead`], or a
+    /// refusal partway through): a fresh link to the same file, from the
+    /// page it came from, may let the download go on.
+    pub fn is_link_dead(&self) -> bool {
+        match self {
+            Error::LinkDead(..) => true,
+            Error::Status(code) | Error::RangeIgnored(code) => dead_status(*code),
+            Error::Http(e) => e.status().is_some_and(|s| dead_status(s.as_u16())),
+            _ => false,
+        }
+    }
+}
+
+/// HTTP statuses of a link that no longer leads to the file.
+pub(crate) fn dead_status(code: u16) -> bool {
+    matches!(code, 401 | 403 | 404 | 410)
 }
 
 impl Error {

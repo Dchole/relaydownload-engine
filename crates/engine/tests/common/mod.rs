@@ -50,11 +50,24 @@ pub struct ServerOptions {
     pub filename: Option<String>,
     /// A `Content-Type` header.
     pub content_type: Option<String>,
+    /// While set, requests are refused with 403 and transfers stop
+    /// mid-body: like a link that has expired.
+    pub expired: Option<Arc<AtomicBool>>,
+    /// The `ETag` (default `"test-<size>"`).
+    pub etag: Option<String>,
+    /// A web page served at `/page` (its address is [`TestServer::page`]).
+    pub page: Option<String>,
 }
 
 impl ServerOptions {
     fn is_offline(&self) -> bool {
         self.offline
+            .as_ref()
+            .is_some_and(|o| o.load(Ordering::SeqCst))
+    }
+
+    fn is_expired(&self) -> bool {
+        self.expired
             .as_ref()
             .is_some_and(|o| o.load(Ordering::SeqCst))
     }
@@ -69,12 +82,16 @@ pub struct Stats {
     pub refused: AtomicUsize,
     /// Requests that carried a `Cookie` header.
     pub with_cookie: AtomicUsize,
+    /// Bytes of the file sent, in all.
+    pub sent: AtomicUsize,
     sending: AtomicUsize,
     failed: AtomicUsize,
 }
 
 pub struct TestServer {
     pub url: String,
+    /// The address of [`ServerOptions::page`].
+    pub page: String,
     pub stats: Arc<Stats>,
 }
 
@@ -94,6 +111,7 @@ pub fn test_data(len: usize, seed: u64) -> Vec<u8> {
 pub async fn serve(data: Arc<Vec<u8>>, opts: ServerOptions) -> TestServer {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/file.bin", listener.local_addr().unwrap());
+    let page = format!("http://{}/page", listener.local_addr().unwrap());
     let stats = Arc::new(Stats::default());
     let st = stats.clone();
     tokio::spawn(async move {
@@ -105,7 +123,7 @@ pub async fn serve(data: Arc<Vec<u8>>, opts: ServerOptions) -> TestServer {
             tokio::spawn(handle(sock, data.clone(), opts.clone(), st.clone()));
         }
     });
-    TestServer { url, stats }
+    TestServer { url, page, stats }
 }
 
 async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, stats: Arc<Stats>) {
@@ -131,7 +149,18 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
         if head.lines().any(|l| l.starts_with("cookie:")) {
             stats.with_cookie.fetch_add(1, Ordering::SeqCst);
         }
-        let reply = if let Some(to) = &opts.redirect {
+        let reply = if let Some(html) = opts
+            .page
+            .as_ref()
+            .filter(|_| head.starts_with("get /page "))
+        {
+            Some(format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\n\r\n{html}",
+                html.len()
+            ))
+        } else if opts.is_expired() {
+            Some("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n".to_owned())
+        } else if let Some(to) = &opts.redirect {
             Some(format!(
                 "HTTP/1.1 302 Found\r\nLocation: {to}\r\nContent-Length: 0\r\n\r\n"
             ))
@@ -184,8 +213,11 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
             _ => (0, size - 1, "200 OK"),
         };
         let mut resp = format!(
-            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: \"test-{size}\"\r\n",
-            end - start + 1
+            "HTTP/1.1 {status}\r\nContent-Length: {}\r\nETag: {}\r\n",
+            end - start + 1,
+            opts.etag
+                .clone()
+                .unwrap_or_else(|| format!("\"test-{size}\""))
         );
         match opts.filename.as_deref() {
             Some("") => {}
@@ -244,9 +276,10 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
             body.len()
         };
         for chunk in body[..limit].chunks(16 * 1024) {
-            if opts.is_offline() || sock.write_all(chunk).await.is_err() {
+            if opts.is_offline() || opts.is_expired() || sock.write_all(chunk).await.is_err() {
                 return;
             }
+            stats.sent.fetch_add(chunk.len(), Ordering::SeqCst);
             let rate = match opts.slow_request {
                 Some((n, slow)) if n == request_no => Some(slow),
                 _ => opts.rate,

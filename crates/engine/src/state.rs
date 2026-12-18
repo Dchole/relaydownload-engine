@@ -69,6 +69,29 @@ pub fn load(
     })
 }
 
+/// A new link to the same file (same size) takes over the download at
+/// `out`: its resume file is kept, with the new link's validator, so the
+/// download goes on instead of starting over. False if there's nothing to
+/// go on from, or the saved file has another size.
+pub fn adopt(out: &Path, url: &str, size: u64, validator: &Option<String>) -> io::Result<bool> {
+    let path = crate::download::with_suffix(out, ".dmstate");
+    let Some(mut st) = fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<StateFile>(&b).ok())
+    else {
+        return Ok(false);
+    };
+    if st.version != VERSION || st.size != size {
+        return Ok(false);
+    }
+    st.url = url.to_owned();
+    st.validator = validator.clone();
+    let tmp = path.with_extension("dmstate.tmp");
+    fs::write(&tmp, serde_json::to_vec(&st)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(true)
+}
+
 /// Write atomically: a crash mid-save leaves the previous state intact.
 pub fn save(
     path: &Path,
@@ -149,6 +172,13 @@ mod tests {
         // A different file on the server.
         assert!(load(&path, 30, &None, Some(&p)).is_none());
         assert!(load(&path, 31, &v, Some(&p)).is_none());
+
+        // A fresh link to it, with another validator, takes it over.
+        let out = dir.join("x");
+        let w = Some("\"other\"".to_owned());
+        assert!(!adopt(&out, "u2", 31, &w).unwrap());
+        assert!(adopt(&out, "u2", 30, &w).unwrap());
+        assert_eq!(load(&path, 30, &w, None).unwrap().segments, vec![(25, 30)]);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

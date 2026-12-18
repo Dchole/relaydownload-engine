@@ -121,6 +121,11 @@ pub struct Job {
     /// Why it failed. Kept when it's tried again, until it completes.
     #[serde(default)]
     pub error: Option<String>,
+    /// It failed because its link no longer leads to the file (expired,
+    /// most likely): a new link to the same file lets it go on
+    /// ([`crate::Manager::use_new_link`]).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub link_expired: bool,
     /// Queued to be tried again by itself at this time (Unix seconds),
     /// after a network failure.
     #[serde(default, skip_serializing_if = "Option::is_none")]

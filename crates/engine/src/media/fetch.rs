@@ -166,6 +166,9 @@ impl Shared {
 /// `out` is replaced by what the content turns out to be (`.mp4`, `.ts`…);
 /// the summary has the path. Cancel to pause; a live stream is then saved
 /// as recorded so far. Calling again after a pause resumes.
+///
+/// A fresh link to the same stream (another sign-in token in its query, as
+/// when the old one expired) resumes too.
 pub async fn download_media(
     client: &Client,
     info: &MediaInfo,
@@ -200,7 +203,9 @@ pub async fn download_media(
         .ok()
         .and_then(|b| serde_json::from_slice::<State>(&b).ok())
         .filter(|s| {
-            s.url == fresh.url && s.choice == fresh.choice && s.tracks.len() == fresh.tracks.len()
+            same_stream(&s.url, &fresh.url)
+                && s.choice == fresh.choice
+                && s.tracks.len() == fresh.tracks.len()
         });
     let live = tracks
         .iter()
@@ -717,5 +722,29 @@ async fn run_whole(
             Ok(output::sniff(&head, track.mime.as_deref()))
         }
         Outcome::Paused { .. } => Ok(Container::Other),
+    }
+}
+
+/// The same stream at two links: the same address but for its query, where
+/// sites put the token that lets it be fetched for a while.
+fn same_stream(a: &str, b: &str) -> bool {
+    let base = |u: &str| u.split(['?', '#']).next().unwrap_or(u).to_owned();
+    a == b || base(a) == base(b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_stream;
+
+    #[test]
+    fn fresh_tokens_are_the_same_stream() {
+        assert!(same_stream(
+            "https://cdn.x/v/1/master.m3u8?token=a&exp=1",
+            "https://cdn.x/v/1/master.m3u8?token=b&exp=2"
+        ));
+        assert!(!same_stream(
+            "https://cdn.x/v/1/master.m3u8",
+            "https://cdn.x/v/2/master.m3u8"
+        ));
     }
 }

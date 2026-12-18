@@ -189,6 +189,19 @@ Windows, renaming the finished file is tried again for a few seconds while anoth
 of the network again by itself, after 1, 5 and 15 minutes (`Settings::auto_retries`, 3 by
 default), and keeps the last error with the download until it completes.
 
+**Expired links.** Many links work only for a while, signed with a token that runs out. A link
+that stops leading to the file (HTTP 401, 403, 404 or 410, `Error::is_link_dead`), or that now
+leads to another file (another size) or to a web page where a file was, doesn't start the
+download over or save the page as the file: the download manager looks for a new link on the
+page the download came from (the browser's referrer), with the same name and size, and goes on
+with it. If there's none, the download fails with `Job::link_expired` set, and
+`Manager::use_new_link` gives it a new link: checked to lead to the same file, it keeps the
+download's progress (`keep_progress_for_new_link`), even where the server tags the file
+differently. `Manager::download_for_new_link` matches a link handed over later, from the
+browser, to such a download, by its file name, or to the one waiting for its link
+(`Manager::wait_for_new_link`). A video stream at a new link (a new token in its query)
+resumes too.
+
 **Checksums.** With piece hashes (from a Metalink), every piece is checked as soon as it is on
 disk and a damaged one is fetched again on its own, not the whole file. A whole-file hash is
 checked at the end.
@@ -371,7 +384,10 @@ server's connection limit is learned, and that tuning adds connections while tha
 The download manager's tests check the queue's limit on downloads at once, free file names
 for downloads with the same name, pause and resume, that downloads running at exit resume on the
 next start, removing a running download and its files, reporting failures and retrying those
-caused by the network by themselves (keeping the error), a
+caused by the network by themselves (keeping the error), that a download whose link expires
+partway takes a new one (from the page it came from, or handed over) and goes on where it
+stopped, that a new link to another file is refused, that a link which now leads to a sign-in
+page isn't saved as the file, a
 torrent job from a magnet link, a video stream job, that the schedule holds the queue (and
 sends running downloads back to it when it ends) while a download started by hand runs, that
 one speed limit covers all downloads and can be lifted while they run, and that an unusable
