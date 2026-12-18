@@ -807,11 +807,11 @@ impl Manager {
             .transpose()?;
         let id = {
             let mut st = self.lock();
-            if let Some(j) = st
-                .jobs
-                .iter()
-                .find(|j| !j.removing && j.status != Status::Completed && j.sources == sources)
-            {
+            if let Some(j) = st.jobs.iter().find(|j| {
+                !j.removing
+                    && j.status != Status::Completed
+                    && same_download(j, &sources, req.media.as_ref())
+            }) {
                 return Err(format!(
                     "This download is already in the list ({}).",
                     j.name.as_deref().unwrap_or(&j.sources[0])
@@ -1408,6 +1408,20 @@ fn first_folder(
         _ => name.map_or(Category::Other, Category::of_name),
     };
     settings.folder_for(guess)
+}
+
+/// The same links, and for a video the same quality and sound: another
+/// quality of a video already in the list is a download of its own.
+fn same_download(job: &Job, sources: &[String], media: Option<&MediaPick>) -> bool {
+    if job.sources != sources {
+        return false;
+    }
+    let Some(had) = &job.media else {
+        return true;
+    };
+    let new = media.cloned().unwrap_or_default();
+    (&had.choice, &had.quality, &had.language, had.sound_only)
+        == (&new.choice, &new.quality, &new.language, new.sound_only)
 }
 
 /// A video stream's type: Music when only its sound is downloaded.
@@ -2165,6 +2179,36 @@ async fn run_torrent(_: &Manager, _: JobId, _: &CancellationToken) -> Ended {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn other_qualities_are_other_downloads() {
+        let link = vec!["https://www.youtube.com/watch?v=x".to_owned()];
+        let pick = |q: &str| MediaPick {
+            quality: Some(q.into()),
+            ..Default::default()
+        };
+        let job: Job = serde_json::from_value(serde_json::json!({
+            "id": 1, "kind": "Media", "sources": link, "dir": "/tmp",
+            "status": "Downloading", "added": 0,
+        }))
+        .map(|mut j: Job| {
+            j.media = Some(pick("360p"));
+            j
+        })
+        .unwrap();
+        assert!(same_download(&job, &link, Some(&pick("360p"))));
+        assert!(!same_download(&job, &link, Some(&pick("720p"))));
+        let sound = MediaPick {
+            sound_only: true,
+            ..Default::default()
+        };
+        assert!(!same_download(&job, &link, Some(&sound)));
+        assert!(!same_download(
+            &job,
+            &["https://other".to_owned()],
+            Some(&pick("360p"))
+        ));
+    }
 
     #[test]
     fn picks_described_without_ids() {
