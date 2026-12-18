@@ -440,7 +440,10 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
                     });
                 }
             }
-            "picture" if !tag.self_closing => holders.push(Holder::Picture(new_group())),
+            // Inside a link to the full-size file, it's one more copy of that.
+            "picture" if !tag.self_closing => {
+                holders.push(Holder::Picture(picture_link.unwrap_or_else(&mut new_group)))
+            }
             "source" => match holders.last() {
                 Some(&Holder::Player(outer, group)) => {
                     if let Some(src) = attr("src") {
@@ -770,18 +773,18 @@ fn order_versions(kind: FoundKind, versions: &mut [(Version, Hint)]) {
     } else {
         versions.sort_by_key(|(v, _)| (v.height.is_none(), std::cmp::Reverse(v.height)));
     }
-    let mut used: Vec<String> = Vec::new();
+    let format_of = |url: &str| {
+        Url::parse(url)
+            .ok()
+            .and_then(|u| {
+                u.path()
+                    .rsplit_once('.')
+                    .map(|(_, e)| e.to_ascii_uppercase().replace("JPEG", "JPG"))
+            })
+            .filter(|e| e.len() <= 5 && !e.contains('/'))
+    };
     for (n, (v, h)) in versions.iter_mut().enumerate() {
-        let format = || {
-            Url::parse(&v.url)
-                .ok()
-                .and_then(|u| {
-                    u.path()
-                        .rsplit_once('.')
-                        .map(|(_, e)| e.to_ascii_uppercase())
-                })
-                .filter(|e| e.len() <= 5)
-        };
+        let format = || format_of(&v.url);
         let label = if kind == FoundKind::Image {
             if h.full {
                 Some("Full size".to_owned())
@@ -799,12 +802,23 @@ fn order_versions(kind: FoundKind, versions: &mut [(Version, Hint)]) {
                 .or_else(|| v.height.map(|h| format!("{h}p")))
                 .or_else(format)
         };
-        let mut label = label.unwrap_or_else(|| format!("Version {}", n + 1));
-        if used.contains(&label) {
-            label = format!("{label} ({})", n + 1);
+        v.label = label.unwrap_or_else(|| format!("Version {}", n + 1));
+    }
+    // Two of the same size in different formats (a JPG and a WebP) say
+    // which is which; any still alike are numbered.
+    let labels: Vec<String> = versions.iter().map(|(v, _)| v.label.clone()).collect();
+    let mut used: Vec<String> = Vec::new();
+    for (n, (v, _)) in versions.iter_mut().enumerate() {
+        let shared = labels.iter().filter(|l| **l == v.label).count() > 1;
+        if shared {
+            if let Some(f) = format_of(&v.url).filter(|f| !v.label.contains(f.as_str())) {
+                v.label = format!("{} · {f}", v.label);
+            }
         }
-        used.push(label.clone());
-        v.label = label;
+        if used.contains(&v.label) {
+            v.label = format!("{} ({})", v.label, n + 1);
+        }
+        used.push(v.label.clone());
     }
 }
 
@@ -1187,12 +1201,19 @@ mod tests {
             <img src="/photos/lake-800.jpg" srcset="/photos/lake-400.jpg 400w, /photos/lake-1600.jpg 1600w,/photos/lake-800.jpg 800w">
             <picture><source srcset="/p/hill.avif 1x, /p/hill@2x.avif 2x" type="image/avif"><img src="/p/hill.jpg"></picture>
             <a href="/full/bridge.jpg"><img src="/small/bridge.jpg"></a>
-            <img data-src="/lazy/forest.webp" src="data:image/gif;base64,R0lGOD">"#,
+            <img data-src="/lazy/forest.webp" src="data:image/gif;base64,R0lGOD">
+            <a href="/full/pier.jpg"><picture><source srcset="/p/pier-800.webp 800w" type="image/webp"><img src="/p/pier-400.jpg" srcset="/p/pier-800.jpg 800w"></picture></a>"#,
         );
         let names: Vec<&str> = p.found.iter().map(|f| f.name.as_str()).collect();
         assert_eq!(
             names,
-            ["lake-1600.jpg", "hill@2x.avif", "bridge.jpg", "forest.webp"],
+            [
+                "lake-1600.jpg",
+                "hill@2x.avif",
+                "bridge.jpg",
+                "forest.webp",
+                "pier.jpg"
+            ],
             "{:#?}",
             p.found
         );
@@ -1205,6 +1226,15 @@ mod tests {
         assert_eq!(p.found[2].url, "https://example.com/full/bridge.jpg");
         assert_eq!(labels(&p.found[2]), ["Full size", "As shown"]);
         assert!(p.found[3].versions.is_empty());
+        assert_eq!(
+            labels(&p.found[4]),
+            [
+                "Full size",
+                "800 px wide · WEBP",
+                "800 px wide · JPG",
+                "As shown"
+            ]
+        );
     }
 
     #[test]

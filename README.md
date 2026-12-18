@@ -275,7 +275,8 @@ several versions is one line, with its versions offered best first:
 - a player's sources in several qualities (labelled by the player, or by `1080p` in their
   names), and links to one video in several qualities (`talk_1080p.mp4`, `talk_480p.mp4`);
 - a picture's sizes (its `srcset`, a `<picture>`'s sources), and a small copy shown inside a
-  link to the full-size one.
+  link to the full-size one (a `<picture>` too). Two of one size in different formats say
+  which is which (`800 px wide · WEBP`, `800 px wide · JPG`).
 
 The best is downloaded unless `-i` asks which (or, for a video, `--quality 720p` takes the best
 up to that height). When the page has a player whose file its HTML doesn't give (one its
