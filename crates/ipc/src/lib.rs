@@ -12,6 +12,8 @@
 //! ← {"ok":true}
 //! → {"cmd":"list"}
 //! ← {"ok":true,"jobs":[{"id":3,"name":"a.zip","status":"downloading",…}]}
+//! → {"cmd":"add","sources":["https://example.com/b.iso"],"queue":"Tonight"}
+//! ← {"ok":true,"id":4}
 //! ```
 
 use interprocess::local_socket::tokio::{prelude::*, Stream};
@@ -56,6 +58,21 @@ pub enum Request {
         #[serde(default)]
         delete_files: bool,
     },
+    /// The queues, the main one first.
+    Queues,
+    /// Put a download in a queue (by name; "Main queue" for the main one).
+    Move {
+        id: u64,
+        queue: String,
+    },
+    /// Queue again a queue's paused and failed downloads.
+    StartQueue {
+        queue: String,
+    },
+    /// Pause a queue's downloads.
+    StopQueue {
+        queue: String,
+    },
     /// Quit the app (pausing what is running; it resumes on the next start).
     Quit,
 }
@@ -70,6 +87,9 @@ pub struct AddLinks {
     /// Add it paused.
     #[serde(default, skip_serializing_if = "is_false")]
     pub paused: bool,
+    /// The queue to put it in, by name; the main queue if not given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<String>,
     /// Open the add dialog with these links for the user to confirm,
     /// instead of adding right away.
     #[serde(default, skip_serializing_if = "is_false")]
@@ -177,6 +197,27 @@ pub struct Response {
     /// For `formats`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formats: Option<Formats>,
+    /// For `queues`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queues: Option<Vec<QueueInfo>>,
+}
+
+/// A queue, as `queues` reports it.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct QueueInfo {
+    pub name: String,
+    /// Downloads in it running at once.
+    pub max_active: usize,
+    /// Bytes per second over its downloads, when it has a limit of its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speed_limit: Option<u64>,
+    /// When its downloads may run ("02:00–08:00, Mon–Fri"), when it keeps
+    /// to hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hours: Option<String>,
+    /// Its downloads running, and waiting to.
+    pub running: usize,
+    pub waiting: usize,
 }
 
 /// What a video offers, as `formats` reports it.
@@ -246,6 +287,9 @@ pub struct JobInfo {
     pub path: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// The queue it's in, by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<String>,
 }
 
 /// Where the running instance listens. Derived from the data folder, so
@@ -544,6 +588,32 @@ mod tests {
             serde_json::to_string(&Request::Add(all)).unwrap(),
             r#"{"cmd":"add","sources":["https://x.org/1","https://x.org/2"],"separate":true}"#
         );
+        // Queues.
+        let r: Request = serde_json::from_str(
+            r#"{"cmd":"add","sources":["https://x.org/a"],"queue":"Tonight"}"#,
+        )
+        .unwrap();
+        let Request::Add(add) = r else { panic!() };
+        assert_eq!(add.queue.as_deref(), Some("Tonight"));
+        assert_eq!(
+            serde_json::from_str::<Request>(r#"{"cmd":"move","id":3,"queue":"Main queue"}"#)
+                .unwrap(),
+            Request::Move {
+                id: 3,
+                queue: "Main queue".into()
+            }
+        );
+        assert_eq!(
+            serde_json::to_string(&Request::StartQueue {
+                queue: "Tonight".into()
+            })
+            .unwrap(),
+            r#"{"cmd":"start_queue","queue":"Tonight"}"#
+        );
+        assert!(matches!(
+            serde_json::from_str::<Request>(r#"{"cmd":"queues"}"#).unwrap(),
+            Request::Queues
+        ));
     }
 
     #[test]

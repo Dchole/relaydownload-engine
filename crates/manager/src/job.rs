@@ -118,6 +118,10 @@ pub struct Job {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
     pub status: Status,
+    /// The named queue it waits in ([`crate::Queue::id`]); `None` for the
+    /// main queue (as is one whose queue was removed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queue: Option<u32>,
     /// Why it failed. Kept when it's tried again, until it completes.
     #[serde(default)]
     pub error: Option<String>,
@@ -273,6 +277,9 @@ pub struct AddRequest {
     pub torrent_files: Option<Vec<usize>>,
     /// Add it paused instead of queued.
     pub paused: bool,
+    /// The named queue to put it in ([`crate::Queue::id`]); `None` for
+    /// the main queue.
+    pub queue: Option<u32>,
     /// Cookies, referrer and user agent to send (web downloads and video
     /// streams).
     pub browser: Option<BrowserContext>,

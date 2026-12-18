@@ -63,6 +63,48 @@ impl Schedule {
 
 const MINUTES: u16 = 24 * 60;
 
+const DAY_NAMES: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+
+impl Schedule {
+    /// In a few words: "Any time", "02:00–08:00, every day",
+    /// "23:00–07:00, Mon–Fri", "All day, Sat, Sun".
+    pub fn describe(&self) -> String {
+        if !self.enabled {
+            return "Any time".into();
+        }
+        let hours = if self.start == self.stop {
+            "All day".to_owned()
+        } else {
+            format!("{}–{}", format_time(self.start), format_time(self.stop))
+        };
+        // Runs of chosen days: "Mon–Fri", "Sat, Sun".
+        let mut runs: Vec<String> = Vec::new();
+        let mut d = 0;
+        while d < 7 {
+            if !self.days[d] {
+                d += 1;
+                continue;
+            }
+            let first = d;
+            while d + 1 < 7 && self.days[d + 1] {
+                d += 1;
+            }
+            runs.push(match d - first {
+                0 => DAY_NAMES[first].to_owned(),
+                1 => format!("{}, {}", DAY_NAMES[first], DAY_NAMES[d]),
+                _ => format!("{}–{}", DAY_NAMES[first], DAY_NAMES[d]),
+            });
+            d += 1;
+        }
+        let days = match self.days.iter().filter(|&&d| d).count() {
+            7 => "every day".to_owned(),
+            0 => "no day".to_owned(),
+            _ => runs.join(", "),
+        };
+        format!("{hours}, {days}")
+    }
+}
+
 /// "HH:MM" (or "H:MM", "HH") to minutes after midnight.
 pub fn parse_time(text: &str) -> Option<u16> {
     let text = text.trim();
@@ -112,6 +154,23 @@ mod tests {
 
         let off = Schedule::default();
         assert!(off.allows(6, 12 * 60));
+    }
+
+    #[test]
+    fn descriptions() {
+        assert_eq!(Schedule::default().describe(), "Any time");
+        assert_eq!(
+            every_day("02:00", "08:00").describe(),
+            "02:00–08:00, every day"
+        );
+        let mut s = every_day("23:00", "07:00");
+        s.days = [true, true, true, true, true, false, false];
+        assert_eq!(s.describe(), "23:00–07:00, Mon–Fri");
+        let mut s = every_day("00:00", "00:00");
+        s.days = [false, false, true, false, false, true, true];
+        assert_eq!(s.describe(), "All day, Wed, Sat, Sun");
+        s.days = [false; 7];
+        assert_eq!(s.describe(), "All day, no day");
     }
 
     #[test]

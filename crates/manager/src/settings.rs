@@ -55,8 +55,14 @@ pub struct Settings {
     pub proxy: Option<String>,
     /// User names and passwords for sites that ask for them.
     pub logins: Vec<Login>,
-    /// Hours and days when downloads may run.
+    /// Hours and days when downloads in the main queue may run.
     pub schedule: Schedule,
+    /// Queues of downloads besides the main one, each with its own hours,
+    /// number at once and speed limit. `max_active` and `schedule` above
+    /// are the main queue's; `speed_limit` is for every download, whatever
+    /// its queue.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub queues: Vec<Queue>,
     /// Quality of video streams when not chosen: "best", "worst" or a
     /// height such as "720p".
     pub video_quality: String,
@@ -72,7 +78,116 @@ pub struct Settings {
     pub ytdlp: Option<PathBuf>,
 }
 
+/// A named queue of downloads ("Tonight", "Work"): its downloads run on
+/// its own hours, so many at once, within a speed limit of its own (and
+/// within the one for all downloads).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Queue {
+    /// What its downloads keep; never reused for another queue. The main
+    /// queue has none.
+    pub id: u32,
+    pub name: String,
+    /// Downloads in it running at once.
+    pub max_active: usize,
+    /// Bytes per second over its downloads; `None` for none of its own.
+    pub speed_limit: Option<u64>,
+    /// Hours and days when its downloads may run (any time when off).
+    pub schedule: Schedule,
+}
+
+impl Default for Queue {
+    fn default() -> Self {
+        Queue {
+            id: 0,
+            name: String::new(),
+            max_active: 1,
+            speed_limit: None,
+            schedule: Schedule {
+                enabled: false,
+                ..Schedule::default()
+            },
+        }
+    }
+}
+
+/// What the queue that isn't a named one is called.
+pub const MAIN_QUEUE: &str = "Main queue";
+
 impl Settings {
+    /// A named queue, by its id.
+    pub fn queue(&self, id: u32) -> Option<&Queue> {
+        self.queues.iter().find(|q| q.id == id)
+    }
+
+    /// The queue a download in `queue` is in: that one while it exists,
+    /// else the main queue (`None`).
+    pub fn queue_of(&self, queue: Option<u32>) -> Option<u32> {
+        queue.filter(|&id| self.queue(id).is_some())
+    }
+
+    /// How many downloads in a queue run at once.
+    pub fn max_active_in(&self, queue: Option<u32>) -> usize {
+        match queue.and_then(|id| self.queue(id)) {
+            Some(q) => q.max_active.max(1),
+            None => self.max_active.max(1),
+        }
+    }
+
+    /// When a queue's downloads may run.
+    pub fn schedule_of(&self, queue: Option<u32>) -> &Schedule {
+        match queue.and_then(|id| self.queue(id)) {
+            Some(q) => &q.schedule,
+            None => &self.schedule,
+        }
+    }
+
+    /// A queue's name ([`MAIN_QUEUE`] for the main one).
+    pub fn queue_name(&self, queue: Option<u32>) -> &str {
+        queue
+            .and_then(|id| self.queue(id))
+            .map_or(MAIN_QUEUE, |q| q.name.as_str())
+    }
+
+    /// A queue by its name (any case); `Some(None)` for the main queue.
+    pub fn queue_named(&self, name: &str) -> Option<Option<u32>> {
+        let name = name.trim();
+        if name.eq_ignore_ascii_case(MAIN_QUEUE) || name.eq_ignore_ascii_case("main") {
+            return Some(None);
+        }
+        self.queues
+            .iter()
+            .find(|q| q.name.trim().eq_ignore_ascii_case(name))
+            .map(|q| Some(q.id))
+    }
+
+    /// The id for a new queue.
+    pub fn new_queue_id(&self) -> u32 {
+        self.queues.iter().map(|q| q.id).max().unwrap_or(0) + 1
+    }
+
+    /// Queues with a name each, none named alike (nor like the main one),
+    /// and ids of their own.
+    pub fn check_queues(&self) -> Result<(), String> {
+        let mut names: Vec<String> = vec![MAIN_QUEUE.to_ascii_lowercase(), "main".into()];
+        let mut ids = Vec::new();
+        for q in &self.queues {
+            let name = q.name.trim();
+            if name.is_empty() {
+                return Err("Give each queue a name.".into());
+            }
+            if names.contains(&name.to_ascii_lowercase()) {
+                return Err(format!("There's already a queue named \"{name}\"."));
+            }
+            if q.id == 0 || ids.contains(&q.id) {
+                return Err(format!("The queue \"{name}\" needs an id of its own."));
+            }
+            names.push(name.to_ascii_lowercase());
+            ids.push(q.id);
+        }
+        Ok(())
+    }
+
     /// Where a download of this type goes when sorting by type: its folder
     /// in the download folder (or the one chosen for it); `Other` stays in
     /// the download folder itself.
@@ -111,6 +226,7 @@ impl Default for Settings {
             proxy: None,
             logins: Vec::new(),
             schedule: Schedule::default(),
+            queues: Vec::new(),
             video_quality: "best".into(),
             audio_language: None,
             ffmpeg: None,

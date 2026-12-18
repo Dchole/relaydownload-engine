@@ -62,6 +62,10 @@ It's written in **Rust** (`crates/`).
   servers that refuse it), small files such as thumbnails (`fetch_small`), a page's cover
   picture (`Page::image`), and a torrent at a glance (`torrent_glance`, `magnet_glance`)
 - Scheduler: downloads only in chosen hours and days, started by hand outside them
+- Named queues (`Settings::queues`, `Manager::add_queue`, `move_to_queue`, `start_queue`,
+  `stop_queue`): each with its own hours, number of downloads at once and speed limit (within
+  the one for all downloads; torrents keep to that one); downloads go in the main queue unless
+  given one, and a running download moved to another queue goes back in line under its rules
 - Batch links: `https://example.com/img[001-120].jpg` stands for 120 downloads
 - Local API for other programs to control the app (protocol and client)
 
@@ -87,9 +91,12 @@ Linux (readable only by its owner). Each request is one line of JSON, and so is 
 |---|---|
 | `{"cmd":"ping"}` | Answers with the app's version and process id |
 | `{"cmd":"show"}` | Brings the window to the front |
-| `{"cmd":"add","sources":[…]}` | Adds a download; several sources are mirrors of one file. Optional: `dir`, `paused`, `ask: true` to show the add dialog instead, `name`, and what a browser would send: `referrer`, `user_agent`, and `cookies` (each `{name, value, domain, host_only, path, secure}`). `separate: true`: each source is a download of its own (answered with `ids`). `stream: true`: the source is a video stream, downloaded at `quality` (`best`, `worst`, `720p`…), or exactly `video` and `audio` by the ids `formats` gave (`audio` alone: just the sound; `site: true` when `formats` said `from_site`). A video already in the list can be added again with another quality or sound (the same one is refused). Without ids, a choice in words, as a menu that read the page itself makes: `quality`, `language` (the sound's, such as `pl` or `en-US`) and `sound_only: true` (just the sound, in `language`, else the original) |
+| `{"cmd":"add","sources":[…]}` | Adds a download; several sources are mirrors of one file. Optional: `dir`, `paused`, `ask: true` to show the add dialog instead, `name`, and what a browser would send: `referrer`, `user_agent`, and `cookies` (each `{name, value, domain, host_only, path, secure}`). `queue`: the queue to put it in, by name (the main queue if not given; an unknown name is refused). `separate: true`: each source is a download of its own (answered with `ids`). `stream: true`: the source is a video stream, downloaded at `quality` (`best`, `worst`, `720p`…), or exactly `video` and `audio` by the ids `formats` gave (`audio` alone: just the sound; `site: true` when `formats` said `from_site`). A video already in the list can be added again with another quality or sound (the same one is refused). Without ids, a choice in words, as a menu that read the page itself makes: `quality`, `language` (the sound's, such as `pl` or `en-US`) and `sound_only: true` (just the sound, in `language`, else the original) |
 | `{"cmd":"formats","sources":[url]}` | What a video offers, to choose before adding: `formats` with its `title`, `site`, `duration`, `image`, `from_site` (read by yt-dlp) and `options`, each `{label, video, audio}` (every quality, then each sound track alone). Takes the browser's `referrer`, `user_agent` and `cookies` as `add` does. Can take a while: the site is asked |
-| `{"cmd":"list"}` | Lists downloads, newest first: `id`, `name`, `status`, `size`, `downloaded`, `speed`, `path`, `error` |
+| `{"cmd":"list"}` | Lists downloads, newest first: `id`, `name`, `status`, `size`, `downloaded`, `speed`, `path`, `error`, and `queue` for one in a named queue |
+| `{"cmd":"queues"}` | The queues, the main one first: `name`, `max_active`, `speed_limit` (bytes per second, when it has its own), `hours` (such as `23:00–07:00, Mon–Fri`, when it keeps to hours), and how many of its downloads are `running` and `waiting` |
+| `{"cmd":"move","id":N,"queue":"Tonight"}` | Puts a download in a queue, by name (`Main queue` for the main one) |
+| `{"cmd":"start_queue","queue":"Tonight"}`, `{"cmd":"stop_queue",…}` | Queues again a queue's paused and failed downloads (they start as its hours allow), or pauses all of its downloads |
 | `{"cmd":"pause","id":N}`, `{"cmd":"resume","id":N}` | Pauses or resumes a download |
 | `{"cmd":"remove","id":N,"delete_files":false}` | Removes a download, and its files if asked |
 | `{"cmd":"quit"}` | Quits the app |
@@ -474,7 +481,10 @@ stopped, that a new link to another file is refused, that a link which now leads
 page isn't saved as the file, a
 torrent job from a magnet link, a video stream job, that the schedule holds the queue (and
 sends running downloads back to it when it ends) while a download started by hand runs, that
-one speed limit covers all downloads and can be lifted while they run, and that an unusable
+one speed limit covers all downloads and can be lifted while they run, that named queues keep
+to their own hours, number at once and speed (within the overall limit), are stopped and
+started as a whole, and give their downloads back to the main queue when removed, that a
+running download moved into a queue outside its hours goes back in line, and that an unusable
 proxy is refused.
 The stream tests (in the engine's unit tests) parse HLS master and media playlists (byte
 ranges, keys, initialization sections) and DASH manifests (templates with numbers and

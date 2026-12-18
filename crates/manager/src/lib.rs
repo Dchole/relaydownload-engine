@@ -9,6 +9,8 @@
 //! - Video streams (HLS, DASH) are downloads too, at the quality chosen.
 //! - A [`Schedule`] can keep downloads to certain hours; one speed limit is
 //!   shared by all of them; a proxy and site logins apply to every link.
+//! - Besides the main queue, named [`Queue`]s each have their own hours,
+//!   number at once and speed limit (within the one for all).
 //! - Every method is synchronous and cheap, so a UI thread can call it; the
 //!   work runs on the Tokio runtime handed to [`Manager::open`].
 
@@ -44,7 +46,7 @@ pub use schedule::{format_time, parse_time, Schedule};
 pub const NEEDS_YTDLP: &str = "Videos on this site need yt-dlp and Deno, free helper programs.";
 /// Touched when Relay's own yt-dlp was fetched or updated.
 const YTDLP_STAMP: &str = "yt-dlp.updated";
-pub use settings::Settings;
+pub use settings::{Queue, Settings, MAIN_QUEUE};
 pub use sort::Category;
 pub use vault::Vault;
 
@@ -80,6 +82,8 @@ struct Inner {
     queue_done: watch::Sender<u64>,
     /// Shared by every web and video download.
     limit: Arc<SpeedLimit>,
+    /// Each named queue's own, within `limit`.
+    queue_limits: Mutex<HashMap<u32, Arc<SpeedLimit>>>,
     /// Where passwords are kept, if not in the settings file.
     vault: Option<VaultWriter>,
     /// One fetch of yt-dlp and Deno at a time.
@@ -143,8 +147,9 @@ struct State {
     /// For links without browser cookies; an error if the proxy setting
     /// is unusable.
     client: Result<Client, String>,
-    /// The schedule allows downloads now (as of the last check).
-    in_window: bool,
+    /// Which queues' schedules allow downloads now (as of the last check);
+    /// `None` is the main queue.
+    in_window: HashMap<Option<u32>, bool>,
     /// A download ended (done or failed) since the queue last ran out.
     finished_any: bool,
     running: HashMap<JobId, Running>,
@@ -311,6 +316,7 @@ impl Manager {
                 rt,
                 data_dir: data_dir.to_owned(),
                 limit,
+                queue_limits: Mutex::new(HashMap::new()),
                 vault,
                 queue_done: watch::channel(0).0,
                 helpers: tokio::sync::Mutex::new(()),
@@ -320,7 +326,7 @@ impl Manager {
                 state: Mutex::new(State {
                     jobs,
                     next_id,
-                    in_window: settings.schedule.allows_now(),
+                    in_window: windows(&settings),
                     settings,
                     client,
                     finished_any: false,
@@ -335,9 +341,41 @@ impl Manager {
                 changed: watch::channel(0).0,
             }),
         };
+        manager.sync_queue_limits(&manager.settings());
         manager.spawn_saver();
         manager.schedule();
         Ok(manager)
+    }
+
+    /// The speed limit a download in `queue` keeps to: its queue's, within
+    /// the one for all.
+    fn limit_for(&self, queue: Option<u32>) -> Arc<SpeedLimit> {
+        let limits = self
+            .inner
+            .queue_limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        queue
+            .and_then(|q| limits.get(&q).cloned())
+            .unwrap_or_else(|| self.inner.limit.clone())
+    }
+
+    /// Each named queue's speed limit as the settings say, applying at once
+    /// to its running downloads.
+    fn sync_queue_limits(&self, settings: &Settings) {
+        let mut limits = self
+            .inner
+            .queue_limits
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        limits.retain(|id, _| settings.queue(*id).is_some());
+        for q in &settings.queues {
+            let rate = q.speed_limit.unwrap_or(0);
+            limits
+                .entry(q.id)
+                .or_insert_with(|| Arc::new(SpeedLimit::within(self.inner.limit.clone(), rate)))
+                .set_rate(rate);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -393,6 +431,7 @@ impl Manager {
     /// speed limit and schedule apply at once. Refused if the proxy isn't
     /// usable.
     pub fn set_settings(&self, settings: Settings) -> Result<(), String> {
+        settings.check_queues()?;
         let client = {
             let st = self.lock();
             let old = &st.settings;
@@ -408,10 +447,17 @@ impl Manager {
             if let Some(c) = client {
                 st.client = c;
             }
-            st.in_window = settings.schedule.allows_now();
+            st.in_window = windows(&settings);
+            // A removed queue's downloads go to the main one.
+            for j in &mut st.jobs {
+                if j.queue.is_some() && settings.queue_of(j.queue).is_none() {
+                    j.queue = None;
+                }
+            }
             st.settings = settings.clone();
             st.dirty = true;
         }
+        self.sync_queue_limits(&settings);
         self.write_vault(settings);
         self.notify();
         self.keep_to_schedule();
@@ -1005,6 +1051,7 @@ impl Manager {
             let file_name = name
                 .clone()
                 .filter(|_| kind == Kind::Http && req.name.is_some());
+            let queue = st.settings.queue_of(req.queue);
             st.jobs.push(Job {
                 id,
                 kind,
@@ -1029,6 +1076,7 @@ impl Manager {
                 } else {
                     Status::Queued
                 },
+                queue,
                 error: None,
                 link_expired: false,
                 retry_at: None,
@@ -1090,6 +1138,86 @@ impl Manager {
         }
         self.notify();
         self.schedule();
+    }
+
+    /// Put downloads in a named queue (`None`: the main queue). Those
+    /// running go back in line (keeping what they have), to start again as
+    /// the new queue's hours, number and speed allow; those started by hand
+    /// carry on.
+    pub fn move_to_queue(&self, ids: &[JobId], queue: Option<u32>) -> Result<(), String> {
+        {
+            let mut st = self.lock();
+            if queue.is_some() && st.settings.queue_of(queue).is_none() {
+                return Err("That queue is gone.".into());
+            }
+            let State {
+                jobs,
+                running,
+                settings,
+                ..
+            } = &mut *st;
+            for j in jobs.iter_mut().filter(|j| ids.contains(&j.id)) {
+                if settings.queue_of(j.queue) == queue {
+                    continue;
+                }
+                j.queue = queue;
+                if j.status.is_active() && !j.forced {
+                    if let Some(r) = running.get_mut(&j.id) {
+                        if r.after == After::Pause {
+                            r.after = After::Requeue;
+                        }
+                        r.cancel.cancel();
+                    }
+                }
+            }
+            st.dirty = true;
+        }
+        self.notify();
+        self.schedule();
+        Ok(())
+    }
+
+    /// A new named queue, empty, with the usual limits (one download at a
+    /// time, any hour); its id.
+    pub fn add_queue(&self, name: &str) -> Result<u32, String> {
+        let mut settings = self.settings();
+        let id = settings.new_queue_id();
+        settings.queues.push(Queue {
+            id,
+            name: name.trim().to_owned(),
+            ..Queue::default()
+        });
+        self.set_settings(settings)?;
+        Ok(id)
+    }
+
+    /// The downloads in a queue (`None`: the main one).
+    fn in_queue(&self, queue: Option<u32>, keep: impl Fn(&Job) -> bool) -> Vec<JobId> {
+        let st = self.lock();
+        st.jobs
+            .iter()
+            .filter(|j| !j.removing && st.settings.queue_of(j.queue) == queue && keep(j))
+            .map(|j| j.id)
+            .collect()
+    }
+
+    /// Queue again a queue's paused and failed downloads: they start as its
+    /// hours and limits allow.
+    pub fn start_queue(&self, queue: Option<u32>) {
+        for id in self.in_queue(queue, |j| {
+            matches!(j.status, Status::Paused | Status::Failed)
+        }) {
+            self.resume(id);
+        }
+    }
+
+    /// Pause a queue's downloads, running or waiting.
+    pub fn stop_queue(&self, queue: Option<u32>) {
+        for id in self.in_queue(queue, |j| {
+            j.status.is_running() || j.status == Status::Queued
+        }) {
+            self.pause(id);
+        }
     }
 
     pub fn pause_all(&self) {
@@ -1325,7 +1453,7 @@ impl Manager {
                 let m = Manager { inner };
                 let (dirty, progress, window, retry) = {
                     let mut st = m.lock();
-                    let now = st.settings.schedule.allows_now();
+                    let now = windows(&st.settings);
                     let changed = now != st.in_window;
                     st.in_window = now;
                     // Downloads whose time to try again has come.
@@ -1361,15 +1489,30 @@ impl Manager {
         });
     }
 
-    /// Outside the schedule's hours, send running downloads back to the
+    /// Outside a queue's hours, send its running downloads back to the
     /// queue (except those started by hand); they go on when it allows.
     fn keep_to_schedule(&self) {
         let mut st = self.lock();
-        if st.in_window || st.stopping {
+        if st.stopping {
             return;
         }
-        let State { jobs, running, .. } = &mut *st;
-        for j in jobs.iter().filter(|j| j.status.is_active() && !j.forced) {
+        let State {
+            jobs,
+            running,
+            settings,
+            in_window,
+            ..
+        } = &mut *st;
+        let closed = |j: &Job| {
+            !in_window
+                .get(&settings.queue_of(j.queue))
+                .copied()
+                .unwrap_or(true)
+        };
+        for j in jobs
+            .iter()
+            .filter(|j| j.status.is_active() && !j.forced && closed(j))
+        {
             if let Some(r) = running.get_mut(&j.id) {
                 if r.after == After::Pause {
                     r.after = After::Requeue;
@@ -1379,37 +1522,42 @@ impl Manager {
         }
     }
 
-    /// Start queued downloads while there are free slots (and the schedule
-    /// allows); downloads started by hand go first, whatever the limits.
+    /// Start queued downloads while their queue has free slots (and its
+    /// schedule allows); downloads started by hand go first, whatever the
+    /// limits.
     fn schedule(&self) {
         let mut st = self.lock();
         if st.stopping {
             return;
         }
-        let mut active = st
+        // Downloads running in each queue.
+        let mut active: HashMap<Option<u32>, usize> = HashMap::new();
+        for j in st
             .jobs
             .iter()
             .filter(|j| !j.removing && j.status.is_active())
-            .count();
-        let max = st.settings.max_active.max(1);
-        let in_window = st.in_window;
+        {
+            *active.entry(st.settings.queue_of(j.queue)).or_default() += 1;
+        }
         loop {
             let next = st
                 .jobs
                 .iter()
                 .position(|j| j.status == Status::Queued && !j.removing && j.forced)
                 .or_else(|| {
-                    (in_window && active < max)
-                        .then(|| {
-                            st.jobs.iter().position(|j| {
-                                j.status == Status::Queued && !j.removing && j.retry_at.is_none()
-                            })
-                        })
-                        .flatten()
+                    st.jobs.iter().position(|j| {
+                        let q = st.settings.queue_of(j.queue);
+                        j.status == Status::Queued
+                            && !j.removing
+                            && j.retry_at.is_none()
+                            && st.in_window.get(&q).copied().unwrap_or(true)
+                            && active.get(&q).copied().unwrap_or(0) < st.settings.max_active_in(q)
+                    })
                 });
             let Some(i) = next else {
                 break;
             };
+            let q = st.settings.queue_of(st.jobs[i].queue);
             let j = &mut st.jobs[i];
             j.status = Status::Starting;
             j.retry_at = None;
@@ -1437,7 +1585,7 @@ impl Manager {
                 },
             );
             st.dirty = true;
-            active += 1;
+            *active.entry(q).or_default() += 1;
         }
         // The queue has run out: nothing running or waiting to start.
         let done = st.finished_any
@@ -2010,7 +2158,7 @@ async fn run_http_once(m: &Manager, id: JobId, cancel: &CancellationToken) -> En
         max_per_source: settings.max_per_server.max(1),
         max_connections: settings.max_connections.max(1),
         read_timeout: timeout,
-        limit: Some(m.inner.limit.clone()),
+        limit: Some(m.limit_for(job.queue)),
         ..Options::default()
     };
     let (tx, rx) = watch::channel(Progress::default());
@@ -2174,7 +2322,7 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
             .unwrap_or(MediaOptions::default().connections)
             .clamp(1, settings.max_connections.max(1)),
         read_timeout: timeout,
-        limit: Some(m.inner.limit.clone()),
+        limit: Some(m.limit_for(job.queue)),
         ffmpeg: settings.ffmpeg.clone(),
         ytdlp: site_opts.as_ref().map(|o| o.ytdlp.clone()),
         browser: site_opts.as_ref().and_then(|o| o.browser.clone()),
@@ -2306,6 +2454,15 @@ fn describe(info: &MediaInfo, choice: &MediaChoice) -> Vec<String> {
         notes.push("Live stream: recorded until paused".into());
     }
     notes
+}
+
+/// Whether each queue's schedule allows downloads now (`None`: the main
+/// queue).
+fn windows(settings: &Settings) -> HashMap<Option<u32>, bool> {
+    std::iter::once(None)
+        .chain(settings.queues.iter().map(|q| Some(q.id)))
+        .map(|q| (q, settings.schedule_of(q).allows_now()))
+        .collect()
 }
 
 /// Seconds as "1:02:03" or "2:03".

@@ -519,6 +519,112 @@ async fn one_speed_limit_for_all_downloads() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn named_queues_keep_their_own_hours_numbers_and_speed() {
+    let work = temp_dir("queues");
+    let data = Arc::new(test_data(600_000, 11));
+    let slow = ServerOptions {
+        rate: Some(200_000),
+        ..Default::default()
+    };
+    let main_server = serve(data.clone(), slow).await;
+    let (c, d) = (
+        serve(data.clone(), ServerOptions::default()).await,
+        serve(data.clone(), ServerOptions::default()).await,
+    );
+    let night_server = serve(data.clone(), ServerOptions::default()).await;
+    let m = open(&work);
+    m.set_settings(Settings {
+        max_active: 1,
+        ..m.settings()
+    })
+    .unwrap();
+    let night = m.add_queue("Night").unwrap();
+    let work_q = m.add_queue("Work").unwrap();
+    assert_ne!(night, work_q);
+    // Names are its own.
+    assert!(m.add_queue("night").is_err());
+    assert!(m.add_queue("Main queue").is_err());
+    assert!(m.add_queue("  ").is_err());
+    let mut settings = m.settings();
+    for q in &mut settings.queues {
+        if q.id == night {
+            q.schedule = closed();
+        } else {
+            q.max_active = 2;
+            q.speed_limit = Some(300_000);
+        }
+    }
+    m.set_settings(settings).unwrap();
+    assert_eq!(m.settings().queue_named("work"), Some(Some(work_q)));
+
+    let in_queue = |url: &str, queue: Option<u32>| {
+        m.add(AddRequest {
+            sources: vec![url.into()],
+            queue,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    // The main queue's one slot doesn't hold up the others'.
+    let main_job = in_queue(&main_server.url, None);
+    wait_for(&m, main_job, 10, |j| j.status == Status::Downloading).await;
+    let started = std::time::Instant::now();
+    let (x, y) = (
+        in_queue(&c.url, Some(work_q)),
+        in_queue(&d.url, Some(work_q)),
+    );
+    let late = in_queue(&night_server.url, Some(night));
+    wait_for(&m, x, 10, |j| {
+        j.status.is_running() || j.status == Status::Completed
+    })
+    .await;
+    wait_for(&m, y, 10, |j| {
+        j.status.is_running() || j.status == Status::Completed
+    })
+    .await;
+    assert_eq!(m.job(x).unwrap().queue, Some(work_q));
+    wait_for(&m, x, 30, completed).await;
+    wait_for(&m, y, 30, completed).await;
+    // 1.2 MB within the queue's 300 kB/s, less the first burst.
+    let secs = started.elapsed().as_secs_f64();
+    assert!(secs > 3.3, "too fast for the queue's limit: {secs:.1}s");
+    // The night queue's hours haven't come.
+    assert_eq!(m.job(late).unwrap().status, Status::Queued);
+
+    // Stopped and started as a whole.
+    m.stop_queue(Some(night));
+    assert_eq!(m.job(late).unwrap().status, Status::Paused);
+    m.start_queue(Some(night));
+    assert_eq!(m.job(late).unwrap().status, Status::Queued);
+
+    // Moved to the main queue, it goes when the main queue has room.
+    m.move_to_queue(&[late], None).unwrap();
+    wait_for(&m, main_job, 30, completed).await;
+    wait_for(&m, late, 30, completed).await;
+
+    // Moved while running, to a queue whose hours haven't come: it goes
+    // back in line.
+    let moved = in_queue(&main_server.url, None);
+    wait_for(&m, moved, 10, |j| j.status == Status::Downloading).await;
+    m.move_to_queue(&[moved], Some(night)).unwrap();
+    wait_for(&m, moved, 10, |j| j.status == Status::Queued).await;
+    assert_eq!(m.job(moved).unwrap().queue, Some(night));
+
+    // A removed queue's downloads are in the main one, after a restart too.
+    let mut settings = m.settings();
+    settings.queues.retain(|q| q.id != work_q);
+    m.set_settings(settings).unwrap();
+    assert_eq!(m.job(x).unwrap().queue, None);
+    assert!(m.move_to_queue(&[x], Some(work_q)).is_err());
+    m.move_to_queue(&[x], Some(night)).unwrap();
+    m.shutdown(Duration::from_secs(5)).await;
+    drop(m);
+    let m = open(&work);
+    assert_eq!(m.job(x).unwrap().queue, Some(night));
+    assert_eq!(m.settings().queue_name(Some(night)), "Night");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refuses_a_proxy_it_cannot_use() {
     let work = temp_dir("proxy");
     let m = open(&work);

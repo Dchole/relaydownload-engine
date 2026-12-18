@@ -1,16 +1,20 @@
 //! A speed limit shared by every connection of every download that holds it.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Bytes per second over all connections that share it. The rate can be
-/// changed while downloads run; 0 means no limit.
+/// changed while downloads run; 0 means no limit. One can sit within
+/// another ([`SpeedLimit::within`]): a group of downloads with a limit of
+/// its own inside one for all of them.
 #[derive(Debug)]
 pub struct SpeedLimit {
     rate: AtomicU64,
     /// When the bytes taken so far would have arrived at the limit.
     due: Mutex<Instant>,
+    /// The limit this one is part of: bytes count against both.
+    outer: Option<Arc<SpeedLimit>>,
 }
 
 /// How far ahead of the limit a burst may run: smooths out the waits.
@@ -21,12 +25,26 @@ impl SpeedLimit {
         SpeedLimit {
             rate: AtomicU64::new(bytes_per_sec),
             due: Mutex::new(Instant::now()),
+            outer: None,
         }
     }
 
-    /// Bytes per second, 0 for no limit.
+    /// A limit of its own within `outer`: what passes counts against both.
+    pub fn within(outer: Arc<SpeedLimit>, bytes_per_sec: u64) -> SpeedLimit {
+        SpeedLimit {
+            outer: Some(outer),
+            ..SpeedLimit::new(bytes_per_sec)
+        }
+    }
+
+    /// Bytes per second, 0 for no limit: its own rate, or the outer one's
+    /// when that is lower.
     pub fn rate(&self) -> u64 {
-        self.rate.load(Ordering::Relaxed)
+        let own = self.rate.load(Ordering::Relaxed);
+        match self.outer.as_ref().map(|o| o.rate()).filter(|&r| r > 0) {
+            Some(outer) if own == 0 || outer < own => outer,
+            _ => own,
+        }
     }
 
     pub fn set_rate(&self, bytes_per_sec: u64) {
@@ -44,7 +62,15 @@ impl SpeedLimit {
     }
 
     fn reserve(&self, n: usize, now: Instant) -> Duration {
-        let rate = self.rate();
+        let outer = self
+            .outer
+            .as_ref()
+            .map_or(Duration::ZERO, |o| o.reserve(n, now));
+        self.reserve_own(n, now).max(outer)
+    }
+
+    fn reserve_own(&self, n: usize, now: Instant) -> Duration {
+        let rate = self.rate.load(Ordering::Relaxed);
         if rate == 0 || n == 0 {
             return Duration::ZERO;
         }
@@ -72,6 +98,26 @@ mod tests {
         // No limit, no wait.
         limit.set_rate(0);
         assert_eq!(limit.reserve(1_000_000, Instant::now()), Duration::ZERO);
+    }
+
+    #[test]
+    fn a_limit_within_another_keeps_to_both() {
+        let all = std::sync::Arc::new(SpeedLimit::new(1000));
+        let some = SpeedLimit::within(all.clone(), 500);
+        let t = Instant::now();
+        assert_eq!(some.rate(), 500);
+        // The lower of the two sets the pace.
+        assert_eq!(some.reserve(125, t), Duration::ZERO);
+        let wait = some.reserve(500, t);
+        assert!((wait.as_secs_f64() - 1.0).abs() < 0.01, "{wait:?}");
+        // What passes through the inner one counts against the outer one.
+        let other = all.reserve(1000, t);
+        assert!(other > Duration::from_millis(500), "{other:?}");
+        // No limit of its own: the outer one's.
+        some.set_rate(0);
+        assert_eq!(some.rate(), 1000);
+        all.set_rate(0);
+        assert_eq!(some.rate(), 0);
     }
 
     #[tokio::test]
