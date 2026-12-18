@@ -207,12 +207,13 @@ pub fn language_name(code: &str) -> Option<String> {
     })
 }
 
+/// In powers of 1024, as the app's list and file managers count.
 fn bytes(n: u64) -> String {
     const UNITS: [&str; 4] = ["KB", "MB", "GB", "TB"];
-    let mut v = n as f64 / 1000.0;
+    let mut v = n as f64 / 1024.0;
     let mut unit = 0;
-    while v >= 1000.0 && unit < UNITS.len() - 1 {
-        v /= 1000.0;
+    while v >= 1024.0 && unit < UNITS.len() - 1 {
+        v /= 1024.0;
         unit += 1;
     }
     if v >= 100.0 || unit == 0 {
@@ -869,6 +870,8 @@ mod tests {
         assert!("huge".parse::<Quality>().is_err());
         assert_eq!(i.variants[0].label(), "1080p · 5.0 Mb/s");
         assert_eq!(i.audio[0].label(), "English · 128 kb/s");
+        assert_eq!(bytes(3_449_447), "3.3 MB");
+        assert_eq!(bytes(132_000_000), "126 MB");
         assert_eq!(language_name("pt-br").as_deref(), Some("Portuguese (BR)"));
         assert_eq!(language_name("xx"), None);
     }
