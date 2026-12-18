@@ -443,6 +443,22 @@ impl Manager {
         self.ytdlp().is_some() && self.deno().is_some()
     }
 
+    /// Whether yt-dlp and Deno are there, and Relay's own yt-dlp (if it's
+    /// the one used) is the build Relay fetches now: one fetched by an
+    /// earlier version starts more slowly, and [`Self::get_video_helpers`]
+    /// replaces it.
+    pub fn video_helpers_current(&self) -> bool {
+        self.video_helpers_ready() && !self.old_own_ytdlp()
+    }
+
+    /// Relay's own yt-dlp, fetched by an earlier version (the one-file build).
+    fn old_own_ytdlp(&self) -> bool {
+        let dir = self.tools_dir();
+        self.ytdlp().is_some_and(|p| {
+            p.starts_with(&dir) && !relay_engine::media::is_current_ytdlp(&dir, &p)
+        })
+    }
+
     /// Fetch yt-dlp and Deno ([`Self::get_video_helpers`]) by itself when
     /// a site's video needs them, instead of answering [`NEEDS_YTDLP`].
     /// Off until turned on: a program using the manager decides whether it
@@ -460,7 +476,10 @@ impl Manager {
         let _one_at_a_time = self.inner.helpers.lock().await;
         let client = self.lock().client.clone()?;
         let dir = self.tools_dir();
-        let (ytdlp, deno) = (self.ytdlp().is_none(), self.deno().is_none());
+        let (ytdlp, deno) = (
+            self.ytdlp().is_none() || self.old_own_ytdlp(),
+            self.deno().is_none(),
+        );
         let get_ytdlp = async {
             if ytdlp {
                 relay_engine::media::get_ytdlp(&client, &dir)
@@ -570,29 +589,43 @@ impl Manager {
         url: &str,
         opts: &relay_engine::media::SiteOptions,
     ) -> relay_engine::Result<MediaInfo> {
-        self.update_own_ytdlp(&opts.ytdlp, Duration::from_secs(7 * 86_400))
-            .await;
         match relay_engine::media::site_info(url, opts).await {
-            Ok(info) => Ok(info),
+            Ok(info) => {
+                // The weekly look for a new yt-dlp, after the read (not
+                // to keep it waiting).
+                let (manager, ytdlp) = (self.clone(), opts.ytdlp.clone());
+                self.inner.rt.spawn(async move {
+                    manager
+                        .update_own_ytdlp(&ytdlp, Duration::from_secs(7 * 86_400))
+                        .await;
+                });
+                Ok(info)
+            }
             Err(e) => {
-                if self
+                match self
                     .update_own_ytdlp(&opts.ytdlp, Duration::from_secs(3600))
                     .await
                 {
-                    relay_engine::media::site_info(url, opts).await
-                } else {
-                    Err(e)
+                    Some(ytdlp) => {
+                        let opts = relay_engine::media::SiteOptions {
+                            ytdlp,
+                            ..opts.clone()
+                        };
+                        relay_engine::media::site_info(url, &opts).await
+                    }
+                    None => Err(e),
                 }
             }
         }
     }
 
-    /// Update yt-dlp if it's Relay's own copy and wasn't updated in `age`;
-    /// whether it was.
-    async fn update_own_ytdlp(&self, path: &Path, age: Duration) -> bool {
+    /// Update yt-dlp if it's Relay's own copy and wasn't updated in `age`
+    /// (a look at the latest release's checksums; it's fetched only when it
+    /// changed); the new copy's path, if it was.
+    async fn update_own_ytdlp(&self, path: &Path, age: Duration) -> Option<PathBuf> {
         let dir = self.tools_dir();
         if !path.starts_with(&dir) {
-            return false;
+            return None;
         }
         let stamp = dir.join(YTDLP_STAMP);
         let recent = std::fs::metadata(&stamp)
@@ -601,10 +634,15 @@ impl Manager {
             .and_then(|t| t.elapsed().ok())
             .is_some_and(|e| e < age);
         if recent {
-            return false;
+            return None;
         }
         let _ = std::fs::write(&stamp, b"");
-        relay_engine::media::update_ytdlp(path).await.is_ok()
+        let client = self.lock().client.clone().ok()?;
+        let _one_at_a_time = self.inner.helpers.lock().await;
+        relay_engine::media::get_ytdlp(&client, &dir)
+            .await
+            .ok()
+            .filter(|p| p != path)
     }
 
     /// What a link is: a file, or a web page and what's on it to download

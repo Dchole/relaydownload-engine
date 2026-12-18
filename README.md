@@ -283,8 +283,14 @@ a stream, to yt-dlp, and answers `NEEDS_YTDLP` when yt-dlp or Deno is missing;
 `get_video_helpers` fetches them (one fetch at a time, shared by whoever asks), or the manager
 does when they're needed once `fetch_video_helpers_when_needed(true)` is set. A page's
 reading is kept for 10 minutes and shared by whoever asks meanwhile (a browser reading ahead,
-then the add dialog), with at most two pages read at once. Relay's own yt-dlp is updated
-weekly, and again when a site fails. yt-dlp is asked to write in UTF-8, so a title with “ or —
+then the add dialog), with at most two pages read at once. `get_ytdlp` fetches yt-dlp's
+folder build (a zip of the program and its `_internal` folder, unpacked into
+`yt-dlp-<sum>/` with `yt-dlp.current` naming it), which starts at once where the one-file
+build unpacks itself on every run; the copy it replaces is kept until the next update, in
+case it's still running. Called again, it fetches only the release's checksums unless there's
+a newer build: that's how Relay's own yt-dlp is updated, weekly (after a read, not before
+it), and again when a site fails. `video_helpers_current` tells a copy fetched by an earlier
+version (the one-file build), which `get_video_helpers` replaces. yt-dlp is asked to write in UTF-8, so a title with “ or —
 comes through on Windows too.
 
 ### BitTorrent

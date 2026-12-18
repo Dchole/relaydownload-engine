@@ -39,7 +39,26 @@ pub const DENO: &str = if cfg!(windows) { "deno.exe" } else { "deno" };
 /// yt-dlp in `dir` (where Relay keeps the copy it fetched), next to this
 /// program, or on the `PATH`.
 pub fn find_ytdlp(dir: Option<&Path>) -> Option<PathBuf> {
-    find_program(YTDLP, dir)
+    dir.and_then(ytdlp_folder_build)
+        .or_else(|| find_program(YTDLP, dir))
+}
+
+/// Where [`get_ytdlp`] records which folder holds the yt-dlp it put in a
+/// directory ("yt-dlp-<sum>/yt-dlp.exe").
+const YTDLP_CURRENT: &str = "yt-dlp.current";
+
+/// The folder build of yt-dlp that [`get_ytdlp`] put in `dir`.
+fn ytdlp_folder_build(dir: &Path) -> Option<PathBuf> {
+    let at = std::fs::read_to_string(dir.join(YTDLP_CURRENT)).ok()?;
+    let path = dir.join(at.trim());
+    path.is_file().then_some(path)
+}
+
+/// Whether `path` is a yt-dlp that [`get_ytdlp`] put in `dir` as it does
+/// now (the folder build). An older copy (one file) is replaced by the next
+/// [`get_ytdlp`].
+pub fn is_current_ytdlp(dir: &Path, path: &Path) -> bool {
+    ytdlp_folder_build(dir).is_some_and(|p| p == path)
 }
 
 /// Deno, found the way [`find_ytdlp`] finds yt-dlp.
@@ -65,15 +84,19 @@ fn find_program(name: &str, dir: Option<&Path>) -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// The release file for this computer, as yt-dlp names them.
+/// The release file for this computer, as yt-dlp names them: the folder
+/// build (a zip of the program and its `_internal` folder). The one-file
+/// build unpacks itself into a temporary folder every time it runs, which
+/// takes a second or more on Windows (where the antivirus looks at every
+/// file it unpacks); the folder build starts at once.
 fn release_asset() -> Option<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("windows", "x86_64") => Some("yt-dlp.exe"),
-        ("windows", "aarch64") => Some("yt-dlp_arm64.exe"),
-        ("windows", "x86") => Some("yt-dlp_x86.exe"),
-        ("macos", _) => Some("yt-dlp_macos"),
-        ("linux", "x86_64") => Some("yt-dlp_linux"),
-        ("linux", "aarch64") => Some("yt-dlp_linux_aarch64"),
+        ("windows", "x86_64") => Some("yt-dlp_win.zip"),
+        ("windows", "aarch64") => Some("yt-dlp_win_arm64.zip"),
+        ("windows", "x86") => Some("yt-dlp_win_x86.zip"),
+        ("macos", _) => Some("yt-dlp_macos.zip"),
+        ("linux", "x86_64") => Some("yt-dlp_linux.zip"),
+        ("linux", "aarch64") => Some("yt-dlp_linux_aarch64.zip"),
         _ => None,
     }
 }
@@ -81,7 +104,10 @@ fn release_asset() -> Option<&'static str> {
 const RELEASES: &str = "https://github.com/yt-dlp/yt-dlp/releases/latest/download";
 
 /// Fetch the latest official yt-dlp for this computer into `dir`, checked
-/// against the release's SHA-256 sums. Returns its path.
+/// against the release's SHA-256 sums, unless the copy there is the latest
+/// already (then only the list of sums is fetched): this is how it's kept
+/// up to date too, since the folder build doesn't update itself. Returns
+/// its path.
 pub async fn get_ytdlp(client: &Client, dir: &Path) -> Result<PathBuf> {
     let asset = release_asset()
         .ok_or_else(|| Error::Media("yt-dlp has no ready-made build for this computer".into()))?;
@@ -93,6 +119,10 @@ pub async fn get_ytdlp(client: &Client, dir: &Path) -> Result<PathBuf> {
         .find(|(_, name)| name.trim().trim_start_matches('*') == asset)
         .map(|(sum, _)| sum.trim().to_ascii_lowercase())
         .ok_or_else(|| Error::Media(format!("the release lists no {asset}")))?;
+    let folder = format!("yt-dlp-{}", &want[..want.len().min(16)]);
+    if let Some(path) = ytdlp_folder_build(dir).filter(|p| p.starts_with(dir.join(&folder))) {
+        return Ok(path);
+    }
     let body = fetch_bytes(client, &format!("{RELEASES}/{asset}")).await?;
     if sha256(&body) != want {
         return Err(Error::Media(
@@ -100,7 +130,47 @@ pub async fn get_ytdlp(client: &Client, dir: &Path) -> Result<PathBuf> {
         ));
     }
     std::fs::create_dir_all(dir)?;
-    install(dir, YTDLP, &body)
+    install_folder(dir, &folder, &body)
+}
+
+/// Unpack the folder build into `dir/folder`, point [`YTDLP_CURRENT`] at
+/// its program, then clear away older copies, all but the one it replaces,
+/// which may still be running (a long download), and goes next time.
+fn install_folder(dir: &Path, folder: &str, archive: &[u8]) -> Result<PathBuf> {
+    let bad = |e: zip::result::ZipError| Error::Media(format!("couldn't unpack yt-dlp: {e}"));
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(archive)).map_err(bad)?;
+    // The program: the one file at the top, beside `_internal`.
+    let program = zip
+        .file_names()
+        .filter_map(|n| n.ok())
+        .find(|n| !n.contains(['/', '\\']) && n.starts_with("yt-dlp"))
+        .map(|n| n.into_owned())
+        .ok_or_else(|| Error::Media("the yt-dlp download has no program in it".into()))?;
+    let unpacking = dir.join(format!("{folder}.unpacking"));
+    let _ = std::fs::remove_dir_all(&unpacking);
+    zip.extract(&unpacking).map_err(bad)?;
+    let previous = std::fs::read_to_string(dir.join(YTDLP_CURRENT))
+        .ok()
+        .and_then(|at| at.split(['/', '\\']).next().map(str::to_owned));
+    let dest = dir.join(folder);
+    let _ = std::fs::remove_dir_all(&dest);
+    std::fs::rename(&unpacking, &dest)?;
+    let at = format!("{folder}/{program}");
+    let tmp = dir.join(format!("{YTDLP_CURRENT}.new"));
+    std::fs::write(&tmp, &at)?;
+    std::fs::rename(&tmp, dir.join(YTDLP_CURRENT))?;
+    // The one-file copy of earlier versions, and older folders.
+    let _ = std::fs::remove_file(dir.join(YTDLP));
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let keep = name == folder || previous.as_deref() == Some(name.as_str());
+            if name.starts_with("yt-dlp-") && !keep && entry.path().is_dir() {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    Ok(dir.join(at))
 }
 
 /// Deno's release file for this computer.
@@ -1144,6 +1214,55 @@ mod tests {
         assert_eq!(c.audio.as_deref(), Some("140-0"));
     }
 
+    fn folder_build(program: &str) -> Vec<u8> {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored)
+            .unix_permissions(0o755);
+        zip.add_directory("_internal/", opts).unwrap();
+        zip.start_file("_internal/base_library.zip", opts).unwrap();
+        zip.write_all(b"lib").unwrap();
+        zip.start_file(program, opts).unwrap();
+        zip.write_all(b"program").unwrap();
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn folder_build_put_in_place() {
+        let dir = std::env::temp_dir().join(format!("relay-ytdlp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // An earlier version's one-file copy, and an older folder.
+        std::fs::write(dir.join(YTDLP), b"old").unwrap();
+        std::fs::create_dir_all(dir.join("yt-dlp-0000")).unwrap();
+        let old = dir.join(YTDLP);
+        assert_eq!(find_ytdlp(Some(&dir)), Some(old.clone()));
+        assert!(!is_current_ytdlp(&dir, &old));
+
+        let first = install_folder(&dir, "yt-dlp-aaaa", &folder_build("yt-dlp.exe")).unwrap();
+        assert_eq!(first, dir.join("yt-dlp-aaaa").join("yt-dlp.exe"));
+        assert!(dir.join("yt-dlp-aaaa/_internal/base_library.zip").is_file());
+        assert_eq!(find_ytdlp(Some(&dir)), Some(first.clone()));
+        assert!(is_current_ytdlp(&dir, &first));
+        assert!(!old.exists() && !dir.join("yt-dlp-0000").exists());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&first).unwrap().permissions().mode();
+            assert!(mode & 0o111 != 0, "runnable");
+        }
+
+        // The next one keeps the copy it replaces (it may be running).
+        let second = install_folder(&dir, "yt-dlp-bbbb", &folder_build("yt-dlp.exe")).unwrap();
+        assert_eq!(find_ytdlp(Some(&dir)), Some(second.clone()));
+        assert!(!is_current_ytdlp(&dir, &first));
+        assert!(first.exists());
+        install_folder(&dir, "yt-dlp-cccc", &folder_build("yt-dlp.exe")).unwrap();
+        assert!(!first.exists() && second.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn parts_found_by_name() {
         let dir = std::env::temp_dir().join(format!("relay-parts-{}", std::process::id()));
@@ -1222,12 +1341,19 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn fetches_the_official_build() {
-        let dir = std::env::temp_dir().join(format!("relay-ytdlp-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("relay-ytdlp-get-{}", std::process::id()));
         let client = Client::new();
         let path = get_ytdlp(&client, &dir).await.unwrap();
+        assert!(is_current_ytdlp(&dir, &path));
         assert_eq!(find_ytdlp(Some(&dir)), Some(path.clone()));
+        let started = Instant::now();
         let version = ytdlp_version(&path).await.unwrap();
         assert!(version.starts_with("20"), "{version}");
+        eprintln!("yt-dlp {version} answered in {:?}", started.elapsed());
+        // The latest already: only the sums are fetched.
+        let started = Instant::now();
+        assert_eq!(get_ytdlp(&client, &dir).await.unwrap(), path);
+        eprintln!("checked for a newer one in {:?}", started.elapsed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
