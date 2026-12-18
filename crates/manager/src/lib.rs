@@ -342,6 +342,13 @@ impl Manager {
             .cloned()
     }
 
+    /// The quality and sound a download with `pick` would get of `info`
+    /// (the ones picked by id if it has them, else by quality, language
+    /// and the settings): for a program showing the choice before adding.
+    pub fn chosen(&self, info: &MediaInfo, pick: &MediaPick) -> relay_engine::MediaChoice {
+        choose(info, pick, &self.settings())
+    }
+
     pub fn settings(&self) -> Settings {
         self.lock().settings.clone()
     }
@@ -1396,6 +1403,7 @@ fn first_folder(
         return settings.download_dir.clone();
     }
     let guess = match kind {
+        Kind::Media if media.is_some_and(|m| m.sound_only) => Category::Music,
         Kind::Media => media_category(&media.cloned().unwrap_or_default().choice),
         _ => name.map_or(Category::Other, Category::of_name),
     };
@@ -1899,6 +1907,10 @@ fn choose(info: &MediaInfo, pick: &MediaPick, settings: &Settings) -> MediaChoic
             video: None,
             audio: Some(a.clone()),
         },
+        (None, _) if pick.sound_only && !info.audio.is_empty() => MediaChoice {
+            video: None,
+            audio: info.choose_sound(language),
+        },
         _ => auto,
     }
 }
@@ -2153,6 +2165,53 @@ async fn run_torrent(_: &Manager, _: JobId, _: &CancellationToken) -> Ended {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picks_described_without_ids() {
+        let info: MediaInfo = serde_json::from_value(serde_json::json!({
+            "url": "https://example.com/watch?v=x", "kind": "Site", "live": false,
+            "duration": 60.0, "protected": false,
+            "variants": [
+                {"id": "137", "height": 1080, "bandwidth": 4000000},
+                {"id": "22", "height": 720, "bandwidth": 2000000},
+            ],
+            "audio": [
+                {"id": "140-0", "language": "en", "bandwidth": 128000, "default": true},
+                {"id": "140-1", "language": "pl", "bandwidth": 128000, "default": false},
+            ],
+        }))
+        .unwrap();
+        let settings = Settings::default();
+        let pick = |q: Option<&str>, l: Option<&str>, sound_only| MediaPick {
+            quality: q.map(Into::into),
+            language: l.map(Into::into),
+            sound_only,
+            ..Default::default()
+        };
+        let c = choose(&info, &pick(Some("720p"), Some("pl"), false), &settings);
+        assert_eq!(
+            (c.video.as_deref(), c.audio.as_deref()),
+            (Some("22"), Some("140-1"))
+        );
+        let c = choose(&info, &pick(None, Some("pl"), true), &settings);
+        assert_eq!(
+            (c.video.as_deref(), c.audio.as_deref()),
+            (None, Some("140-1"))
+        );
+        let c = choose(&info, &pick(None, None, true), &settings);
+        assert_eq!(
+            (c.video.as_deref(), c.audio.as_deref()),
+            (None, Some("140-0"))
+        );
+        let sorted = Settings {
+            sort_by_type: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            first_folder(&sorted, Kind::Media, None, Some(&pick(None, None, true))),
+            sorted.folder_for(Category::Music)
+        );
+    }
 
     #[test]
     fn pictures_for_downloads() {

@@ -143,6 +143,12 @@ impl AudioTrack {
     }
 }
 
+/// "en" and "en-US" (either way round, any case) name the same language.
+fn same_language(a: &str, b: &str) -> bool {
+    let (a, b) = (a.to_ascii_lowercase(), b.to_ascii_lowercase());
+    a == b || a.starts_with(&format!("{b}-")) || b.starts_with(&format!("{a}-"))
+}
+
 /// "245 MB", "1.2 GB".
 /// "English" for "en", "Portuguese (BR)" for "pt-BR"; None for codes this
 /// doesn't know.
@@ -257,6 +263,20 @@ impl std::str::FromStr for Quality {
 }
 
 impl MediaInfo {
+    /// The sound track to download alone: in `language` if there's one,
+    /// else the default (the original language, on a site), else the best.
+    pub fn choose_sound(&self, language: Option<&str>) -> Option<String> {
+        let lang_ok = |a: &&AudioTrack| {
+            language.is_some_and(|l| a.language.as_deref().is_some_and(|al| same_language(al, l)))
+        };
+        self.audio
+            .iter()
+            .find(lang_ok)
+            .or_else(|| self.audio.iter().find(|a| a.default))
+            .or_else(|| self.audio.iter().max_by_key(|a| a.bandwidth))
+            .map(|a| a.id.clone())
+    }
+
     /// The quality and audio track to download for `quality`, preferring
     /// `language` for the audio (e.g. "en").
     pub fn choose(&self, quality: Quality, language: Option<&str>) -> MediaChoice {
@@ -277,11 +297,7 @@ impl MediaInfo {
             .filter(|a| !own_sound && (group.is_none() || a.group == group))
             .collect();
         let lang_ok = |a: &&&AudioTrack| {
-            language.is_some_and(|l| {
-                a.language.as_deref().is_some_and(|al| {
-                    al.eq_ignore_ascii_case(l) || al.starts_with(&format!("{l}-"))
-                })
-            })
+            language.is_some_and(|l| a.language.as_deref().is_some_and(|al| same_language(al, l)))
         };
         let audio = candidates
             .iter()
@@ -841,6 +857,12 @@ mod tests {
             i.choose(Quality::Best, Some("de")).audio.as_deref(),
             Some("a1")
         );
+        assert_eq!(i.choose_sound(Some("de")).as_deref(), Some("a1"));
+        assert_eq!(i.choose_sound(Some("DE-de")).as_deref(), Some("a1"));
+        assert_eq!(i.choose_sound(Some("pl")).as_deref(), Some("a0"));
+        assert_eq!(i.choose_sound(Some("en-GB")).as_deref(), Some("a0"));
+        assert!(same_language("en", "EN-us") && !same_language("en", "eo"));
+        assert_eq!(i.choose_sound(None).as_deref(), Some("a0"));
         // (5 Mb/s + 128 kb/s) × 100 s.
         assert_eq!(i.estimate(&i.choose(Quality::Best, None)), Some(64_100_000));
         assert_eq!("720p".parse::<Quality>(), Ok(Quality::AtMost(720)));

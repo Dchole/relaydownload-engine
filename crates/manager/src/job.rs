@@ -28,6 +28,10 @@ pub struct MediaPick {
     pub quality: Option<String>,
     /// Sound language to prefer, such as "en"; `None` for the setting.
     pub language: Option<String>,
+    /// Only the sound (in `language`), when no track is chosen by id: as a
+    /// browser's menu asks before the video's formats are read.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub sound_only: bool,
     /// A video on a site's page, fetched through yt-dlp
     /// ([`relay_engine::StreamKind::Site`]), not a playlist or manifest.
     #[serde(skip_serializing_if = "std::ops::Not::not")]

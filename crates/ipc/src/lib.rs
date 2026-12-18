@@ -118,6 +118,15 @@ pub struct AddLinks {
     /// not a stream.
     #[serde(default, skip_serializing_if = "is_false")]
     pub site: bool,
+    /// For a video without `video` and `audio`: the sound language to
+    /// prefer ("pl", "en-US"), as a browser's menu that read the page
+    /// itself chose.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    /// For a video without `video` and `audio`: only the sound (in
+    /// `language`, else the original).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sound_only: bool,
 }
 
 /// A cookie as the browser holds it.
