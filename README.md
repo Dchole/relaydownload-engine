@@ -48,6 +48,13 @@ It's written in **Rust** (`crates/`).
   `<video>` or `<audio>`, media in its sharing tags or player settings, and the documents,
   archives, programs and full-size pictures it links to), with sizes asked by `HEAD`
   (`relay_engine::inspect`)
+- Site grabber: from a page, following its links a few deep to other pages of the site (or of
+  one section of it), and collecting the files they offer by kind, file ending and smallest
+  size, each with the page it was found on to send as the referrer. It keeps to the site's
+  `robots.txt` (and its `Crawl-delay`), reads a few pages at a time with a pause between
+  requests and at most so many pages, leaves alone links that would sign out or delete
+  something, leaves out dead links, and can be stopped with what it found so far
+  (`relay_engine::grab`, `Manager::grab` with the browser's cookies)
 - Speed limit shared by all connections and downloads, changeable while they run
 - Proxies (HTTP, HTTPS, SOCKS5) and site logins (HTTP Basic), kept out of every message and log;
   a program using the manager can keep their passwords in the system's password vault
@@ -92,6 +99,7 @@ Linux (readable only by its owner). Each request is one line of JSON, and so is 
 | `{"cmd":"ping"}` | Answers with the app's version and process id |
 | `{"cmd":"show"}` | Brings the window to the front |
 | `{"cmd":"add","sources":[…]}` | Adds a download; several sources are mirrors of one file. Optional: `dir`, `paused`, `ask: true` to show the add dialog instead, `name`, and what a browser would send: `referrer`, `user_agent`, and `cookies` (each `{name, value, domain, host_only, path, secure}`). `queue`: the queue to put it in, by name (the main queue if not given; an unknown name is refused). `separate: true`: each source is a download of its own (answered with `ids`). `stream: true`: the source is a video stream, downloaded at `quality` (`best`, `worst`, `720p`…), or exactly `video` and `audio` by the ids `formats` gave (`audio` alone: just the sound; `site: true` when `formats` said `from_site`). A video already in the list can be added again with another quality or sound (the same one is refused). Without ids, a choice in words, as a menu that read the page itself makes: `quality`, `language` (the sound's, such as `pl` or `en-US`) and `sound_only: true` (just the sound, in `language`, else the original) |
+| `{"cmd":"grab","sources":[url]}` | Opens the site grabber with this page to start from (the user chooses how far to go and what to take). Takes the browser's `user_agent` and `cookies` to read the pages |
 | `{"cmd":"formats","sources":[url]}` | What a video offers, to choose before adding: `formats` with its `title`, `site`, `duration`, `image`, `from_site` (read by yt-dlp) and `options`, each `{label, video, audio}` (every quality, then each sound track alone). Takes the browser's `referrer`, `user_agent` and `cookies` as `add` does. Can take a while: the site is asked |
 | `{"cmd":"list"}` | Lists downloads, newest first: `id`, `name`, `status`, `size`, `downloaded`, `speed`, `path`, `error`, and `queue` for one in a named queue |
 | `{"cmd":"queues"}` | The queues, the main one first: `name`, `max_active`, `speed_limit` (bytes per second, when it has its own), `hours` (such as `23:00–07:00, Mon–Fri`, when it keeps to hours), and how many of its downloads are `running` and `waiting` |
@@ -454,6 +462,48 @@ cargo run -p relay-engine --example seed -- some/folder /tmp/seed   # prints the
 target/release/relay /tmp/seed/seed.torrent --no-dht --no-upnp --peer 127.0.0.1:PORT
 ```
 
+#### Whole sites
+
+`--follow N` grabs a site: it reads the page and the pages it links to, N links deep, and
+offers the files of them all in the same checklist (or to `--list-page` and `--pick`), each
+downloaded with the page it was on as the referrer. It keeps to the page's folder of the site
+(from `example.com/course/`, pages under `/course/`; `--whole-site` goes anywhere on the site),
+to what the site's `robots.txt` asks (`--ignore-robots` doesn't), and to 500 pages
+(`--max-pages`). It reads three pages at a time with a pause between requests (one at a time
+when `robots.txt` gives a `Crawl-delay`), never follows sign-out or delete links, and leaves
+out files whose server says they're gone. Ctrl+C while it reads stops it and, in the
+checklist, offers what it found so far.
+
+```bash
+# the course's files, one link deep: tick them in the checklist
+target/release/relay --follow 1 https://example.com/course/
+
+# every PDF and subtitle file of 1 MiB or more on the site, two links deep, without asking
+target/release/relay --follow 2 --whole-site --ext srt --min-size 1M --pick document,other \
+  -o course https://example.com/course/
+```
+
+```text
+$ relay --follow 1 --list-page https://example.com/course/
+Rust course  4 files found on 3 pages
+1 page left alone, as the site's robots.txt asks (--ignore-robots reads them).
+   1  document  293.0 KiB  slides.pdf
+                         https://example.com/course/slides.pdf
+                         on Rust course (https://example.com/course/)
+   2  video     878.9 KiB  one.mp4
+                         https://example.com/course/lessons/one.mp4
+                         on Lesson one (https://example.com/course/lessons/one.html)
+   3  archive     1.9 MiB  one.zip
+                         https://example.com/course/lessons/one.zip
+                         on Lesson one (https://example.com/course/lessons/one.html)
+   4  document  390.6 KiB  two.pdf
+                         https://example.com/course/lessons/two.pdf
+                         on Lesson two (https://example.com/course/lessons/two.html)
+```
+
+Only what pages' HTML holds is seen (no scripts are run), and the pages themselves aren't saved:
+it collects files, it doesn't make an offline copy of the site.
+
 ### Tests
 
 ```bash
@@ -489,6 +539,11 @@ proxy is refused.
 The stream tests (in the engine's unit tests) parse HLS master and media playlists (byte
 ranges, keys, initialization sections) and DASH manifests (templates with numbers and
 timelines, segment lists, several periods) and join two fragmented MP4 tracks into one file.
+The site grabber's tests read a small local site and check that it keeps to the section (or
+the site), to `robots.txt` and to the depth, that sign-out and private pages are never
+requested and files never downloaded, that endings, kinds and the smallest size pick the right
+files, that a download link is named from its server's answer, that dead links are left out,
+and that the page limit and stopping work.
 The local API's tests send requests from many clients at once, check that bad and oversized
 requests get an error, and on macOS and Linux that the socket is private and that one left
 behind by a crash is replaced.

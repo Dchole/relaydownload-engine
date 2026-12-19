@@ -137,8 +137,44 @@ struct Args {
     #[arg(long, value_name = "WHICH", value_parser = page::parse_pick, help_heading = "Web pages")]
     pick: Option<page::Pick>,
     /// Don't look at a link to see whether it's a web page: download it as it is.
-    #[arg(long, help_heading = "Web pages", conflicts_with_all = ["list_page", "pick"])]
+    #[arg(long, help_heading = "Web pages", conflicts_with_all = ["list_page", "pick", "follow"])]
     no_page: bool,
+    /// Grab a site: also read the pages a web page links to, this many links
+    /// deep (0: just the page), and offer the files of them all. Keeps to
+    /// the page's folder of the site (see --whole-site) and to its
+    /// robots.txt, and leaves alone sign-out and delete links.
+    #[arg(long, value_name = "N", help_heading = "Web pages")]
+    follow: Option<u32>,
+    /// With --follow: go anywhere on the site, not only below the page's
+    /// folder.
+    #[arg(long, requires = "follow", help_heading = "Web pages")]
+    whole_site: bool,
+    /// With --follow: take files with these endings too, whatever they are
+    /// (srt,txt,psd).
+    #[arg(
+        long,
+        value_name = "EXT,…",
+        value_delimiter = ',',
+        requires = "follow",
+        help_heading = "Web pages"
+    )]
+    ext: Vec<String>,
+    /// With --follow: leave out files smaller than this, e.g. 500K or 10M
+    /// (when their server says their size).
+    #[arg(long, value_name = "SIZE", value_parser = page::parse_size, requires = "follow", help_heading = "Web pages")]
+    min_size: Option<u64>,
+    /// With --follow: read at most this many pages (default 500).
+    #[arg(
+        long,
+        value_name = "N",
+        requires = "follow",
+        help_heading = "Web pages"
+    )]
+    max_pages: Option<usize>,
+    /// With --follow: read the pages the site's robots.txt asks programs
+    /// not to.
+    #[arg(long, requires = "follow", help_heading = "Web pages")]
+    ignore_robots: bool,
 
     /// List the torrent's files and exit.
     #[arg(long, help_heading = "BitTorrent")]
@@ -250,7 +286,7 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
     // --quality chooses among its videos' qualities).
     let site = one
         && !stream
-        && !(args.list_page || args.pick.is_some())
+        && !(args.list_page || args.pick.is_some() || args.follow.is_some())
         && (relay_engine::unsupported_site(&args.urls[0]).is_some()
             || args.list_formats
             || args.quality.is_some()
@@ -265,9 +301,9 @@ async fn run(args: Args) -> anyhow::Result<ExitCode> {
              --format"
         );
     }
-    let on_page = args.list_page || args.pick.is_some();
+    let on_page = args.list_page || args.pick.is_some() || args.follow.is_some();
     if on_page && (!one || args.metalink.is_some() || stream || site) {
-        anyhow::bail!("--list-page and --pick take one web page link");
+        anyhow::bail!("--list-page, --pick and --follow take one web page link");
     }
     if let Some(p) = &args.proxy {
         if p != "direct" && p != "none" {

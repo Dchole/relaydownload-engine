@@ -1,6 +1,8 @@
 //! Web pages: what a page offers (its videos, sound, documents, archives,
 //! programs and pictures), listed with `--list-page`, chosen with `--pick`,
-//! or, for a person at a terminal, ticked in a checklist.
+//! or, for a person at a terminal, ticked in a checklist. With `--follow`,
+//! the pages it links to are read too (a site grab), and their files are
+//! offered the same way, each downloaded with its own page as the referrer.
 //!
 //! The checklist only appears when someone can answer it: when input and
 //! output are a terminal. A script, a pipe or `--quiet` never waits on a
@@ -8,12 +10,15 @@
 
 use crate::ui::{self, paint, BAD, BOLD, DIM};
 use crate::{client_for, download_file, media, Args};
+use relay_engine::grab::{Progress as GrabProgress, Rules, Scope};
 use relay_engine::reqwest::{Client, Url};
 use relay_engine::{
-    inspect, sanitize_filename, BrowserContext, Found, FoundKind, Inspection, MediaInfo, Page,
-    Quality,
+    inspect, sanitize_filename, BrowserContext, Found, FoundKind, Grabbed, Inspection, MediaInfo,
+    Page, Quality,
 };
+use std::collections::HashMap;
 use std::process::ExitCode;
+use tokio_util::sync::CancellationToken;
 
 /// What `--pick` takes: numbers, ranges, kinds, or all.
 #[derive(Clone, Debug, PartialEq)]
@@ -31,7 +36,7 @@ pub fn parse_pick(s: &str) -> Result<Pick, String> {
     let bad = || {
         format!(
             "use numbers from --list-page (1,3,5-7), kinds (video, audio, document, archive, \
-             program, image, stream) or all, got {s:?}"
+             program, image, stream, other) or all, got {s:?}"
         )
     };
     let mut parts = Vec::new();
@@ -67,6 +72,7 @@ fn kind_named(word: &str) -> Option<FoundKind> {
         "archive" => FoundKind::Archive,
         "program" | "app" => FoundKind::Program,
         "image" | "picture" | "photo" => FoundKind::Image,
+        "other" => FoundKind::Other,
         _ => return None,
     })
 }
@@ -81,6 +87,7 @@ fn kind_word(kind: FoundKind) -> &'static str {
         FoundKind::Archive => "archive",
         FoundKind::Program => "program",
         FoundKind::Image => "image",
+        FoundKind::Other => "other",
     }
 }
 
@@ -174,16 +181,38 @@ enum Chosen {
 }
 
 /// A page and what was found on it, with the video yt-dlp found on it
-/// when its HTML had none (the last of `page.found`).
+/// when its HTML had none (the first of `page.found`).
 struct Looked {
     page: Page,
     site: Option<MediaInfo>,
+    /// For a site grab: the page each of `page.found` is on (its address
+    /// and title), and what the grab has to say.
+    grab: Option<GrabNotes>,
+}
+
+struct GrabNotes {
+    from: Vec<(String, Option<String>)>,
+    pages: usize,
+    notes: Vec<String>,
+}
+
+impl Looked {
+    /// The page `found[i]` is on, to send as its referrer.
+    fn page_of(&self, i: usize) -> &str {
+        self.grab
+            .as_ref()
+            .and_then(|g| g.from.get(i))
+            .map_or(&self.page.url, |(url, _)| url)
+    }
 }
 
 /// Look at `url`, and if it's a web page, list it, or download what's picked
 /// or ticked from it. `None`: it's a file (or the page itself is wanted),
 /// to download as it is.
 pub async fn run(args: &Args, client: &Client, url: &str) -> anyhow::Result<Option<ExitCode>> {
+    if let Some(depth) = args.follow {
+        return grab_site(args, client, url, depth).await.map(Some);
+    }
     let asked = args.list_page || args.pick.is_some();
     let quiet = args.quiet;
     if !quiet && ui::live() {
@@ -224,7 +253,7 @@ pub async fn run(args: &Args, client: &Client, url: &str) -> anyhow::Result<Opti
     }
     let chosen = match &args.pick {
         Some(pick) => Chosen::Files(select(&page.found, pick).map_err(anyhow::Error::msg)?),
-        None => match ask(&looked).await? {
+        None => match ask(&looked, true).await? {
             Some(chosen) => chosen,
             None => {
                 ui::note("Nothing downloaded.");
@@ -245,6 +274,219 @@ pub async fn run(args: &Args, client: &Client, url: &str) -> anyhow::Result<Opti
     ))
 }
 
+/// "500K", "10M", "1.5G", "800000" → bytes.
+pub fn parse_size(s: &str) -> Result<u64, String> {
+    let bad = || format!("use a size like 500K, 10M or 1G, got {s:?}");
+    let t = s.trim().to_ascii_uppercase();
+    let t = t
+        .strip_suffix("IB")
+        .or_else(|| t.strip_suffix('B'))
+        .unwrap_or(&t);
+    let (num, mult) = match t.char_indices().last() {
+        Some((i, c)) if c.is_ascii_alphabetic() => {
+            let mult: f64 = match c.to_ascii_uppercase() {
+                'K' => 1024.0,
+                'M' => 1024.0 * 1024.0,
+                'G' => 1024.0 * 1024.0 * 1024.0,
+                _ => return Err(bad()),
+            };
+            (&t[..i], mult)
+        }
+        _ => (t, 1.0),
+    };
+    let n: f64 = num.trim().parse().map_err(|_| bad())?;
+    let bytes = n * mult;
+    if !(0.0..=1e18).contains(&bytes) {
+        return Err(bad());
+    }
+    Ok(bytes as u64)
+}
+
+/// What to grab, from --follow and the options that go with it.
+fn rules(args: &Args, depth: u32) -> Rules {
+    Rules {
+        depth,
+        scope: if args.whole_site {
+            Scope::Site
+        } else {
+            Scope::Section
+        },
+        kinds: Vec::new(),
+        extensions: args
+            .ext
+            .iter()
+            .map(|e| e.trim().trim_start_matches('.').to_ascii_lowercase())
+            .filter(|e| !e.is_empty())
+            .collect(),
+        min_size: args.min_size,
+        max_pages: args.max_pages.unwrap_or(Rules::default().max_pages),
+        robots: !args.ignore_robots,
+    }
+}
+
+/// --follow: read the page and the pages it links to, then list, pick or
+/// ask as for one page.
+async fn grab_site(
+    args: &Args,
+    client: &Client,
+    url: &str,
+    depth: u32,
+) -> anyhow::Result<ExitCode> {
+    let rules = rules(args, depth);
+    let stop = CancellationToken::new();
+    let on_ctrl_c = stop.clone();
+    let watcher = tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            on_ctrl_c.cancel();
+        }
+    });
+    let live = !args.quiet && ui::live();
+    let look = ui::Look::stderr();
+    let progress = move |p: GrabProgress| {
+        if !live {
+            return;
+        }
+        let line = match p.sizes {
+            Some((done, of)) => format!(
+                "Read {} {}, {} found · asking sizes {done} of {of}",
+                p.pages,
+                if p.pages == 1 { "page" } else { "pages" },
+                count(p.files)
+            ),
+            None => format!(
+                "Read {} {}, {} to go, {} found · {}",
+                p.pages,
+                if p.pages == 1 { "page" } else { "pages" },
+                p.waiting,
+                count(p.files),
+                p.at
+            ),
+        };
+        ui::status(&paint(
+            DIM,
+            ui::shorten(&line, ui::width().saturating_sub(1), look),
+        ));
+    };
+    if live {
+        ui::status(&paint(DIM, "Reading the page…"));
+    }
+    let grabbed = relay_engine::grab(client, url, &rules, &progress, &stop).await;
+    ui::clear_status();
+    watcher.abort();
+    let grabbed = grabbed?;
+    if grabbed.stopped && (args.pick.is_some() || !someone_there(args)) {
+        ui::note("Stopped; nothing downloaded.");
+        return Ok(ExitCode::from(130));
+    }
+    let looked = grab_looked(grabbed, &rules);
+    if args.list_page {
+        print_list(&looked);
+        return Ok(ExitCode::SUCCESS);
+    }
+    let page = &looked.page;
+    if page.found.is_empty() {
+        let pages = looked.grab.as_ref().map_or(0, |g| g.pages);
+        anyhow::bail!(
+            "no files to download were found on the {pages} {} read (only what their HTML \
+             holds is seen); --follow {}, --whole-site or --ext may find more",
+            if pages == 1 { "page" } else { "pages" },
+            depth + 1
+        );
+    }
+    let files = match &args.pick {
+        Some(pick) => select(&page.found, pick).map_err(anyhow::Error::msg)?,
+        None if someone_there(args) => match ask(&looked, false).await? {
+            Some(Chosen::Files(files) | Chosen::FilesAndPage(files)) => files,
+            None => {
+                ui::note("Nothing downloaded.");
+                return Ok(ExitCode::from(130));
+            }
+        },
+        None => anyhow::bail!(
+            "say which of the {} found to download with --pick (all, kinds or numbers); \
+             --list-page lists them",
+            count(page.found.len())
+        ),
+    };
+    download(args, client, url, &looked, &files, false).await
+}
+
+/// A grab's result as a list of files, with what it has to say about it.
+fn grab_looked(g: Grabbed, rules: &Rules) -> Looked {
+    let mut notes = Vec::new();
+    if g.stopped {
+        notes.push(format!(
+            "Stopped early: this is what the first {} {} held.",
+            g.pages,
+            if g.pages == 1 { "page" } else { "pages" }
+        ));
+    }
+    if g.hit_limit {
+        notes.push(format!(
+            "Stopped at {} pages with more to read; --max-pages reads more.",
+            rules.max_pages
+        ));
+    }
+    if g.failed > 0 {
+        notes.push(format!(
+            "{} {} couldn't be read.",
+            g.failed,
+            if g.failed == 1 { "page" } else { "pages" }
+        ));
+    }
+    if g.robots_skipped > 0 {
+        notes.push(format!(
+            "{} {} left alone, as the site's robots.txt asks (--ignore-robots reads them).",
+            g.robots_skipped,
+            if g.robots_skipped == 1 {
+                "page"
+            } else {
+                "pages"
+            }
+        ));
+    }
+    if g.missing > 0 {
+        notes.push(format!(
+            "{} left out: the server says {} not there.",
+            count(g.missing),
+            if g.missing == 1 { "it's" } else { "they're" }
+        ));
+    }
+    if g.small_skipped > 0 {
+        notes.push(format!(
+            "{} smaller than {} left out.",
+            count(g.small_skipped),
+            ui::size(rules.min_size.unwrap_or(0))
+        ));
+    }
+    let mut found = Vec::with_capacity(g.files.len());
+    let mut from = Vec::with_capacity(g.files.len());
+    for f in g.files {
+        // The start page's own file isn't more its own than the others.
+        found.push(Found {
+            main: false,
+            ..f.found
+        });
+        from.push((f.page, f.page_title));
+    }
+    Looked {
+        page: Page {
+            url: g.start,
+            title: g.title,
+            image: None,
+            found,
+            unsupported: None,
+            player: false,
+        },
+        site: None,
+        grab: Some(GrabNotes {
+            from,
+            pages: g.pages,
+            notes,
+        }),
+    }
+}
+
 /// When the page has a player whose file its HTML doesn't give, ask yt-dlp
 /// (if there is one) for its video, and offer that first.
 async fn with_site_video(args: &Args, mut page: Page) -> Looked {
@@ -254,7 +496,11 @@ async fn with_site_video(args: &Args, mut page: Page) -> Looked {
         None
     };
     let Some(ytdlp) = ytdlp else {
-        return Looked { page, site: None };
+        return Looked {
+            page,
+            site: None,
+            grab: None,
+        };
     };
     if !args.quiet && ui::live() {
         ui::status(&paint(DIM, "Asking yt-dlp about the page's video…"));
@@ -263,7 +509,13 @@ async fn with_site_video(args: &Args, mut page: Page) -> Looked {
     ui::clear_status();
     let info = match info {
         Ok(Ok(info)) if !info.variants.is_empty() || !info.audio.is_empty() => info,
-        _ => return Looked { page, site: None },
+        _ => {
+            return Looked {
+                page,
+                site: None,
+                grab: None,
+            }
+        }
     };
     let best = info.choose(Quality::Best, args.audio_lang.as_deref());
     let name = info
@@ -286,6 +538,7 @@ async fn with_site_video(args: &Args, mut page: Page) -> Looked {
     Looked {
         page,
         site: Some(info),
+        grab: None,
     }
 }
 
@@ -311,11 +564,12 @@ fn versions_line(f: &Found, site: Option<&MediaInfo>) -> Option<String> {
 fn print_list(looked: &Looked) {
     let page = &looked.page;
     let title = page.title.as_deref().unwrap_or(&page.url);
-    anstream::println!(
-        "{}  {}",
-        paint(BOLD, title),
-        paint(DIM, format!("{} found", count(page.found.len())))
-    );
+    anstream::println!("{}  {}", paint(BOLD, title), paint(DIM, found_line(looked)));
+    if let Some(grab) = &looked.grab {
+        for note in &grab.notes {
+            anstream::println!("{}", paint(DIM, note));
+        }
+    }
     for (i, f) in page.found.iter().enumerate() {
         let site = (i == 0).then_some(looked.site.as_ref()).flatten();
         let size = f.size.map(ui::size).unwrap_or_else(|| "?".into());
@@ -348,8 +602,24 @@ fn print_list(looked: &Looked) {
         } else {
             anstream::println!("{}", paint(DIM, format!("{:25}{}", "", f.url)));
         }
+        if let Some((url, title)) = looked.grab.as_ref().and_then(|g| g.from.get(i)) {
+            let on = match title {
+                Some(title) => format!("on {title} ({url})"),
+                None => format!("on {url}"),
+            };
+            anstream::println!("{}", paint(DIM, format!("{:25}{on}", "")));
+        }
     }
-    if page.found.is_empty() {
+    if page.found.is_empty() && looked.grab.is_some() {
+        anstream::println!(
+            "{}",
+            paint(
+                DIM,
+                "Nothing to download was found (only what the pages' HTML holds is seen); \
+                 --follow 2, --whole-site or --ext may find more."
+            )
+        );
+    } else if page.found.is_empty() {
         anstream::println!(
             "{}",
             paint(
@@ -369,8 +639,22 @@ fn print_list(looked: &Looked) {
     }
 }
 
-/// The checklist. `None`: cancelled.
-async fn ask(looked: &Looked) -> anyhow::Result<Option<Chosen>> {
+/// "3 files found", or for a grab "3 files found on 4 pages".
+fn found_line(looked: &Looked) -> String {
+    let found = count(looked.page.found.len());
+    match &looked.grab {
+        Some(g) => format!(
+            "{found} found on {} {}",
+            g.pages,
+            if g.pages == 1 { "page" } else { "pages" }
+        ),
+        None => format!("{found} found"),
+    }
+}
+
+/// The checklist, with the page itself as a choice when `with_page`.
+/// `None`: cancelled.
+async fn ask(looked: &Looked, with_page: bool) -> anyhow::Result<Option<Chosen>> {
     let page = &looked.page;
     let width = ui::width();
     let look = ui::Look::stderr();
@@ -399,14 +683,16 @@ async fn ask(looked: &Looked) -> anyhow::Result<Option<Chosen>> {
             }
         })
         .collect();
-    options.push(Choice {
-        index: None,
-        name: "the page itself".into(),
-        text: format!(
-            "{:<8} {:>10}  the page itself, as an .html file",
-            "page", ""
-        ),
-    });
+    if with_page {
+        options.push(Choice {
+            index: None,
+            name: "the page itself".into(),
+            text: format!(
+                "{:<8} {:>10}  the page itself, as an .html file",
+                "page", ""
+            ),
+        });
+    }
     // The page's own video or file is ticked to start with.
     let ticked: Vec<usize> = page
         .found
@@ -417,10 +703,12 @@ async fn ask(looked: &Looked) -> anyhow::Result<Option<Chosen>> {
         .collect();
     let title = page.title.clone().unwrap_or_else(|| page.url.clone());
     let heading = paint(BOLD, ui::shorten(&title, width.saturating_sub(2), look));
-    ui::note(format!(
-        "{heading}  {}",
-        paint(DIM, format!("{} found", count(page.found.len())))
-    ));
+    ui::note(format!("{heading}  {}", paint(DIM, found_line(looked))));
+    if let Some(grab) = &looked.grab {
+        for note in &grab.notes {
+            ui::note(paint(DIM, note));
+        }
+    }
     let page_size = options.len().clamp(3, 15);
     let unicode = look.unicode;
     let answer = tokio::task::spawn_blocking(move || {
@@ -525,13 +813,23 @@ async fn download(
             each.into = Some(dir);
         }
     }
-    let from_page = client_for(
-        args,
-        Some(BrowserContext {
-            referrer: Some(page.url.clone()),
-            ..BrowserContext::default()
-        }),
-    )?;
+    // A client for each page the files are on, sending it as the referrer.
+    let mut clients: HashMap<String, Client> = HashMap::new();
+    let mut from_page = |i: usize| -> anyhow::Result<Client> {
+        let referrer = looked.page_of(i);
+        if let Some(c) = clients.get(referrer) {
+            return Ok(c.clone());
+        }
+        let c = client_for(
+            args,
+            Some(BrowserContext {
+                referrer: Some(referrer.to_owned()),
+                ..BrowserContext::default()
+            }),
+        )?;
+        clients.insert(referrer.to_owned(), c.clone());
+        Ok(c)
+    };
     let mut failed: Vec<String> = Vec::new();
     let mut done = 0;
     let jobs = files
@@ -547,7 +845,7 @@ async fn download(
             None => download_file(&each, client, vec![url.to_owned()]).await,
             Some(0) if looked.site.is_some() => {
                 let info = looked.site.clone();
-                media::run_with(&each, from_page.clone(), &page.url, true, info).await
+                media::run_with(&each, from_page(0)?, &page.url, true, info).await
             }
             Some(i) => {
                 let f = &page.found[i];
@@ -559,9 +857,9 @@ async fn download(
                             let name = sanitize_filename(&f.name).unwrap_or_else(|| "video".into());
                             named.output = Some(named.into.clone().unwrap_or_default().join(name));
                         }
-                        media::run(&named, from_page.clone(), &link, false).await
+                        media::run(&named, from_page(i)?, &link, false).await
                     }
-                    Ok(Some(link)) => download_file(&each, &from_page, vec![link]).await,
+                    Ok(Some(link)) => download_file(&each, &from_page(i)?, vec![link]).await,
                     Ok(None) => {
                         ui::note("Nothing downloaded.");
                         return Ok(ExitCode::from(130));
@@ -635,6 +933,18 @@ mod tests {
         assert!(pick("audio").unwrap_err().contains("none of"));
         for bad in ["", "0", "3-1", "x", "1,,videoz"] {
             assert!(parse_pick(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size("800000"), Ok(800_000));
+        assert_eq!(parse_size("500K"), Ok(500 * 1024));
+        assert_eq!(parse_size("1.5M"), Ok(1024 * 1536));
+        assert_eq!(parse_size("2 GiB"), Ok(2 << 30));
+        assert_eq!(parse_size("10mb"), Ok(10 << 20));
+        for bad in ["", "x", "5Q", "-1"] {
+            assert!(parse_size(bad).is_err(), "{bad:?}");
         }
     }
 

@@ -92,6 +92,9 @@ pub enum FoundKind {
     Archive,
     Program,
     Image,
+    /// A file of an ending asked for by name (`.srt`, `.txt`…), found by a
+    /// site grab; never found on a page by itself.
+    Other,
 }
 
 impl FoundKind {
@@ -729,6 +732,63 @@ pub fn find_media(html: &str, page_url: &Url) -> Page {
     }
 }
 
+/// Every web address this page links to (`<a>`, `<area>`, frames), in
+/// page order, without repeats: absolute, `http(s)` only, without the
+/// `#part`. Used to follow a site's links from page to page.
+pub fn page_links(html: &str, page_url: &Url) -> Vec<String> {
+    let lower = html.to_ascii_lowercase();
+    let mut base: Option<Url> = None;
+    let mut hrefs: Vec<String> = Vec::new();
+    let mut i = 0;
+    while let Some(p) = lower[i..].find('<').map(|p| p + i) {
+        if lower[p..].starts_with("<!--") {
+            i = lower[p..].find("-->").map_or(lower.len(), |e| p + e + 3);
+            continue;
+        }
+        let Some(tag) = read_tag(html, p) else {
+            i = p + 1;
+            continue;
+        };
+        i = tag.end;
+        if tag.closing {
+            continue;
+        }
+        let attr = |name: &str| {
+            tag.attrs
+                .iter()
+                .find(|(n, _)| n == name)
+                .map(|(_, v)| decode_entities(v).trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        match tag.name.as_str() {
+            "script" | "style" | "textarea" => {
+                let close = format!("</{}", tag.name);
+                i = lower[i..].find(&close).map_or(lower.len(), |e| i + e);
+            }
+            "base" if base.is_none() => base = attr("href").and_then(|b| page_url.join(&b).ok()),
+            "a" | "area" => hrefs.extend(attr("href")),
+            "frame" | "iframe" => hrefs.extend(attr("src")),
+            _ => {}
+        }
+    }
+    let base = base.unwrap_or_else(|| page_url.clone());
+    let mut out: Vec<String> = Vec::new();
+    for href in hrefs {
+        let Ok(mut url) = base.join(&href) else {
+            continue;
+        };
+        if !matches!(url.scheme(), "http" | "https") {
+            continue;
+        }
+        url.set_fragment(None);
+        let url = String::from(url);
+        if !out.contains(&url) {
+            out.push(url);
+        }
+    }
+    out
+}
+
 /// Links to one video in several qualities ("talk-1080p.mp4",
 /// "talk-480p.mp4") become one, with those versions.
 fn group_linked_qualities(found: &mut Vec<Gathered>) {
@@ -946,7 +1006,7 @@ fn script_media(html: &str) -> Vec<Raw> {
 }
 
 /// The last part of a URL's path, decoded, as a file name.
-fn file_name(url: &str) -> Option<String> {
+pub(crate) fn file_name(url: &str) -> Option<String> {
     let path = Url::parse(url).ok()?.path().to_owned();
     let last = path.rsplit('/').next()?;
     let decoded = percent_encoding::percent_decode_str(last).decode_utf8_lossy();
@@ -1335,6 +1395,36 @@ mod tests {
         assert_eq!(unsupported_site("https://notyoutube.com/x"), None);
         let p = page(r#"<a href="https://rr1.googlevideo.com/videoplayback/x.mp4">v</a>"#);
         assert!(p.found.is_empty());
+    }
+
+    #[test]
+    fn links_to_follow() {
+        let url = Url::parse("https://example.com/course/intro.html").unwrap();
+        let links = page_links(
+            r#"<a href="lesson-1.html#top">1</a> <a href='lesson-2.html'>2</a>
+            <a href="lesson-1.html">again</a> <!-- <a href="old.html">old</a> -->
+            <script>var a = '<a href="no.html">';</script>
+            <a href="/files/notes.pdf">pdf</a> <a href="mailto:a@b.c">m</a>
+            <a href="javascript:void(0)">j</a> <area href="map.html"> <iframe src="//cdn.example.org/embed"></iframe>
+            <a href="lesson-3.html?x=1&amp;y=2">3</a>"#,
+            &url,
+        );
+        assert_eq!(
+            links,
+            [
+                "https://example.com/course/lesson-1.html",
+                "https://example.com/course/lesson-2.html",
+                "https://example.com/files/notes.pdf",
+                "https://example.com/course/map.html",
+                "https://cdn.example.org/embed",
+                "https://example.com/course/lesson-3.html?x=1&y=2",
+            ]
+        );
+        let based = page_links(
+            r#"<base href="https://files.example.org/pub/"><a href="a.html">a</a>"#,
+            &url,
+        );
+        assert_eq!(based, ["https://files.example.org/pub/a.html"]);
     }
 
     #[test]

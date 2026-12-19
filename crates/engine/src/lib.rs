@@ -38,12 +38,14 @@ mod detect;
 mod download;
 mod error;
 mod fileio;
+pub mod grab;
 mod limit;
 pub mod media;
 pub mod metalink;
 pub mod page;
 mod peek;
 mod probe;
+mod robots;
 mod schedule;
 mod sources;
 mod state;
@@ -57,6 +59,7 @@ pub use browser::{build_browser_client, BrowserContext, Cookie};
 pub use detect::is_torrent;
 pub use download::{download, Event, Options, Outcome, Progress, SourceStatus, Summary};
 pub use error::{Error, Result};
+pub use grab::{grab, Grabbed, GrabbedFile};
 pub use limit::SpeedLimit;
 pub use media::{
     download_media, is_stream_type, is_stream_url, media_info, stream_name, MediaChoice, MediaInfo,

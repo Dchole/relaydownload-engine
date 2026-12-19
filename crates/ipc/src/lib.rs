@@ -45,6 +45,12 @@ pub enum Request {
     /// agent are used as for `add`, and the other fields are ignored. Can
     /// take a while: the site is asked.
     Formats(AddLinks),
+    /// Open the site grabber with a page to start from (the first of
+    /// `sources`), to collect the files of it and the pages it links to.
+    /// The user chooses how far to go and what to take; the browser's
+    /// cookies and user agent are used to read the pages. The other fields
+    /// are ignored.
+    Grab(AddLinks),
     /// The downloads, newest first.
     List,
     Pause {
@@ -547,6 +553,11 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(r, Request::Formats(f) if f.sources.len() == 1));
+        let r: Request = serde_json::from_str(
+            r#"{"cmd":"grab","sources":["https://example.com/course/"],"cookies":[]}"#,
+        )
+        .unwrap();
+        assert!(matches!(r, Request::Grab(g) if g.sources[0].ends_with("/course/")));
         let r: Request = serde_json::from_str(
             r#"{"cmd":"add","sources":["https://youtube.com/watch?v=x"],"video":"137","site":true}"#,
         )

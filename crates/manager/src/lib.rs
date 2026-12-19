@@ -27,6 +27,8 @@ pub use batch::{expand_batch, MAX_BATCH};
 pub use job::{
     AddRequest, Job, JobId, Kind, Live, MediaPick, Peer, Status, TorrentEntry, TorrentMeta,
 };
+/// A site grab's rules, progress and scope.
+pub use relay_engine::grab::{Progress as GrabProgress, Rules as GrabRules, Scope as GrabScope};
 pub use relay_engine::media::{find_ffmpeg, AudioTrack, StreamKind, Variant, DENO};
 /// The HTTP client library, for front ends that fetch something of their
 /// own through [`Manager::client`].
@@ -34,8 +36,8 @@ pub use relay_engine::reqwest;
 pub use relay_engine::reqwest::Url;
 pub use relay_engine::{
     is_stream_type, is_stream_url, is_torrent, stream_name, unsupported_site, BrowserContext,
-    Cookie, Found, FoundKind, Inspection, Login, MediaChoice, MediaInfo, Page, Peek, Quality,
-    SourceStatus,
+    Cookie, Found, FoundKind, Grabbed, GrabbedFile, Inspection, Login, MediaChoice, MediaInfo,
+    Page, Peek, Quality, SourceStatus,
 };
 #[cfg(feature = "torrent")]
 pub use relay_engine::{magnet_glance, torrent_glance, TorrentFile, TorrentGlance, TorrentInfo};
@@ -743,6 +745,48 @@ impl Manager {
         relay_engine::inspect(&client, &with_login(url.trim(), &settings.logins))
             .await
             .map_err(|e| e.to_string())
+    }
+
+    /// Follow a site's links from `start` and list the files its pages offer,
+    /// by `rules` (see [`relay_engine::grab`]), with the browser's sign-in
+    /// when it handed the site over. `stop` ends it early with what was
+    /// found until then.
+    pub async fn grab(
+        &self,
+        start: &str,
+        rules: &GrabRules,
+        browser: Option<&BrowserContext>,
+        progress: &(dyn Fn(GrabProgress) + Send + Sync),
+        stop: &tokio_util::sync::CancellationToken,
+    ) -> Result<Grabbed, String> {
+        let settings = self.settings();
+        let client = match browser.filter(|b| !b.is_empty()) {
+            Some(b) => client_for(&settings, Some(b))?,
+            None => self.lock().client.clone()?,
+        };
+        relay_engine::grab(
+            &client,
+            &with_login(start.trim(), &settings.logins),
+            rules,
+            progress,
+            stop,
+        )
+        .await
+        .map(|mut grabbed| {
+            // The site's login goes back in when each file is downloaded:
+            // it isn't shown or kept in the list.
+            let redact = relay_engine::redact;
+            grabbed.start = redact(&grabbed.start);
+            for f in &mut grabbed.files {
+                f.page = redact(&f.page);
+                f.found.url = redact(&f.found.url);
+                for v in &mut f.found.versions {
+                    v.url = redact(&v.url);
+                }
+            }
+            grabbed
+        })
+        .map_err(|e| e.to_string())
     }
 
     /// What a link is, from its headers alone (nothing is downloaded).
