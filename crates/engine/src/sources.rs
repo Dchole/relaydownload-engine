@@ -64,10 +64,28 @@ pub async fn select_sources(
     expected_size: Option<u64>,
     timeout: Duration,
 ) -> Result<Selection> {
-    let probes = join_all(candidates.iter().map(|u| async move {
-        match tokio::time::timeout(timeout, probe(client, u)).await {
-            Ok(r) => r,
-            Err(_) => Err(Error::Timeout),
+    select_probed(client, candidates, None, expected_size, timeout).await
+}
+
+/// [`select_sources`], with the first candidate's probe already made (`known`)
+/// so that it isn't asked again: one round trip less before downloading.
+async fn select_probed(
+    client: &Client,
+    candidates: &[String],
+    known: Option<RemoteFile>,
+    expected_size: Option<u64>,
+    timeout: Duration,
+) -> Result<Selection> {
+    let probes = join_all(candidates.iter().enumerate().map(|(i, u)| {
+        let known = known.clone().filter(|_| i == 0);
+        async move {
+            if let Some(k) = known {
+                return Ok(k);
+            }
+            match tokio::time::timeout(timeout, probe(client, u)).await {
+                Ok(r) => r,
+                Err(_) => Err(Error::Timeout),
+            }
         }
     }))
     .await;
@@ -150,14 +168,21 @@ pub async fn select_sources(
         size.saturating_sub(SPOT_BYTES),
     ];
     offsets.dedup();
+    offsets.retain(|&o| o < size);
+    // Samples to compare the others against: none needed without others,
+    // and fetched at once rather than one round trip after another.
+    let comparable = infos
+        .iter()
+        .any(|(_, i)| i.ranges && i.size == reference.size);
     let mut samples = Vec::new();
-    for &o in &offsets {
-        let len = SPOT_BYTES.min(size - o);
-        if len > 0 {
-            samples.push((
-                o,
-                fetch_range(client, &reference.url, o, len, timeout).await?,
-            ));
+    if comparable {
+        let fetched =
+            join_all(offsets.iter().map(|&o| {
+                fetch_range(client, &reference.url, o, SPOT_BYTES.min(size - o), timeout)
+            }))
+            .await;
+        for (&o, got) in offsets.iter().zip(fetched) {
+            samples.push((o, got?));
         }
     }
 
@@ -328,8 +353,10 @@ pub async fn plan(client: &Client, req: &Request) -> Result<Plan> {
         return Err(Error::NoSources("no URL to download from".into()));
     }
 
+    let mut first_probe = None;
     if req.discover {
         if let Ok(Ok(first)) = tokio::time::timeout(req.timeout, probe(client, &urls[0])).await {
+            first_probe = Some(first.clone());
             if !first.mirrors.is_empty() {
                 notes.push(format!(
                     "The server lists {} mirror(s)",
@@ -360,7 +387,8 @@ pub async fn plan(client: &Client, req: &Request) -> Result<Plan> {
     }
 
     let expected_size = ml.as_ref().and_then(|m| m.size);
-    let sel = select_sources(client, &urls, expected_size, req.timeout).await?;
+    // The first URL stays first through the de-duplication above.
+    let sel = select_probed(client, &urls, first_probe, expected_size, req.timeout).await?;
 
     let mut checksums = Checksums::default();
     if let Some(ml) = &ml {

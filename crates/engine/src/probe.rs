@@ -5,6 +5,7 @@ use crate::verify::{Algorithm, Checksum};
 use base64::Engine;
 use percent_encoding::percent_decode_str;
 use reqwest::{header, Client, StatusCode, Url};
+use std::time::Duration;
 
 /// What the server told us about the file.
 #[derive(Debug, Clone)]
@@ -32,8 +33,27 @@ pub struct RemoteFile {
 }
 
 /// Ask for byte 0 only: a `206` reply carries the total size and proves that
-/// ranges work, without downloading anything big.
+/// ranges work, without downloading anything big. A server that is busy or
+/// limits how fast requests come (HTTP 503, 429) is asked again a few times,
+/// 1, 2 and 4 seconds later, before that counts as its answer.
 pub async fn probe(client: &Client, url: &str) -> Result<RemoteFile> {
+    let mut wait = Duration::from_secs(1);
+    for _ in 0..BUSY_RETRIES {
+        match probe_once(client, url).await {
+            Err(Error::Status(429 | 503)) => {
+                tokio::time::sleep(wait).await;
+                wait *= 2;
+            }
+            other => return other,
+        }
+    }
+    probe_once(client, url).await
+}
+
+/// Times [`probe`] asks a busy server again.
+const BUSY_RETRIES: usize = 3;
+
+async fn probe_once(client: &Client, url: &str) -> Result<RemoteFile> {
     let resp = client
         .get(url)
         .header(header::RANGE, "bytes=0-0")

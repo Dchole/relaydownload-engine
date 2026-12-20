@@ -38,6 +38,14 @@ pub struct ServerOptions {
     pub digest: bool,
     /// Answer 503 while this many responses are already being sent.
     pub max_conns: Option<usize>,
+    /// Answer 429 to this many requests after the probe, like a server that
+    /// limits how fast requests may come.
+    pub too_many_first: usize,
+    /// Answer 429 to the first this many requests, the probe included.
+    pub too_many_probe: usize,
+    /// Answer 429 to a request (after the probe) that comes sooner than this
+    /// after the last one let through: a limit on how often requests come.
+    pub min_request_gap: Option<std::time::Duration>,
     /// Answer 403 unless the request head has all of these lines
     /// (lowercase, like `cookie: sid=abc`).
     pub require: Vec<String>,
@@ -80,6 +88,11 @@ pub struct Stats {
     pub corrupted: AtomicUsize,
     /// Requests refused with 503 because of `max_conns`.
     pub refused: AtomicUsize,
+    /// Requests after the probe, counted for `too_many_first` (429).
+    pub too_many: AtomicUsize,
+    /// Requests refused with 429 because of `min_request_gap`.
+    pub too_soon: AtomicUsize,
+    last_let_through: std::sync::Mutex<Option<std::time::Instant>>,
     /// Requests that carried a `Cookie` header.
     pub with_cookie: AtomicUsize,
     /// Bytes of the file sent, in all.
@@ -198,6 +211,39 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
                 };
                 Some((a, b.min(size - 1)))
             });
+        if request_no < opts.too_many_probe {
+            let busy = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
+            if sock.write_all(busy.as_bytes()).await.is_err() {
+                return;
+            }
+            continue;
+        }
+        if request_no > 0 && stats.too_many.fetch_add(1, Ordering::SeqCst) < opts.too_many_first {
+            let busy = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
+            if sock.write_all(busy.as_bytes()).await.is_err() {
+                return;
+            }
+            continue;
+        }
+        if let Some(gap) = opts.min_request_gap.filter(|_| request_no > 0) {
+            let now = std::time::Instant::now();
+            let too_soon = {
+                let mut last = stats.last_let_through.lock().unwrap();
+                let soon = last.is_some_and(|t| now < t + gap);
+                if !soon {
+                    *last = Some(now);
+                }
+                soon
+            };
+            if too_soon {
+                stats.too_soon.fetch_add(1, Ordering::SeqCst);
+                let busy = "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\n\r\n";
+                if sock.write_all(busy.as_bytes()).await.is_err() {
+                    return;
+                }
+                continue;
+            }
+        }
         if let Some(max) = opts.max_conns {
             if stats.sending.load(Ordering::SeqCst) >= max {
                 stats.refused.fetch_add(1, Ordering::SeqCst);

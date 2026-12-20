@@ -2,7 +2,9 @@
 //!
 //! - **ramp**: double the connections while each doubling adds at least 15%
 //!   speed; when one doesn't, go back to the last level that paid off.
-//! - **trim**: try 25% fewer; keep the cut while speed stays within 5%.
+//! - **trim**: try 25% fewer; keep the cut while speed stays within 5%. Skipped
+//!   when the last doubling nearly doubled the speed: every connection is
+//!   pulling its weight, and a trial with fewer would only lose time.
 //! - **steady**: follow the speed; every 10 s try ~25% more and keep it if
 //!   that is at least 10% faster (conditions change: a busy server frees up).
 //!
@@ -15,6 +17,8 @@ const RAMP_WINDOW: f64 = 0.5;
 /// Seconds measured per trim or steady decision (5-10% differences).
 const WINDOW: f64 = 1.0;
 const RAMP_GAIN: f64 = 0.15;
+/// A doubling at least this much faster scaled almost in proportion.
+const LINEAR_GAIN: f64 = 1.6;
 const TRIM_KEEP: f64 = 0.95;
 const PROBE_GAIN: f64 = 0.10;
 /// Seconds between steady-state probes for more speed.
@@ -22,6 +26,10 @@ const REPROBE: f64 = 10.0;
 /// Stop deciding when the rest would take less than this many seconds:
 /// speeds fall as work runs out, which would look like a bad change.
 const FREEZE: f64 = 1.5;
+/// Don't start a trial (fewer connections, or a probe for more) when the rest
+/// would take less than this many seconds: it couldn't be measured and undone
+/// in time.
+const TRIAL_LEFT: f64 = 6.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
@@ -50,6 +58,9 @@ pub struct Tuner {
     sample_t: Option<f64>,
     sample_bytes: u64,
     next_probe: f64,
+    /// The server said how many connections it takes (it refused more), and
+    /// the source is held to that.
+    at_server_limit: bool,
 }
 
 impl Tuner {
@@ -63,7 +74,15 @@ impl Tuner {
             sample_t: None,
             sample_bytes: 0,
             next_probe: 0.0,
+            at_server_limit: false,
         }
+    }
+
+    /// Tell the tuner that the cap it gets is the number of connections the
+    /// server accepts. Fewer isn't tried then: a server that limits
+    /// connections usually limits each one's speed too.
+    pub fn set_server_limit(&mut self, reached: bool) {
+        self.at_server_limit = reached;
     }
 
     /// One step, called a few times a second. `bytes` is the source's total so
@@ -96,80 +115,95 @@ impl Tuner {
         let rate = bytes.saturating_sub(self.sample_bytes) as f64 / (now - sample_t);
         self.sample_t = Some(now);
         self.sample_bytes = bytes;
-        if (remaining as f64) < speed * FREEZE {
-            return None;
-        }
-
         let best = self.best_rate.unwrap_or(0.0);
         let mut new = cur;
         let mut why = "";
-        match self.phase {
-            Phase::Ramp => {
-                if self.best_rate.is_none() || rate >= best * (1.0 + RAMP_GAIN) {
-                    self.best_rate = Some(rate);
-                    self.best_want = cur;
-                    new = (cur * 2).min(cap);
-                    why = "faster, doubling";
-                    if new == cur {
-                        self.phase = Phase::Trim;
-                    }
-                } else {
-                    new = self.best_want;
-                    why = "no gain, back off";
-                    self.phase = Phase::Trim;
-                }
+        let short = (remaining as f64) < speed * TRIAL_LEFT;
+        if (remaining as f64) < speed * FREEZE {
+            if !self.trial {
+                return None;
             }
-            Phase::Trim => {
-                if self.trial {
-                    self.trial = false;
-                    if rate >= best * TRIM_KEEP {
-                        self.best_want = cur;
-                        why = "same speed with fewer";
-                    } else {
-                        new = self.best_want;
-                        why = "slower with fewer, restore";
-                        self.phase = Phase::Steady;
-                        self.next_probe = now + REPROBE;
-                    }
-                }
-                if self.phase == Phase::Trim && new == cur {
-                    let smaller = (cur * 3 / 4).max(1);
-                    if smaller < cur {
-                        new = smaller;
-                        self.trial = true;
-                        if why.is_empty() {
-                            why = "try fewer";
-                        }
-                    } else {
-                        self.phase = Phase::Steady;
-                        self.next_probe = now + REPROBE;
-                    }
-                }
-            }
-            Phase::Steady => {
-                if self.trial {
-                    self.trial = false;
-                    self.next_probe = now + REPROBE;
-                    if rate >= best * (1.0 + PROBE_GAIN) {
+            // A trial still running this close to the end: back to what was
+            // known to work, or the download finishes at the trial's level.
+            self.trial = false;
+            new = self.best_want;
+            why = "nearly done, restore";
+        } else {
+            match self.phase {
+                Phase::Ramp => {
+                    if self.best_rate.is_none() || rate >= best * (1.0 + RAMP_GAIN) {
+                        let linear = self.best_rate.is_some() && rate >= best * LINEAR_GAIN;
                         self.best_rate = Some(rate);
                         self.best_want = cur;
-                        self.phase = Phase::Ramp; // conditions improved: keep climbing
                         new = (cur * 2).min(cap);
-                        why = "probe paid off, doubling";
+                        why = "faster, doubling";
                         if new == cur {
-                            self.phase = Phase::Steady;
+                            if linear {
+                                self.phase = Phase::Steady;
+                                self.next_probe = now + REPROBE;
+                            } else {
+                                self.phase = Phase::Trim;
+                            }
                         }
                     } else {
-                        new = self.best_want.min(cap);
-                        why = "probe didn't help, restore";
+                        new = self.best_want;
+                        why = "no gain, back off";
+                        self.phase = Phase::Trim;
                     }
-                } else if now >= self.next_probe && cur < cap {
-                    new = cap.min(cur + (cur / 4).max(1));
-                    self.trial = true;
-                    why = "probe for more";
-                } else {
-                    self.best_rate = Some(rate); // follow the speed at this level
-                    self.best_want = cur;
+                }
+                Phase::Trim => {
+                    if self.trial {
+                        self.trial = false;
+                        if rate >= best * TRIM_KEEP {
+                            self.best_want = cur;
+                            why = "same speed with fewer";
+                        } else {
+                            new = self.best_want;
+                            why = "slower with fewer, restore";
+                            self.phase = Phase::Steady;
+                            self.next_probe = now + REPROBE;
+                        }
+                    }
+                    if self.phase == Phase::Trim && new == cur {
+                        let smaller = (cur * 3 / 4).max(1);
+                        let use_all = self.at_server_limit && cur == cap;
+                        if smaller < cur && !short && !use_all {
+                            new = smaller;
+                            self.trial = true;
+                            if why.is_empty() {
+                                why = "try fewer";
+                            }
+                        } else {
+                            self.phase = Phase::Steady;
+                            self.next_probe = now + REPROBE;
+                        }
+                    }
+                }
+                Phase::Steady => {
+                    if self.trial {
+                        self.trial = false;
+                        self.next_probe = now + REPROBE;
+                        if rate >= best * (1.0 + PROBE_GAIN) {
+                            self.best_rate = Some(rate);
+                            self.best_want = cur;
+                            self.phase = Phase::Ramp; // conditions improved: keep climbing
+                            new = (cur * 2).min(cap);
+                            why = "probe paid off, doubling";
+                            if new == cur {
+                                self.phase = Phase::Steady;
+                            }
+                        } else {
+                            new = self.best_want.min(cap);
+                            why = "probe didn't help, restore";
+                        }
+                    } else if now >= self.next_probe && cur < cap && !short {
+                        new = cap.min(cur + (cur / 4).max(1));
+                        self.trial = true;
+                        why = "probe for more";
+                    } else {
+                        self.best_rate = Some(rate); // follow the speed at this level
+                        self.best_want = cur;
+                    }
                 }
             }
         }
@@ -226,6 +260,64 @@ mod tests {
             *seen.last().unwrap() <= 4,
             "should shed idle connections: {seen:?}"
         );
+    }
+
+    #[test]
+    fn keeps_every_connection_when_each_one_adds_speed() {
+        // 1 MB/s a connection with room for more than the cap: the doubling
+        // to the cap paid off in full, so no trial with fewer follows.
+        let seen = simulate(8, 16, 20.0, |n| n as f64 * 1e6);
+        assert_eq!(seen, vec![8, 16], "{seen:?}");
+    }
+
+    #[test]
+    fn a_trial_left_running_near_the_end_is_undone() {
+        // 16 connections at 1 MB/s each; 40 MB to go, so a trial with fewer
+        // may start, but the end comes before it is measured.
+        let mut t = Tuner::new(0.0);
+        let (mut now, mut bytes, mut conns, mut left) = (0.0, 0u64, 16usize, 40_000_000u64);
+        let mut seen = vec![conns];
+        while left > 0 {
+            now += 0.1;
+            let got = (conns as u64 * 100_000).min(left);
+            bytes += got;
+            left -= got;
+            let speed = conns as f64 * 1e6;
+            if let Some(c) = t.step(now, bytes, conns, 16, left, speed) {
+                conns = c.to;
+                seen.push(conns);
+            }
+        }
+        assert_eq!(
+            *seen.last().unwrap(),
+            16,
+            "finishes with all of them: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn no_trial_when_too_little_is_left() {
+        let mut t = Tuner::new(0.0);
+        let mut bytes = 0;
+        for i in 1..60 {
+            bytes += 1_600_000;
+            // 16 MB/s with 50 MB left: about 3 s, too short for a trial.
+            let step = t.step(i as f64 * 0.1, bytes, 16, 16, 50_000_000, 16e6);
+            assert!(step.is_none(), "{step:?}");
+        }
+    }
+
+    #[test]
+    fn uses_all_a_server_allows() {
+        // The server took 6 and refused more: no trial with fewer.
+        let mut t = Tuner::new(0.0);
+        t.set_server_limit(true);
+        let mut bytes = 0;
+        for i in 1..200 {
+            bytes += 600_000;
+            let step = t.step(i as f64 * 0.1, bytes, 6, 6, u64::MAX / 2, 6e6);
+            assert!(step.is_none(), "{step:?}");
+        }
     }
 
     #[test]

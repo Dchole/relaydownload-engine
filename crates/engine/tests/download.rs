@@ -175,6 +175,23 @@ async fn single_stream_trusts_the_download_response_size() {
     assert_eq!(std::fs::read(&out).unwrap(), *data);
 }
 
+/// A server that answers the first look at the file with 429 (too many
+/// requests just now) is asked again a moment later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn asks_a_busy_server_again_before_giving_up() {
+    let data = Arc::new(test_data(256 << 10, 6));
+    let opts = ServerOptions {
+        too_many_probe: 2,
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), opts).await;
+    let out = temp_dir("busy-probe").join("out.bin");
+
+    let outcome = fetch(&srv.url, &out, &options(2), CancellationToken::new()).await;
+    assert!(matches!(outcome, Outcome::Completed(_)), "got {outcome:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn retries_connections_that_drop_mid_transfer() {
     let data = Arc::new(test_data(4 << 20, 5));

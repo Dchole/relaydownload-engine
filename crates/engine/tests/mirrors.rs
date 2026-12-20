@@ -345,6 +345,59 @@ async fn learns_a_servers_connection_limit() {
         .any(|e| matches!(e, Event::ConnectionLimit { .. })));
 }
 
+/// Some servers answer a burst of requests with 429 Too Many Requests: that
+/// is about how fast requests come, not a limit on connections. The refused
+/// connections try again a little later and every one of them is used.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_burst_of_429s_is_not_a_connection_limit() {
+    let data = Arc::new(test_data(2 << 20, 28));
+    let srv = serve(
+        data.clone(),
+        ServerOptions {
+            rate: Some(1 << 20),
+            too_many_first: 4,
+            ..Default::default()
+        },
+    )
+    .await;
+    let (result, _events, out) = run("burst", &[&srv], Checksums::default(), fixed(6)).await;
+    let summary = completed(result);
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+    assert!(
+        srv.stats.too_many.load(Ordering::SeqCst) > 4,
+        "the 429s were never sent"
+    );
+    assert_eq!(summary.sources[0].limit, None, "a burst taken as a limit");
+    assert_eq!(summary.sources[0].peak_connections, 6);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn spaces_out_requests_to_a_server_that_says_they_come_too_fast() {
+    // Only one request each 150 ms is let through. Retrying each refused
+    // request on its own clock would keep hitting the limit; spacing them
+    // all out gets every connection going with few refusals.
+    let data = Arc::new(test_data(4 << 20, 28));
+    let srv = serve(
+        data.clone(),
+        ServerOptions {
+            rate: Some(1 << 20),
+            min_request_gap: Some(Duration::from_millis(150)),
+            ..Default::default()
+        },
+    )
+    .await;
+    let (result, _events, out) = run("too-soon", &[&srv], Checksums::default(), fixed(8)).await;
+    completed(result);
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+    let refused = srv.stats.too_soon.load(Ordering::SeqCst);
+    let requests = srv.stats.requests.load(Ordering::SeqCst);
+    assert!(refused > 0, "the limit was never hit");
+    assert!(
+        refused <= 12,
+        "{refused} of {requests} requests refused: not spaced out"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn adds_connections_while_that_adds_speed() {
     // Each connection is limited to 512 KiB/s, so more connections are faster.

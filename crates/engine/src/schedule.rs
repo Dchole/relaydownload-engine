@@ -4,11 +4,19 @@
 
 /// A byte range `[pos, end)` still to be downloaded. `end` can shrink while a
 /// connection works on it, when another connection takes over its second half.
+/// With speeds known, a segment is split when its connection would need more
+/// than this many seconds to finish it…
+const STEAL_SECS: f64 = 0.5;
+/// …into parts no smaller than this.
+const MIN_PART: u64 = 64 * 1024;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Segment {
     pub pos: u64,
     pub end: u64,
     pub owner: Option<usize>,
+    /// The source the owner downloads it from.
+    pub source: Option<usize>,
     /// Sources that already sent damaged data for this range.
     pub avoid: Vec<usize>,
 }
@@ -37,6 +45,7 @@ impl Schedule {
                 pos: start,
                 end: (start + step).min(size),
                 owner: None,
+                source: None,
                 avoid: Vec::new(),
             })
             .collect();
@@ -55,6 +64,7 @@ impl Schedule {
                 pos,
                 end,
                 owner: None,
+                source: None,
                 avoid: Vec::new(),
             })
             .collect();
@@ -68,7 +78,23 @@ impl Schedule {
     /// the largest unclaimed segment (preferring ones `source` has not sent
     /// damaged data for) or, if every segment is taken, the second half of the
     /// largest one.
+    #[cfg(test)]
     pub fn claim(&mut self, worker: usize, source: usize) -> Option<usize> {
+        self.claim_by(worker, source, |_| 0.0, true)
+    }
+
+    /// [`claim`](Self::claim), knowing how fast one connection to each source
+    /// is (bytes/s, 0 when unknown). When every segment is taken, the one that
+    /// would finish last is split so that both connections finish together:
+    /// a faster newcomer takes more than half. Without `split`, only a
+    /// free segment is taken.
+    pub fn claim_by(
+        &mut self,
+        worker: usize,
+        source: usize,
+        rate: impl Fn(usize) -> f64,
+        split: bool,
+    ) -> Option<usize> {
         let free = |clean: bool| {
             (0..self.segments.len())
                 .filter(|&i| {
@@ -80,18 +106,46 @@ impl Schedule {
         let free = free(true).or_else(|| free(false));
         if let Some(i) = free {
             self.segments[i].owner = Some(worker);
+            self.segments[i].source = Some(source);
             return Some(i);
         }
-        let victim = (0..self.segments.len()).max_by_key(|&i| self.segments[i].remaining())?;
-        let v = &mut self.segments[victim];
-        if v.remaining() < 2 * self.min_split {
+        if !split {
             return None;
         }
-        let mid = v.pos + v.remaining() / 2;
+        let known = |s: &Segment| s.source.map(&rate).filter(|r| *r > 0.0);
+        // The longest to finish: remaining bytes over its connection's
+        // speed (all alike when speeds are unknown).
+        let left = |s: &Segment| s.remaining() as f64 / known(s).unwrap_or(1.0);
+        // Worth splitting: big enough, or (speed known) slow enough to finish
+        // that a second connection pays for its new request.
+        let floor = |s: &Segment| match known(s) {
+            Some(_) => MIN_PART.min(self.min_split),
+            None => self.min_split,
+        };
+        let worth = |s: &Segment| {
+            s.remaining() >= 2 * floor(s)
+                && known(s).is_none_or(|r| s.remaining() as f64 / r >= STEAL_SECS)
+        };
+        let victim = (0..self.segments.len())
+            .filter(|&i| worth(&self.segments[i]))
+            .max_by(|&a, &b| left(&self.segments[a]).total_cmp(&left(&self.segments[b])))?;
+        let mine = Some(rate(source)).filter(|r| *r > 0.0);
+        let v = &self.segments[victim];
+        let rem = v.remaining();
+        let min = floor(v);
+        // The share the victim keeps, in proportion to the two speeds.
+        let keep = match (known(v), mine) {
+            (Some(theirs), Some(mine)) => (rem as f64 * theirs / (theirs + mine)) as u64,
+            _ => rem / 2,
+        }
+        .clamp(min, rem - min);
+        let v = &mut self.segments[victim];
+        let mid = v.pos + keep;
         let tail = Segment {
             pos: mid,
             end: v.end,
             owner: Some(worker),
+            source: Some(source),
             avoid: v.avoid.clone(),
         };
         v.end = mid; // the victim's connection stops here
@@ -108,6 +162,7 @@ impl Schedule {
                 pos,
                 end,
                 owner: None,
+                source: None,
                 avoid,
             });
         }
@@ -197,11 +252,55 @@ mod tests {
                 pos: 750,
                 end: 1000,
                 owner: Some(2),
+                source: Some(0),
                 avoid: vec![],
             }
         );
         assert_eq!(s.get(1).end, 750);
         s.get_mut(0).pos = 0; // put back the bytes we pretended to download
+        assert_exact_cover(&s, 1000);
+    }
+
+    #[test]
+    fn a_faster_connection_takes_a_bigger_share() {
+        // Source 0 sends 1 unit/s a connection, source 1 sends 3.
+        let rate = |s: usize| if s == 0 { 1.0 } else { 3.0 };
+        let mut s = Schedule::split(1000, 1, 10);
+        s.claim_by(0, 0, rate, true);
+        let c = s.claim_by(1, 1, rate, true).unwrap();
+        // The slow one keeps a quarter, so both finish together.
+        assert_eq!(s.get(0).end, 250);
+        assert_eq!((s.get(c).pos, s.get(c).end), (250, 1000));
+        assert_exact_cover(&s, 1000);
+    }
+
+    #[test]
+    fn takes_only_free_segments_when_told_not_to_split() {
+        let mut s = Schedule::split(1000, 2, 10);
+        let a = s.claim(0, 0).unwrap();
+        let b = s.claim(1, 0).unwrap();
+        assert!(s.claim_by(2, 0, |_| 0.0, false).is_none());
+        s.release(a);
+        assert_eq!(s.claim_by(2, 0, |_| 0.0, false), Some(a));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn splits_the_segment_that_would_finish_last() {
+        let rate = |s: usize| if s == 0 { 1.0 } else { 4.0 };
+        let mut s = Schedule::split(1000, 2, 10);
+        let slow = s.claim_by(0, 0, rate, true).unwrap(); // 500 bytes at 1/s: 500 s
+        let fast = s.claim_by(1, 1, rate, true).unwrap(); // 500 bytes at 4/s: 125 s
+        s.get_mut(slow).pos += 200; // 300 left at 1/s still outlasts 500 at 4/s
+        let end = s.get(slow).end;
+        let c = s.claim_by(2, 1, rate, true).unwrap();
+        assert_eq!(s.get(c).end, end, "took from the slow one's segment");
+        assert_eq!(
+            s.get(fast).remaining(),
+            500,
+            "the fast one kept all of its own"
+        );
+        s.get_mut(slow).pos -= 200;
         assert_exact_cover(&s, 1000);
     }
 

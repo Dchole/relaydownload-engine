@@ -35,6 +35,17 @@ use tokio_util::sync::CancellationToken;
 const MAX_PIECE_FAILURES: u32 = 5;
 /// Failures in a row before a source is dropped (if others are left).
 const SOURCE_MAX_FAILURES: u32 = 3;
+/// Bytes a connection must deliver before being cut for the cut not to count
+/// as a failure.
+const USEFUL_BEFORE_CUT: u64 = 1024 * 1024;
+/// HTTP 429 replies in a row a connection takes as "slow down" before taking
+/// them as the server's connection limit.
+const RATE_LIMIT_TRIES: u32 = 3;
+/// Bounds of the gap between new requests to a server that answers 429
+/// ("too many requests"): many limit how often requests come, so retrying
+/// each on its own clock only keeps the server saying no.
+const MIN_REQUEST_GAP: Duration = Duration::from_millis(250);
+const MAX_REQUEST_GAP: Duration = Duration::from_secs(2);
 /// Damaged pieces blamed on a source before it is dropped. A piece made of
 /// data from several sources spreads the blame over all of them, so a good
 /// source that shares pieces with a bad one is not dropped with it.
@@ -82,7 +93,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Options {
-            connections: 4,
+            connections: 16,
             auto_connections: true,
             max_per_source: 16,
             max_connections: 32,
@@ -91,7 +102,7 @@ impl Default for Options {
             max_retries: 5,
             patience: Duration::from_secs(5 * 60),
             checkpoint_every: Duration::from_secs(1),
-            connect_stagger: Duration::from_millis(20),
+            connect_stagger: Duration::from_millis(5),
             events: None,
             limit: None,
         }
@@ -306,11 +317,54 @@ struct Src {
     streaming: usize,
     max_streaming: usize,
     tuner: Tuner,
+    /// Speed of one of its connections (bytes/s, smoothed; 0 until known),
+    /// and the byte count and time it was last worked out from.
+    conn_rate: f64,
+    rate_bytes: u64,
+    rate_at: f64,
+    /// Time to leave between new requests, after 429 replies said they came
+    /// too fast (zero until then), and when the last one went.
+    request_gap: Duration,
+    last_request: Option<Instant>,
+    /// When the gap last grew: replies to requests sent before then were
+    /// already counted.
+    gap_raised: Option<Instant>,
     bad_pieces: u32,
     blame: f64,
 }
 
 impl Src {
+    /// Zero, taking the turn, if a new request may go now; otherwise how
+    /// long until it may (ask again then: the gap may have changed).
+    fn request_turn(&mut self) -> Duration {
+        let now = Instant::now();
+        let due = self.last_request.map_or(now, |t| t + self.request_gap);
+        if due > now {
+            return due - now;
+        }
+        self.last_request = Some(now);
+        Duration::ZERO
+    }
+
+    /// A request sent at `sent` was turned away for coming too fast: space
+    /// them out more. A burst of refusals counts once, as one reply would.
+    fn too_fast(&mut self, sent: Instant) {
+        let now = Instant::now();
+        if self.gap_raised.is_none_or(|t| sent >= t) {
+            self.request_gap = (self.request_gap * 2).clamp(MIN_REQUEST_GAP, MAX_REQUEST_GAP);
+            self.gap_raised = Some(now);
+        }
+        self.last_request = Some(self.last_request.map_or(now, |t| t.max(now)));
+    }
+
+    /// A request was let through: the gap can shrink again.
+    fn accepted(&mut self) {
+        self.request_gap /= 2;
+        if self.request_gap < MIN_REQUEST_GAP / 4 {
+            self.request_gap = Duration::ZERO;
+        }
+    }
+
     fn new(url: String) -> Self {
         Src {
             url,
@@ -325,6 +379,12 @@ impl Src {
             streaming: 0,
             max_streaming: 0,
             tuner: Tuner::new(0.0),
+            conn_rate: 0.0,
+            rate_bytes: 0,
+            rate_at: 0.0,
+            request_gap: Duration::ZERO,
+            last_request: None,
+            gap_raised: None,
             bad_pieces: 0,
             blame: 0.0,
         }
@@ -404,7 +464,13 @@ impl Book {
                 src = self.move_worker(src, alt);
             }
         }
-        let seg = self.schedule.claim(worker, src)?;
+        let rates: Vec<f64> = self.sources.iter().map(|s| s.conn_rate).collect();
+        // Splitting a segment costs a request, which a server that says
+        // they come too fast would rather not get.
+        let split = self.sources[src].request_gap.is_zero();
+        let seg =
+            self.schedule
+                .claim_by(worker, src, |i| rates.get(i).copied().unwrap_or(0.0), split)?;
         if self.schedule.get(seg).avoid.contains(&src) {
             let avoid = self.schedule.get(seg).avoid.clone();
             // If every source is suspect, try this one again anyway.
@@ -778,7 +844,19 @@ fn control(sh: &Arc<Shared>, workers: &mut JoinSet<()>, speed: f64) {
         }
         let cap = b.cap(i, opts);
         let s = &mut b.sources[i];
+        let dt = now - s.rate_at;
+        if dt >= 0.25 {
+            let r = s.bytes.saturating_sub(s.rate_bytes) as f64 / dt / s.streaming.max(1) as f64;
+            s.conn_rate = if s.conn_rate > 0.0 {
+                0.6 * s.conn_rate + 0.4 * r
+            } else {
+                r
+            };
+            s.rate_bytes = s.bytes;
+            s.rate_at = now;
+        }
         s.want = s.want.min(cap);
+        s.tuner.set_server_limit(s.ceiling == Some(cap));
         if let Some(c) = s.tuner.step(now, s.bytes, s.want, cap, remaining, speed) {
             emit(
                 opts,
@@ -910,6 +988,9 @@ enum Fetched {
     /// This connection kept failing while others work: it stands down and
     /// its segment goes back to them.
     GaveUp,
+    /// Wait this long before trying again. Others are working, so the
+    /// segment goes back meanwhile: it isn't held up by a waiting connection.
+    Backoff(Duration),
 }
 
 /// Data arrived lately, so other connections are working.
@@ -948,6 +1029,7 @@ async fn worker(id: usize, mut src: usize, delay: Duration, sh: Arc<Shared>) {
         _ = sh.stop.cancelled() => {}
     }
     let mut counted = true; // spawn_worker counted us in sources[src].workers
+    let mut streak = 0; // failed requests in a row, over backoffs
     while !sh.stop.is_cancelled() {
         let claimed = {
             let mut b = sh.book.lock().unwrap();
@@ -962,11 +1044,17 @@ async fn worker(id: usize, mut src: usize, delay: Duration, sh: Arc<Shared>) {
         };
         src = s;
         sh.active.fetch_add(1, Ordering::Relaxed);
-        let result = fetch_with_retries(&sh, seg, &mut src).await;
+        let result = fetch_with_retries(&sh, seg, &mut src, &mut streak).await;
         sh.active.fetch_sub(1, Ordering::Relaxed);
         sh.book.lock().unwrap().schedule.release(seg);
         match result {
             Ok(Fetched::Done) => {}
+            Ok(Fetched::Backoff(delay)) => {
+                tokio::select! {
+                    _ = tokio::time::sleep(delay) => {}
+                    _ = sh.stop.cancelled() => {}
+                }
+            }
             Ok(Fetched::Retired) => {
                 counted = false;
                 break;
@@ -983,9 +1071,15 @@ async fn worker(id: usize, mut src: usize, delay: Duration, sh: Arc<Shared>) {
     }
 }
 
-async fn fetch_with_retries(sh: &Shared, seg: usize, src: &mut usize) -> Result<Fetched> {
-    let mut attempt = 0;
+async fn fetch_with_retries(
+    sh: &Shared,
+    seg: usize,
+    src: &mut usize,
+    streak: &mut u32,
+) -> Result<Fetched> {
+    let mut attempt = std::mem::take(streak);
     loop {
+        let before = sh.book.lock().unwrap().schedule.get(seg).pos;
         let err = match fetch(sh, seg, *src).await {
             Ok(f) => {
                 // Healthy again only once a request ends cleanly: a source
@@ -999,9 +1093,20 @@ async fn fetch_with_retries(sh: &Shared, seg: usize, src: &mut usize) -> Result<
         // Waiting can't fix some errors: a missing file, a full disk…
         let transient = err.is_transient();
         *sh.last_error.lock().unwrap() = Some(err.brief());
+        // A connection that delivered plenty before it was cut (servers and
+        // proxies that close long transfers) worked: carry on at once.
+        let delivered = sh.book.lock().unwrap().schedule.get(seg).pos - before;
+        if transient && delivered >= USEFUL_BEFORE_CUT {
+            attempt = 0;
+            continue;
+        }
         attempt += 1;
         let busy = matches!(err, Error::Busy(_));
-        if busy && sh.book.lock().unwrap().on_busy(*src, &sh.opts) {
+        // 429 is usually about how fast requests come (a burst of them as
+        // the connections open), not how many connections are open: wait and
+        // try again, and only take it as a limit when it keeps coming.
+        let slow_down = matches!(err, Error::Busy(429)) && attempt < RATE_LIMIT_TRIES;
+        if busy && !slow_down && sh.book.lock().unwrap().on_busy(*src, &sh.opts) {
             // Not the source's fault: it is full, and this connection is
             // one more than it allows.
             return Ok(Fetched::Done); // the worker loop retires us
@@ -1040,13 +1145,26 @@ async fn fetch_with_retries(sh: &Shared, seg: usize, src: &mut usize) -> Result<
             return Ok(Fetched::GaveUp);
         }
         let delay = if busy {
-            Duration::from_millis(500 * attempt.min(20) as u64)
+            // Spread out, so the retries don't arrive as another burst. After
+            // a 429 the source's request gap does the spacing.
+            let jitter = (seg as u64 * 97 + attempt as u64 * 31) % 400;
+            let base = if slow_down {
+                0
+            } else {
+                500 * attempt.min(20) as u64
+            };
+            Duration::from_millis(base + jitter)
         } else if attempt == 1 {
             Duration::from_millis(200)
         } else {
             // 2, 4, 8, then every 10 seconds while the network is down.
             Duration::from_secs((1u64 << (attempt - 1).min(4)).min(10))
         };
+        if others_deliver(sh) {
+            // Let someone else get on with this segment meanwhile.
+            *streak = attempt;
+            return Ok(Fetched::Backoff(delay));
+        }
         tokio::select! {
             _ = tokio::time::sleep(delay) => {}
             _ = sh.stop.cancelled() => return Ok(Fetched::Done),
@@ -1088,13 +1206,26 @@ impl Drop for Streaming<'_> {
 /// source is dropped, or this connection is surplus.
 async fn fetch(sh: &Shared, seg: usize, src: usize) -> Result<Fetched> {
     let (start, end, url) = {
-        let b = sh.book.lock().unwrap();
-        let s = b.schedule.get(seg);
-        (s.pos, s.end, b.sources[src].url.clone())
+        let mut b = sh.book.lock().unwrap();
+        let s = b.schedule.get_mut(seg);
+        s.source = Some(src);
+        let (pos, end) = (s.pos, s.end);
+        (pos, end, b.sources[src].url.clone())
     };
     if start >= end {
         return Ok(Fetched::Done);
     }
+    loop {
+        let wait = sh.book.lock().unwrap().sources[src].request_turn();
+        if wait.is_zero() {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::time::sleep(wait) => {}
+            _ = sh.stop.cancelled() => return Ok(Fetched::Done),
+        }
+    }
+    let sent = Instant::now();
     let request = sh
         .client
         .get(&url)
@@ -1105,6 +1236,11 @@ async fn fetch(sh: &Shared, seg: usize, src: usize) -> Result<Fetched> {
         _ = sh.stop.cancelled() => return Ok(Fetched::Done),
     };
     let status = resp.status();
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        sh.book.lock().unwrap().sources[src].too_fast(sent);
+    } else {
+        sh.book.lock().unwrap().sources[src].accepted();
+    }
     if status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::SERVICE_UNAVAILABLE {
         return Err(Error::Busy(status.as_u16()));
     }
@@ -1314,4 +1450,53 @@ async fn single_stream(
             ..SourceStatus::default()
         }],
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn requests_go_at_once_until_a_server_says_too_fast() {
+        let mut s = Src::new("http://x".into());
+        assert!(s.request_turn().is_zero());
+        assert!(s.request_turn().is_zero());
+        let sent = Instant::now();
+        s.too_fast(sent);
+        assert_eq!(s.request_gap, MIN_REQUEST_GAP);
+        // The next request waits for the gap.
+        assert!(s.request_turn() > MIN_REQUEST_GAP / 2);
+    }
+
+    #[test]
+    fn a_burst_of_refusals_widens_the_gap_once() {
+        let mut s = Src::new("http://x".into());
+        let sent = Instant::now();
+        for _ in 0..5 {
+            s.too_fast(sent);
+        }
+        assert_eq!(s.request_gap, MIN_REQUEST_GAP);
+        // A refusal of a request sent after the gap grew counts again.
+        s.too_fast(Instant::now() + Duration::from_millis(1));
+        assert_eq!(s.request_gap, MIN_REQUEST_GAP * 2);
+        for _ in 0..10 {
+            s.too_fast(Instant::now() + Duration::from_secs(1));
+        }
+        assert_eq!(s.request_gap, MAX_REQUEST_GAP);
+    }
+
+    #[test]
+    fn accepted_requests_close_the_gap() {
+        let mut s = Src::new("http://x".into());
+        s.too_fast(Instant::now());
+        s.too_fast(Instant::now() + Duration::from_millis(1));
+        s.accepted();
+        assert_eq!(s.request_gap, MIN_REQUEST_GAP);
+        for _ in 0..3 {
+            s.accepted();
+        }
+        assert!(s.request_gap.is_zero());
+        s.last_request = None;
+        assert!(s.request_turn().is_zero());
+    }
 }

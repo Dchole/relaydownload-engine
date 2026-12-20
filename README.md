@@ -221,11 +221,19 @@ resumes too.
 disk and a damaged one is fetched again on its own, not the whole file. A whole-file hash is
 checked at the end.
 
-**Connections.** By default each source starts with 4 connections and the count is tuned
-while downloading: it doubles while that adds at least 15% speed, is trimmed while fewer
-connections keep the same speed, and is probed upwards every 10 seconds. A server that refuses
-connections with HTTP 429 or 503 gets no more than it has accepted at once. `-c N` turns tuning
-off and uses N connections per source.
+**Connections.** By default each source starts with 16 connections (the most per server,
+`--max-per-server`) and the count is tuned while downloading: it doubles while that adds at
+least 15% speed, is trimmed while fewer connections keep the same speed, and is probed upwards
+every 10 seconds. Trials with fewer are skipped when the last doubling nearly doubled the speed,
+when the server has said how many connections it takes, and in the last seconds of a download.
+A connection the server cuts after delivering a good part of its share is picked up again at
+once. When a connection runs out of work it takes over part of the one that would finish
+last, split in proportion to their speeds, so mirrors of different speeds finish together.
+A server that answers HTTP 429 ("too many requests") gets its new requests spaced out, from
+a quarter of a second up to two seconds apart, closing the gap again as requests get through;
+meanwhile running parts aren't split, since each split costs a request. A server that keeps
+refusing with 429 or 503 gets no more connections than it has accepted at once. `-c N` turns
+tuning off and uses N connections per source.
 
 Press Ctrl+C to pause; run the same command again to resume. Progress is kept in
 `<file>.part` and `<file>.dmstate` until the download completes.

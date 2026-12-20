@@ -522,8 +522,10 @@ async fn one_speed_limit_for_all_downloads() {
 async fn named_queues_keep_their_own_hours_numbers_and_speed() {
     let work = temp_dir("queues");
     let data = Arc::new(test_data(600_000, 11));
+    // Slow enough to be still running, at 16 connections, while the work
+    // queue's downloads start and finish.
     let slow = ServerOptions {
-        rate: Some(200_000),
+        rate: Some(15_000),
         ..Default::default()
     };
     let main_server = serve(data.clone(), slow).await;
