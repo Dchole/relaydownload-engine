@@ -58,7 +58,7 @@ pub use auth::{redact, with_credentials, with_login, Login};
 pub use browser::{build_browser_client, BrowserContext, Cookie};
 pub use detect::is_torrent;
 pub use download::{download, Event, Options, Outcome, Progress, SourceStatus, Summary};
-pub use error::{Error, Result};
+pub use error::{io_in_words, Error, Result};
 pub use grab::{grab, Grabbed, GrabbedFile};
 pub use limit::SpeedLimit;
 pub use media::{

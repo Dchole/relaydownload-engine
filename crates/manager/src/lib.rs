@@ -35,9 +35,9 @@ pub use relay_engine::media::{find_ffmpeg, AudioTrack, StreamKind, Variant, DENO
 pub use relay_engine::reqwest;
 pub use relay_engine::reqwest::Url;
 pub use relay_engine::{
-    is_stream_type, is_stream_url, is_torrent, stream_name, unsupported_site, BrowserContext,
-    Cookie, Found, FoundKind, Grabbed, GrabbedFile, Inspection, Login, MediaChoice, MediaInfo,
-    Page, Peek, Quality, SourceStatus,
+    io_in_words, is_stream_type, is_stream_url, is_torrent, stream_name, unsupported_site,
+    BrowserContext, Cookie, Found, FoundKind, Grabbed, GrabbedFile, Inspection, Login, MediaChoice,
+    MediaInfo, Page, Peek, Quality, SourceStatus,
 };
 #[cfg(feature = "torrent")]
 pub use relay_engine::{magnet_glance, torrent_glance, TorrentFile, TorrentGlance, TorrentInfo};
@@ -1186,6 +1186,44 @@ impl Manager {
         self.schedule();
     }
 
+    /// Fetch a finished download again, into the same place: for one whose
+    /// file was deleted or moved. A torrent fetches only what's missing.
+    pub fn download_again(&self, id: JobId) {
+        {
+            let mut st = self.lock();
+            let Some(j) = st
+                .jobs
+                .iter_mut()
+                .find(|j| j.id == id && !j.removing && j.status == Status::Completed)
+            else {
+                return;
+            };
+            match j.kind {
+                Kind::Http => {
+                    // Another file has its name by now: that one stays.
+                    if j.path.as_ref().is_some_and(|p| p.exists()) {
+                        j.path = None;
+                    }
+                }
+                // Its ending is added once it's known what's inside.
+                Kind::Media => {
+                    if let Some(p) = j.path.take() {
+                        j.name = p.file_stem().map(|n| n.to_string_lossy().into_owned());
+                    }
+                    j.files.clear();
+                }
+                Kind::Torrent => {}
+            }
+            j.status = Status::Queued;
+            j.finished = None;
+            j.downloaded = 0;
+            j.total = None;
+            st.dirty = true;
+        }
+        self.notify();
+        self.schedule();
+    }
+
     /// Put downloads in a named queue (`None`: the main queue). Those
     /// running go back in line (keeping what they have), to start again as
     /// the new queue's hours, number and speed allow; those started by hand
@@ -2192,7 +2230,11 @@ async fn run_http_once(m: &Manager, id: JobId, cancel: &CancellationToken) -> En
     m.notify();
     if let Some(dir) = path.parent() {
         if let Err(e) = std::fs::create_dir_all(dir) {
-            return Ended::Failed(format!("can't create {}: {e}", dir.display()));
+            return Ended::Failed(format!(
+                "can't create the folder {}: {}",
+                dir.display(),
+                io_in_words(&e)
+            ));
         }
     }
 
@@ -2359,7 +2401,11 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
     m.notify();
     if let Some(dir) = out.parent() {
         if let Err(e) = std::fs::create_dir_all(dir) {
-            return Ended::Failed(format!("can't create {}: {e}", dir.display()));
+            return Ended::Failed(format!(
+                "can't create the folder {}: {}",
+                dir.display(),
+                io_in_words(&e)
+            ));
         }
     }
 

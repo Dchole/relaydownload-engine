@@ -735,6 +735,48 @@ async fn downloads_a_video_stream() {
     assert!(!work.join("downloads").join("Live AC-DC.ts").exists());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_deleted_file_can_be_downloaded_again() {
+    let work = temp_dir("again");
+    let data = Arc::new(test_data(400_000, 5));
+    let server = serve(data.clone(), ServerOptions::default()).await;
+    let m = open(&work);
+    let id = add(&m, &server.url);
+    let job = wait_for(&m, id, 30, completed).await;
+    let path = job.path.unwrap();
+
+    // With its folder too. It comes back in the same place.
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    m.download_again(id);
+    let job = wait_for(&m, id, 30, completed).await;
+    assert_eq!(job.path.as_ref(), Some(&path));
+    assert_eq!(std::fs::read(&path).unwrap(), *data);
+    assert_eq!(m.jobs().len(), 1);
+
+    // Another file took its name: that one isn't touched.
+    std::fs::write(&path, "mine").unwrap();
+    m.download_again(id);
+    let job = wait_for(&m, id, 30, completed).await;
+    assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+    assert_eq!(job.name.as_deref(), Some("file (2).bin"));
+
+    // A stream keeps its name.
+    let parts: Vec<Vec<u8>> = (1..=2).map(ts_part).collect();
+    m.set_settings(Settings {
+        ffmpeg: Some(work.join("no-ffmpeg")),
+        ..m.settings()
+    })
+    .unwrap();
+    let id = add(&m, &serve_stream(parts.clone()).await);
+    let first = wait_for(&m, id, 30, completed).await;
+    let path = first.path.unwrap();
+    std::fs::remove_file(&path).unwrap();
+    m.download_again(id);
+    let job = wait_for(&m, id, 30, completed).await;
+    assert_eq!(job.path.as_ref(), Some(&path));
+    assert_eq!(std::fs::read(&path).unwrap(), parts.concat());
+}
+
 /// A vault in memory; `broken` refuses everything.
 #[derive(Default)]
 struct MemoryVault {

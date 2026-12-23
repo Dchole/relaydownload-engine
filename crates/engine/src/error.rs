@@ -109,7 +109,7 @@ impl Error {
                 Some(s) => format!("the server answered HTTP {}", s.as_u16()),
                 None => "the connection was lost".into(),
             },
-            Error::Io(e) if network_io(e) => "the connection was lost".into(),
+            Error::Io(e) => io_in_words(e),
             Error::ClosedEarly | Error::Incomplete { .. } => "the connection was lost".into(),
             Error::Timeout => "no data for a while".into(),
             Error::Busy(code) => format!("the server is busy (HTTP {code})"),
@@ -180,6 +180,7 @@ impl Error {
             }
             (None, Error::Http(_)) => format!("{the_server} broke off the connection"),
             (None, Error::Timeout) => format!("{the_server} didn't answer in time"),
+            (None, Error::Io(e)) => io_in_words(e),
             (None, other) => other.to_string(),
         }
     }
@@ -222,6 +223,28 @@ fn why_no_connection(e: &reqwest::Error) -> NoLink {
         source = cause.source();
     }
     NoLink::Other
+}
+
+/// A file error in plain words, to follow "can't save the file:".
+pub fn io_in_words(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        _ if network_io(e) => "the connection was lost".into(),
+        StorageFull | QuotaExceeded => "the disk is full".into(),
+        PermissionDenied => "permission was denied".into(),
+        ReadOnlyFilesystem => "the disk can only be read, not written to".into(),
+        FileTooLarge => {
+            "the file is too big for this disk (one formatted as FAT32 takes at most 4 GB a file)"
+                .into()
+        }
+        NotFound => "the file or its folder isn't there".into(),
+        // The system's own words, without its number.
+        _ => {
+            let text = e.to_string();
+            let text = text.split(" (os error").next().unwrap_or(&text);
+            text.trim_end_matches('.').to_owned()
+        }
+    }
 }
 
 /// An I/O error from a connection rather than from the disk.
@@ -268,6 +291,22 @@ mod tests {
         let e = failure("http://no-such-host.invalid/a.bin").await;
         assert_eq!(e.in_words(None), "can't find no-such-host.invalid");
         assert!(e.no_connection());
+    }
+
+    #[test]
+    fn file_errors_in_plain_words() {
+        let io = |k: std::io::ErrorKind| Error::Io(k.into()).in_words(None);
+        assert_eq!(io(std::io::ErrorKind::StorageFull), "the disk is full");
+        assert_eq!(
+            io(std::io::ErrorKind::ConnectionReset),
+            "the connection was lost"
+        );
+        // Not "(os error 20)".
+        #[cfg(unix)]
+        assert_eq!(
+            io_in_words(&std::io::Error::from_raw_os_error(20)),
+            "Not a directory"
+        );
     }
 
     #[test]
