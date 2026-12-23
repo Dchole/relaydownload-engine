@@ -103,8 +103,6 @@ with web pages, videos and torrents.
 
 ## Use it in your program
 
-### Rust
-
 Add the engine to your `Cargo.toml`:
 
 ```toml
@@ -151,115 +149,6 @@ async fn main() -> relay_engine::Result<()> {
 
 For a list of downloads with a queue, use `relay-manager`. The [library guide](docs/library.md)
 covers both, with torrents, videos and web pages.
-
-### Other languages
-
-The engine is a Rust library, and there are no packages for other languages yet. From those, run the
-[`relay` command](#install): it exits with 0 once the file is saved, and `-q` prints errors only.
-
-<details>
-<summary><b>Node.js</b></summary>
-
-```js
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-
-const run = promisify(execFile);
-
-try {
-  await run("relay", ["-q", "-d", "downloads", "https://example.com/file.zip"]);
-  console.log("Saved");
-} catch (e) {
-  console.error(e.stderr || e.message);
-}
-```
-
-</details>
-
-<details>
-<summary><b>Python</b></summary>
-
-```python
-import subprocess
-
-result = subprocess.run(
-    ["relay", "-q", "-d", "downloads", "https://example.com/file.zip"],
-    stderr=subprocess.PIPE,
-    text=True,
-)
-print("Saved" if result.returncode == 0 else result.stderr)
-```
-
-</details>
-
-<details>
-<summary><b>Go</b></summary>
-
-```go
-package main
-
-import (
-	"fmt"
-	"os/exec"
-)
-
-func main() {
-	cmd := exec.Command("relay", "-q", "-d", "downloads", "https://example.com/file.zip")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		fmt.Println(err, string(out))
-		return
-	}
-	fmt.Println("Saved")
-}
-```
-
-</details>
-
-<details>
-<summary><b>Java</b></summary>
-
-```java
-public class Download {
-    public static void main(String[] args) throws Exception {
-        Process relay = new ProcessBuilder(
-                "relay", "-q", "-d", "downloads", "https://example.com/file.zip")
-                .inheritIO()
-                .start();
-        System.out.println(relay.waitFor() == 0 ? "Saved" : "Failed");
-    }
-}
-```
-
-</details>
-
-<details>
-<summary><b>PHP</b></summary>
-
-```php
-<?php
-$url = "https://example.com/file.zip";
-exec("relay -q -d downloads " . escapeshellarg($url) . " 2>&1", $output, $code);
-echo $code === 0 ? "Saved\n" : implode("\n", $output) . "\n";
-```
-
-</details>
-
-<details>
-<summary><b>Ruby</b></summary>
-
-```ruby
-require "open3"
-
-output, status = Open3.capture2e(
-  "relay", "-q", "-d", "downloads", "https://example.com/file.zip"
-)
-puts status.success? ? "Saved" : output
-```
-
-</details>
-
-To add downloads to the Relay desktop app's list and follow them from there, use its
-[local API](docs/local-api.md).
 
 ## The crates
 
