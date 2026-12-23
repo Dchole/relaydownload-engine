@@ -1,0 +1,107 @@
+# How it works
+
+What the engine does between a link and a finished file. For using it, see the
+[README](../README.md).
+
+- [Before the download](#before-the-download)
+- [Connections](#connections)
+- [Mirrors](#mirrors)
+- [Checksums](#checksums)
+- [Pausing and resuming](#pausing-and-resuming)
+- [When the network fails](#when-the-network-fails)
+- [When a link expires](#when-a-link-expires)
+- [Security](#security)
+
+## Before the download
+
+The engine asks for the first byte of the file. The answer gives the file's size and name, and
+shows whether the server can send parts of it. A name is made safe for Windows, macOS and Linux
+before it's used.
+
+If the server can't send parts, the file comes over one connection, and a paused download starts
+over.
+
+## Connections
+
+The file is split into parts, one for each connection. Each connection writes straight into its
+place in the `.part` file. When one finishes, it takes over some of the part that would finish
+last, divided by how fast the two are, so the end isn't held up by one slow connection.
+
+Each server starts with 16 connections, and the number is tuned while downloading:
+
+- It doubles while that makes the download at least 15% faster.
+- It drops when fewer connections are just as fast.
+- It's tried upwards again every 10 seconds.
+
+Some servers limit connections or requests:
+
+- **HTTP 429** ("too many requests"): new requests are spaced out, from a quarter of a second to
+  two seconds apart. The gap closes again as requests get through.
+- **HTTP 429 or 503, again and again:** the server gets no more connections than it has accepted
+  at once.
+
+By default a server gets at most 16 connections, and a download at most 32 in all.
+
+## Mirrors
+
+Sources of one file come from:
+
+- the links you give,
+- a Metalink file (versions 3 and 4),
+- the server itself, which can list mirrors, a Metalink and the file's hash in its answer
+  (`Link`, `Digest` and `Repr-Digest` headers).
+
+Each is checked before it's used. The first one that can send parts of the file is the reference.
+The others must have the same size, and the same bytes at the start, middle and end.
+
+During the download, a source is dropped when it fails three times in a row while others still
+work, or when three damaged pieces came from it. Its connections move to the others.
+
+## Checksums
+
+- **A hash of the whole file** is checked at the end.
+- **Hashes of its pieces**, from a Metalink, are checked as each piece arrives. A damaged piece is
+  fetched again on its own, from another source if there is one.
+- **Torrents** have a hash for every piece.
+
+## Pausing and resuming
+
+Two files are kept beside the download until it's finished:
+
+| File | What's in it |
+|---|---|
+| `name.part` | the data so far |
+| `name.dmstate` | which parts are done |
+
+On resuming, the file's size and version tag are compared with the server's. If they have changed,
+the download starts over.
+
+## When the network fails
+
+A connection that drops, times out or meets a busy server (HTTP 5xx, 408 or 429) tries again
+after 0.2, 2, 4 and 8 seconds, then every 10 seconds. One connection never fails the download: if
+the others still work, its part goes back to them.
+
+When nothing arrives at all, the download waits up to 5 minutes for the network
+(`Options::patience`), then fails. Errors that waiting can't fix, such as a missing file or a full
+disk, fail it at once.
+
+The download list (`relay-manager`) then tries again by itself, after 1, 5 and 15 minutes.
+
+## When a link expires
+
+Many links work only for a while. A link has expired when the server refuses it (HTTP 401, 403,
+404 or 410), or when it leads to another file or to a web page.
+
+The download list looks for a new link on the page the download came from. If the new link leads
+to the same file, the download goes on where it stopped. If there's none, it keeps its progress
+and waits for you to give it one (`Manager::use_new_link`).
+
+## Security
+
+- **HTTPS** uses [rustls](https://github.com/rustls/rustls), with post-quantum key exchange
+  (X25519MLKEM768) for servers that offer it. The `ring` build doesn't have that.
+- **Passwords and cookies** are left out of messages and logs. Each cookie is sent only to the
+  site it belongs to, also after a redirect.
+- **Names from outside** can't lead out of the download folder. A torrent with a file name that
+  tries to is refused.
