@@ -79,12 +79,39 @@ fn spawn_detached(command: &mut Command) -> io::Result<()> {
     const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
     const CREATE_BREAKAWAY_FROM_JOB: u32 = 0x0100_0000;
     let flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP;
+    keep_own_output();
     // Leave the browser's job, if it lets us; otherwise start inside it.
     command
         .creation_flags(flags | CREATE_BREAKAWAY_FROM_JOB)
         .spawn()
         .or_else(|_| command.creation_flags(flags).spawn())
         .map(drop)
+}
+
+/// Keep the handles of this program's input and output from being passed on.
+/// Windows gives a new program every handle marked for it, not only its own
+/// input and output, so the app would hold open the pipe this one writes
+/// into: whoever reads it (`relay add … | more`, or the browser) would wait
+/// until the app closes.
+#[cfg(windows)]
+fn keep_own_output() {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    const HANDLE_FLAG_INHERIT: u32 = 1;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetHandleInformation(handle: RawHandle, mask: u32, flags: u32) -> i32;
+    }
+    for handle in [
+        io::stdin().as_raw_handle(),
+        io::stdout().as_raw_handle(),
+        io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: the handles are this program's own and open; a missing one
+        // is null, which is refused.
+        unsafe {
+            SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0);
+        }
+    }
 }
 
 /// Let the app (process `pid`) come to the front, when this program, or
