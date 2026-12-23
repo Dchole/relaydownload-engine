@@ -107,7 +107,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 The list and its settings are saved in the data folder. Downloads that were running when the
 program closed go on the next time it opens. The methods return at once, so you can call them from
-a window's thread; the work runs on the Tokio runtime you give.
+a window's thread; the work runs on the Tokio runtime you give. `find_file` and `file_is_at` are the
+exceptions: they read the disk, which can take a few seconds.
 
 | To | Use |
 |---|---|
@@ -117,6 +118,8 @@ a window's thread; the work runs on the Tokio runtime you give.
 | change the settings | `settings`, `set_settings` |
 | use named queues | `add_queue`, `move_to_queue`, `start_queue`, `stop_queue` |
 | give an expired download a new link | `use_new_link` |
+| find a finished file that was moved or renamed | `find_file`, `file_is_at` |
+| move finished files | `move_file` |
 | find the files on a page or a site | `inspect`, `grab` |
 | keep passwords out of the settings file | `open_with_vault` |
 | fetch yt-dlp and Deno | `get_video_helpers` |

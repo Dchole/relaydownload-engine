@@ -3,7 +3,7 @@
 #![cfg(feature = "torrent")]
 
 use librqbit::{CreateTorrentOptions, ListenerOptions, Session, SessionOptions};
-use relay_manager::{AddRequest, Manager, Settings, Status};
+use relay_manager::{AddRequest, Manager, Settings, Status, Whereabouts};
 use std::net::Ipv4Addr;
 use std::time::Duration;
 use tokio::runtime::Handle;
@@ -254,4 +254,33 @@ async fn choosing_another_file_after_it_finished() {
         std::fs::read(folder.join("b.bin")).unwrap(),
         vec![2u8; 200_000]
     );
+
+    // Its folder is moved by the app, then renamed by the user.
+    let shelf = work.join("shelf");
+    m.move_file(id, shelf.clone()).await.unwrap();
+    assert!(!folder.exists());
+    assert_eq!(
+        m.job(id).unwrap().torrent.unwrap().folder,
+        shelf.join("album")
+    );
+    std::fs::rename(shelf.join("album"), shelf.join("songs")).unwrap();
+    let songs = shelf.join("songs");
+    assert_eq!(m.find_file(id), Whereabouts::Moved(songs.clone()));
+    let mut files = m.job(id).unwrap().files;
+    files.sort();
+    assert_eq!(files, [songs.join("a.bin"), songs.join("b.bin")]);
+
+    // Deleted and downloaded again: under the torrent's own name.
+    std::fs::remove_dir_all(&songs).unwrap();
+    assert_eq!(m.find_file(id), Whereabouts::Gone);
+    m.download_again(id);
+    let job = wait(Status::Completed).await;
+    assert_eq!(job.path, Some(shelf.join("album")));
+    let mut files = job.files.clone();
+    files.sort();
+    let album = shelf.join("album");
+    assert_eq!(files, [album.join("a.bin"), album.join("b.bin")]);
+    assert!(files.iter().all(|f| f.exists()));
+    m.remove(id, true);
+    assert!(!album.exists());
 }

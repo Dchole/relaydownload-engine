@@ -4,7 +4,9 @@
 mod common;
 
 use common::{serve, test_data, ServerOptions};
-use relay_manager::{AddRequest, Category, Job, JobId, Kind, Manager, Schedule, Settings, Status};
+use relay_manager::{
+    AddRequest, Category, Job, JobId, Kind, Manager, Schedule, Settings, Status, Whereabouts,
+};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -775,6 +777,107 @@ async fn a_deleted_file_can_be_downloaded_again() {
     let job = wait_for(&m, id, 30, completed).await;
     assert_eq!(job.path.as_ref(), Some(&path));
     assert_eq!(std::fs::read(&path).unwrap(), parts.concat());
+}
+
+/// The app notes what a finished file can be known by in the background.
+async fn marked(work: &Path) {
+    for _ in 0..200 {
+        let list = std::fs::read_to_string(work.join("data/downloads.json")).unwrap_or_default();
+        if list.contains("\"mark\"") {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the finished file was never marked");
+}
+
+#[tokio::test]
+async fn a_moved_file_is_followed() {
+    let work = temp_dir("follow");
+    let data = Arc::new(test_data(300_000, 6));
+    let server = serve(data.clone(), ServerOptions::default()).await;
+    let m = open(&work);
+    let id = add(&m, &server.url);
+    let path = wait_for(&m, id, 30, completed).await.path.unwrap();
+    marked(&work).await;
+    assert_eq!(m.find_file(id), Whereabouts::There(path.clone()));
+
+    // Renamed; then the app is closed and opened, and it's renamed again.
+    let renamed = path.with_file_name("my film.bin");
+    std::fs::rename(&path, &renamed).unwrap();
+    assert_eq!(m.find_file(id), Whereabouts::Moved(renamed.clone()));
+    let job = m.job(id).unwrap();
+    assert_eq!(job.name.as_deref(), Some("my film.bin"));
+    assert_eq!(job.path, Some(renamed.clone()));
+    m.shutdown(Duration::from_secs(5)).await;
+    drop(m);
+    let m = open(&work);
+    std::fs::rename(&renamed, &path).unwrap();
+    assert_eq!(m.find_file(id), Whereabouts::Moved(path.clone()));
+
+    // Saved by a program that writes a new file and swaps it in.
+    std::fs::write(path.with_extension("new"), "edited").unwrap();
+    std::fs::rename(path.with_extension("new"), &path).unwrap();
+    assert_eq!(m.find_file(id), Whereabouts::There(path.clone()));
+
+    // Gone, and shown by the user.
+    let elsewhere = work.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(m.find_file(id), Whereabouts::Gone);
+    std::fs::write(elsewhere.join("copy.bin"), "copy").unwrap();
+    m.file_is_at(id, &elsewhere.join("copy.bin"));
+    let there = Whereabouts::There(elsewhere.join("copy.bin"));
+    assert_eq!(m.find_file(id), there);
+    assert_eq!(m.job(id).unwrap().dir, elsewhere);
+}
+
+#[tokio::test]
+async fn a_finished_file_can_be_moved() {
+    let work = temp_dir("move");
+    let data = Arc::new(test_data(3_000_000, 7));
+    let server = serve(data.clone(), ServerOptions::default()).await;
+    let m = open(&work);
+    let id = add(&m, &server.url);
+    let path = wait_for(&m, id, 30, completed).await.path.unwrap();
+
+    // A file with its name is there already: that one stays.
+    let shelf = work.join("shelf");
+    std::fs::create_dir_all(&shelf).unwrap();
+    let name = path.file_name().unwrap();
+    std::fs::write(shelf.join(name), "mine").unwrap();
+    let moved = m.move_file(id, shelf.clone()).await.unwrap();
+    assert!(!moved.left_behind);
+    let job = m.job(id).unwrap();
+    let now = job.path.unwrap();
+    assert_eq!(now, shelf.join("file (2).bin"));
+    assert!(!path.exists());
+    assert_eq!(std::fs::read(&now).unwrap(), *data);
+    assert_eq!(std::fs::read(shelf.join(name)).unwrap(), b"mine");
+    assert_eq!(job.live.moving, None);
+
+    // To another drive, where there is one.
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let shm = Path::new("/dev/shm");
+        let other = |d: std::fs::Metadata| d.dev() != std::fs::metadata(&work).unwrap().dev();
+        if shm.metadata().is_ok_and(other) {
+            let drive = shm.join(format!("relay-move-{}", std::process::id()));
+            m.move_file(id, drive.clone()).await.unwrap();
+            assert!(!now.exists());
+            let there = m.job(id).unwrap().path.unwrap();
+            assert_eq!(there, drive.join("file (2).bin"));
+            assert_eq!(std::fs::read(&there).unwrap(), *data);
+            assert_eq!(std::fs::read_dir(&drive).unwrap().count(), 1);
+            m.move_file(id, shelf.clone()).await.unwrap();
+            std::fs::remove_dir(&drive).unwrap();
+        }
+    }
+
+    std::fs::remove_file(m.job(id).unwrap().path.unwrap()).unwrap();
+    let e = m.move_file(id, work.join("x")).await.unwrap_err();
+    assert_eq!(e, "it isn't there any more");
 }
 
 /// A vault in memory; `broken` refuses everything.

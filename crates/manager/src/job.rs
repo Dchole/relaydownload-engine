@@ -101,6 +101,10 @@ pub struct Job {
     /// writing to the same place.
     #[serde(default)]
     pub path: Option<PathBuf>,
+    /// To find `path` again after the user moved or renamed it, once
+    /// complete.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) mark: Option<crate::track::Mark>,
     /// A torrent's files that are being downloaded.
     #[serde(default)]
     pub files: Vec<PathBuf>,
@@ -162,6 +166,9 @@ pub struct Job {
 impl Job {
     /// 0.0 to 1.0, if the size is known.
     pub fn fraction(&self) -> Option<f64> {
+        if self.live.moving.is_some() {
+            return self.live.moving;
+        }
         match self.total {
             Some(t) if t > 0 => Some((self.downloaded as f64 / t as f64).min(1.0)),
             Some(_) if self.status == Status::Completed => Some(1.0),
@@ -202,6 +209,9 @@ pub struct Live {
     /// Remarks from planning: where mirrors and checksums came from, sources
     /// that were rejected.
     pub notes: Vec<String>,
+    /// Its finished files are being copied to another drive: how far, 0.0
+    /// to 1.0.
+    pub moving: Option<f64>,
     /// Nothing has arrived for a while and it keeps trying: the network
     /// error it is waiting out.
     pub waiting: Option<String>,

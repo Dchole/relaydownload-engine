@@ -17,10 +17,12 @@
 mod batch;
 mod job;
 mod meter;
+mod moving;
 mod schedule;
 mod settings;
 mod sort;
 mod store;
+mod track;
 mod vault;
 
 pub use batch::{expand_batch, MAX_BATCH};
@@ -346,6 +348,7 @@ impl Manager {
         manager.sync_queue_limits(&manager.settings());
         manager.spawn_saver();
         manager.schedule();
+        manager.mark_finished();
         Ok(manager)
     }
 
@@ -1111,6 +1114,7 @@ impl Manager {
                 dir,
                 sort,
                 category: None,
+                mark: None,
                 path: None,
                 files: Vec::new(),
                 torrent_files: req.torrent_files,
@@ -1195,9 +1199,11 @@ impl Manager {
                 .jobs
                 .iter_mut()
                 .find(|j| j.id == id && !j.removing && j.status == Status::Completed)
+                .filter(|j| j.live.moving.is_none())
             else {
                 return;
             };
+            j.mark = None;
             match j.kind {
                 Kind::Http => {
                     // Another file has its name by now: that one stays.
@@ -1222,6 +1228,225 @@ impl Manager {
         }
         self.notify();
         self.schedule();
+    }
+
+    /// Where a finished download's file (or a torrent's folder) is now. One
+    /// that was moved or renamed is followed, and the list updated. Can take
+    /// a few seconds: not for a thread that mustn't wait.
+    pub fn find_file(&self, id: JobId) -> Whereabouts {
+        let Some((path, mark)) = self.job(id).and_then(|j| Some((j.path?, j.mark))) else {
+            return Whereabouts::Gone;
+        };
+        let there = path.exists();
+        if there && mark.as_ref().is_none_or(|m| m.is_at(&path)) {
+            // Edited since: other programs' copies of it look like that now.
+            if mark.is_none_or(|m| !m.is_unchanged(&path)) {
+                self.mark(id);
+            }
+            return Whereabouts::There(path);
+        }
+        let folders: Vec<PathBuf> = {
+            let st = self.lock();
+            let mut dirs = vec![st.settings.download_dir.clone()];
+            dirs.extend(st.jobs.iter().map(|j| j.dir.clone()));
+            let mut seen = HashSet::new();
+            dirs.retain(|d| seen.insert(d.clone()));
+            dirs
+        };
+        let found = mark.and_then(|m| m.follow(&path, &folders));
+        if there {
+            // Another file with its name: ours was moved away and this one
+            // came later, or this is ours, saved anew by a program that
+            // writes a new file each time (and may keep the old one beside
+            // it).
+            return match found {
+                Some(p) if p.parent() != path.parent() && !track::in_trash(&p) => {
+                    self.file_is_at(id, &p);
+                    Whereabouts::Moved(p)
+                }
+                _ => {
+                    self.mark(id);
+                    Whereabouts::There(path)
+                }
+            };
+        }
+        match found {
+            Some(p) if track::in_trash(&p) => Whereabouts::InTrash,
+            Some(p) => {
+                self.file_is_at(id, &p);
+                Whereabouts::Moved(p)
+            }
+            None => Whereabouts::Gone,
+        }
+    }
+
+    /// A finished download's file is here now: the user showed where, or it
+    /// was followed. Reads the disk.
+    pub fn file_is_at(&self, id: JobId, path: &Path) {
+        self.edit(id, |j| relocate(j, path));
+        self.lock().dirty = true;
+        self.mark(id);
+    }
+
+    /// Note what a finished download's file can be known by later.
+    fn mark(&self, id: JobId) {
+        let Some(j) = self.job(id) else { return };
+        let Some(path) = j.path.filter(|_| j.status == Status::Completed) else {
+            return;
+        };
+        // Not a folder that other things are in too.
+        if path == j.dir || path == self.settings().download_dir {
+            return;
+        }
+        let mark = track::Mark::of(&path);
+        if mark.is_some() && mark != j.mark {
+            let mut st = self.lock();
+            if let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) {
+                if j.path.as_ref() == Some(&path) {
+                    j.mark = mark;
+                    st.dirty = true;
+                }
+            }
+        }
+    }
+
+    /// Mark the finished downloads that aren't yet, in the background.
+    fn mark_finished(&self) {
+        let ids: Vec<JobId> = self
+            .lock()
+            .jobs
+            .iter()
+            .filter(|j| j.status == Status::Completed && j.mark.is_none() && j.path.is_some())
+            .map(|j| j.id)
+            .collect();
+        if ids.is_empty() {
+            return;
+        }
+        let weak = Arc::downgrade(&self.inner);
+        self.inner.rt.spawn_blocking(move || {
+            for id in ids {
+                let Some(inner) = weak.upgrade() else { return };
+                Manager { inner }.mark(id);
+            }
+        });
+    }
+
+    /// Move a finished download's files to another folder. To another drive
+    /// they're copied, with how far in [`Live::moving`], and deleted only
+    /// once the copy is complete.
+    pub async fn move_file(&self, id: JobId, dir: PathBuf) -> Result<Moved, String> {
+        let m = self.clone();
+        self.inner
+            .rt
+            .spawn_blocking(move || m.move_file_now(id, &dir))
+            .await
+            .map_err(|e| format!("internal error: {e}"))?
+    }
+
+    fn move_file_now(&self, id: JobId, dir: &Path) -> Result<Moved, String> {
+        let from = match self.find_file(id) {
+            Whereabouts::There(p) | Whereabouts::Moved(p) => p,
+            Whereabouts::InTrash => return Err("it's been deleted".into()),
+            Whereabouts::Gone => return Err("it isn't there any more".into()),
+        };
+        let name = from
+            .file_name()
+            .ok_or("it has no name")?
+            .to_string_lossy()
+            .into_owned();
+        if from.parent() == Some(dir) {
+            return Ok(Moved { left_behind: false });
+        }
+        std::fs::create_dir_all(dir).map_err(|e| {
+            format!(
+                "can't create the folder {}: {}",
+                dir.display(),
+                io_in_words(&e)
+            )
+        })?;
+        // The real folders: one can have several names.
+        let inside = |a: &Path, b: &Path| match (a.canonicalize(), b.canonicalize()) {
+            (Ok(a), Ok(b)) => a.starts_with(b),
+            _ => a.starts_with(b),
+        };
+        if inside(dir, &from) {
+            return Err("a folder can't be moved into itself".into());
+        }
+        let (to, others) = {
+            let mut st = self.lock();
+            let taken: Vec<PathBuf> = st
+                .jobs
+                .iter()
+                .filter(|j| j.id != id)
+                .filter_map(|j| j.path.clone())
+                .collect();
+            let shared = from == st.settings.download_dir;
+            let j = st
+                .jobs
+                .iter_mut()
+                .find(|j| j.id == id && !j.removing)
+                .ok_or("it was removed from the list")?;
+            if j.status != Status::Completed || shared || from == j.dir {
+                return Err("only a finished download can be moved".into());
+            }
+            if j.live.moving.is_some() {
+                return Err("it's being moved already".into());
+            }
+            j.live.moving = Some(0.0);
+            // The sound of a video, when it's a file of its own.
+            let others = match j.kind {
+                Kind::Media => j.files.clone(),
+                _ => Vec::new(),
+            };
+            (unique_path(dir, &name, &taken), others)
+        };
+        self.notify();
+
+        // Stops when the app closes, or the download leaves the list.
+        let mut shown = Instant::now();
+        let mut progress = |done: u64, total: u64| {
+            let mut st = self.lock();
+            if st.stopping {
+                return false;
+            }
+            let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) else {
+                return false;
+            };
+            j.live.moving = Some(done as f64 / total.max(1) as f64);
+            drop(st);
+            if shown.elapsed() > Duration::from_millis(200) {
+                shown = Instant::now();
+                self.notify();
+            }
+            true
+        };
+        let mut result = moving::move_path(&from, &to, &mut progress);
+        if result.is_ok() {
+            self.edit(id, |j| relocate(j, &to));
+        }
+        for old in others.iter().filter(|o| o.exists()) {
+            let Some(name) = old.file_name().filter(|_| result.is_ok()) else {
+                break;
+            };
+            let new = unique_path(dir, &name.to_string_lossy(), &[]);
+            let gone = moving::move_path(old, &new, &mut progress);
+            if gone.is_ok() {
+                self.edit(id, |j| {
+                    for f in j.files.iter_mut().filter(|f| *f == old) {
+                        f.clone_from(&new);
+                    }
+                });
+            }
+            result = gone.map(|g| g && *result.as_ref().unwrap_or(&true));
+        }
+        self.edit(id, |j| j.live.moving = None);
+        self.lock().dirty = true;
+        self.mark(id);
+        result
+            .map(|all_gone| Moved {
+                left_behind: !all_gone,
+            })
+            .map_err(|e| io_in_words(&e))
     }
 
     /// Put downloads in a named queue (`None`: the main queue). Those
@@ -1362,7 +1587,8 @@ impl Manager {
     pub fn clear_completed(&self) {
         {
             let mut st = self.lock();
-            st.jobs.retain(|j| j.status != Status::Completed);
+            st.jobs
+                .retain(|j| j.status != Status::Completed || j.live.moving.is_some());
             st.dirty = true;
         }
         self.notify();
@@ -1381,6 +1607,9 @@ impl Manager {
                 .iter_mut()
                 .find(|j| j.id == id && !j.removing)
                 .ok_or("That download is gone.")?;
+            if j.live.moving.is_some() {
+                return Err("Its files are being moved. Try again once that's done.".into());
+            }
             let meta = j
                 .torrent
                 .as_ref()
@@ -1464,6 +1693,12 @@ impl Manager {
                 .collect()
         };
         let _ = tokio::time::timeout(wait, futures_join(tasks)).await;
+        // Copies to another drive stop, and clean up after themselves.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while self.lock().jobs.iter().any(|j| j.live.moving.is_some()) && Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         self.save_now();
     }
 
@@ -1768,6 +2003,7 @@ impl Manager {
         if let Some(job) = doomed {
             delete_files_of(&job);
         }
+        self.mark_finished();
         self.notify();
         self.schedule();
     }
@@ -1908,7 +2144,10 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// another download.
 fn unique_path(dir: &Path, name: &str, taken: &[PathBuf]) -> PathBuf {
     let free = |p: &Path| {
-        !p.exists() && !with_suffix(p, ".part").exists() && !taken.iter().any(|t| t == p)
+        !p.exists()
+            && !with_suffix(p, ".part").exists()
+            && !with_suffix(p, ".moving").exists()
+            && !taken.iter().any(|t| t == p)
     };
     let first = dir.join(name);
     if free(&first) {
@@ -1922,6 +2161,61 @@ fn unique_path(dir: &Path, name: &str, taken: &[PathBuf]) -> PathBuf {
         .map(|n| dir.join(format!("{stem} ({n}){ext}")))
         .find(|p| free(p))
         .expect("some name is free")
+}
+
+/// A finished download's file (or folder) is now `new`: so are the files in
+/// it.
+fn relocate(j: &mut Job, new: &Path) {
+    let Some(old) = j.path.replace(new.to_owned()) else {
+        return;
+    };
+    let moved = |p: &Path| match p.strip_prefix(&old) {
+        Ok(rest) if rest.as_os_str().is_empty() => Some(new.to_owned()),
+        Ok(rest) => Some(new.join(rest)),
+        Err(_) => None,
+    };
+    for f in &mut j.files {
+        if let Some(p) = moved(f) {
+            *f = p;
+        }
+    }
+    if let Some(dir) = new.parent() {
+        j.dir = dir.to_owned();
+    }
+    let name = new.file_name().map(|n| n.to_string_lossy().into_owned());
+    match &mut j.torrent {
+        Some(t) => match moved(&t.folder) {
+            Some(folder) => t.folder = folder,
+            // A single file, in the download folder itself.
+            None => {
+                t.folder.clone_from(&j.dir);
+                if let (Some(f), Some(name)) = (t.files.first_mut(), &name) {
+                    f.path = name.into();
+                }
+            }
+        },
+        None => j.name = name,
+    }
+}
+
+/// Where a finished download's file is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Whereabouts {
+    /// Where it was saved.
+    There(PathBuf),
+    /// The user moved or renamed it; the list has the new place.
+    Moved(PathBuf),
+    /// In the Recycle Bin (the Trash).
+    InTrash,
+    Gone,
+}
+
+/// The outcome of [`Manager::move_file`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Moved {
+    /// The files are in the new folder, but the old ones couldn't all be
+    /// deleted.
+    pub left_behind: bool,
 }
 
 fn delete_files_of(job: &Job) {
@@ -2636,14 +2930,28 @@ fn keep_torrent_meta(j: &mut Job, info: &TorrentInfo, progress: &[u64]) {
             created: info.created,
         });
     }
+    let mut elsewhere = false;
     if let Some(t) = &mut j.torrent {
+        // The user had renamed it, and it's downloading again under its own
+        // name.
+        elsewhere = t.folder != info.folder
+            || (info.files.len() == 1
+                && t.files
+                    .first()
+                    .is_some_and(|f| f.path != info.files[0].path));
+        if elsewhere {
+            t.folder.clone_from(&info.folder);
+            for (f, i) in t.files.iter_mut().zip(&info.files) {
+                f.path.clone_from(&i.path);
+            }
+        }
         for f in &mut t.files {
             if let Some(&b) = progress.get(f.index) {
                 f.done = b.min(f.size);
             }
         }
     }
-    if known && !j.files.is_empty() {
+    if known && !elsewhere && !j.files.is_empty() {
         // Only the progress moved (the file list is redone when the
         // choice changes): a torrent can have thousands of files.
         if let Some(t) = &j.torrent {

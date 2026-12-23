@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.23.1"
 chrono = { version = "0.4.46", default-features = false, features = ["clock"] }
 relay-engine = { version = "0.1.0", path = "../engine", default-features = false }
 percent-encoding = "2.3.2"
@@ -12,6 +13,12 @@ serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "time", "sync"] }
 tokio-util = "0.7.20"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Memory", "Win32_UI_Shell", "Win32_UI_Shell_Common"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+libc = "0.2.191"
 
 # Pick the TLS backend; see crates/engine/Cargo.toml.
 [features]
@@ -22,7 +29,6 @@ torrent = ["relay-engine/torrent"]
 
 [dev-dependencies]
 # For the engine's test server, which the tests share.
-base64 = "0.23.1"
 sha2 = "0.11.3"
 librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
 tokio = { version = "1.54.2", features = ["net", "io-util", "macros", "rt-multi-thread", "time"] }

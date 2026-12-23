@@ -2752,6 +2752,7 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "chrono",
+ "libc",
  "librqbit",
  "percent-encoding",
  "relay-engine",
@@ -2760,6 +2761,7 @@ dependencies = [
  "sha2",
  "tokio",
  "tokio-util",
+ "windows",
 ]
 
 [[package]]
