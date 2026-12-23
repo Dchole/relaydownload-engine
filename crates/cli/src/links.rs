@@ -134,8 +134,10 @@ pub fn on_several_hosts(links: &[String]) -> bool {
 /// What to call a link before its file's name is known: the last part of
 /// its path, else the server.
 pub fn label(link: &str) -> String {
-    let Ok(url) = Url::parse(link) else {
-        return link.to_owned();
+    // A file here (on Windows, C: would read as a link's scheme).
+    let Some(url) = Url::parse(link).ok().filter(|_| !Path::new(link).exists()) else {
+        let name = Path::new(link).file_name();
+        return name.map_or(link.into(), |n| n.to_string_lossy().into_owned());
     };
     if url.scheme() == "magnet" {
         let name = url.query_pairs().find(|(k, _)| k == "dn");
@@ -211,5 +213,6 @@ mod tests {
         assert_eq!(label("https://example.com/"), "example.com");
         assert_eq!(label("magnet:?xt=urn:btih:00&dn=My%20File"), "My File");
         assert_eq!(label("some.torrent"), "some.torrent");
+        assert_eq!(label("my/files/some.torrent"), "some.torrent");
     }
 }
