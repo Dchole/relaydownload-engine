@@ -9,8 +9,8 @@
 
 use crate::error::{Error, Result};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, AddTorrentResponse, ListOnlyResponse, ListenerOptions,
-    ManagedTorrent, Session, SessionOptions, TorrentStats, TorrentStatsState,
+    AddTorrent, AddTorrentOptions, AddTorrentResponse, ListOnlyResponse, ListenerMode,
+    ListenerOptions, ManagedTorrent, Session, SessionOptions, TorrentStats, TorrentStatsState,
 };
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
@@ -133,6 +133,8 @@ pub struct TorrentProgress {
     pub peers: u32,
     pub seeders: u32,
     pub known_peers: u32,
+    /// Web servers sending data now (web seeds, BEP 19).
+    pub web_seeds: u32,
     /// The torrent's files and where they go, once known.
     pub info: Option<Arc<TorrentInfo>>,
     /// Bytes on disk and checked for each file, by index (as in
@@ -238,6 +240,9 @@ fn any_address() -> IpAddr {
     }
 }
 
+/// Peers to be connected (or connecting) to at once.
+const DEFAULT_MAX_PEERS: usize = 200;
+
 fn torrent_error(e: impl std::fmt::Display) -> Error {
     Error::Torrent(format!("{e:#}"))
 }
@@ -245,24 +250,40 @@ fn torrent_error(e: impl std::fmt::Display) -> Error {
 async fn new_session(opts: &TorrentOptions, cancel: &CancellationToken) -> Result<Arc<Session>> {
     std::fs::create_dir_all(&opts.out_dir)?;
     let ip = opts.listen_ip.unwrap_or_else(any_address);
+    let proxy = socks_proxy(opts.proxy.as_deref());
+    // uTP reaches peers behind home routers, which can't take TCP connections.
+    // It can't go through a SOCKS proxy, and must not go around it.
+    let mode = match proxy {
+        None => ListenerMode::TcpAndUtp,
+        Some(_) => ListenerMode::TcpOnly,
+    };
     let session_opts = SessionOptions {
-        dht: opts.dht.then(Default::default),
+        dht: None,
+        shared_dht: match opts.dht {
+            true => shared_dht(opts.interface.as_deref(), ip.is_ipv4()).await,
+            false => {
+                stop_shared_dht().await;
+                None
+            }
+        },
+        web_seed_client: Some(web_seed_client(opts)?),
         disable_trackers: !opts.trackers,
         disable_local_service_discovery: !opts.local_discovery,
         bind_device_name: opts.interface.clone(),
         listen: Some(ListenerOptions {
+            mode,
             listen_addr: SocketAddr::new(ip, opts.listen_port.unwrap_or(0)),
             enable_upnp_port_forwarding: opts.upnp,
             ipv4_only: ip.is_ipv4(),
             ..Default::default()
         }),
         ipv4_only: ip.is_ipv4(),
-        peer_limit: opts.max_peers,
+        peer_limit: Some(opts.max_peers.unwrap_or(DEFAULT_MAX_PEERS)),
         ratelimits: librqbit::limits::LimitsConfig {
             download_bps: opts.download_limit.and_then(NonZeroU32::new),
             upload_bps: opts.upload_limit.and_then(NonZeroU32::new),
         },
-        connect: socks_proxy(opts.proxy.as_deref()).map(|url| librqbit::ConnectionOptions {
+        connect: proxy.map(|url| librqbit::ConnectionOptions {
             proxy_url: Some(url),
             ..Default::default()
         }),
@@ -283,6 +304,196 @@ fn socks_proxy(proxy: Option<&str>) -> Option<String> {
         return Some(format!("socks5://{}", &p["socks5h://".len()..]));
     }
     lower.starts_with("socks5://").then(|| p.to_owned())
+}
+
+/// The DHT node, shared by all torrents of this program: it takes a while to
+/// get to know the network, and there's one port for it.
+struct SharedDht {
+    dht: librqbit::dht::Dht,
+    stop: CancellationToken,
+    /// What it was made for: the network interface, IPv4 only, and the
+    /// runtime its tasks run on.
+    key: DhtKey,
+}
+
+type DhtKey = (Option<String>, bool, tokio::runtime::Id);
+
+static DHT: tokio::sync::Mutex<Option<SharedDht>> = tokio::sync::Mutex::const_new(None);
+
+/// The shared DHT node, started if needed. Without one torrents still work,
+/// through trackers and peers, so failing to start it is no error.
+async fn shared_dht(interface: Option<&str>, ipv4_only: bool) -> Option<librqbit::dht::Dht> {
+    use librqbit::dht::{DhtConfig, DhtState, PersistentDht};
+
+    let key: DhtKey = (
+        interface.map(str::to_owned),
+        ipv4_only,
+        tokio::runtime::Handle::current().id(),
+    );
+    let mut shared = DHT.lock().await;
+    if let Some(s) = shared.as_ref().filter(|s| s.key == key) {
+        return Some(s.dht.clone());
+    }
+    let device = match interface.map(librqbit::BindDevice::new_from_name) {
+        Some(Err(_)) => return None,
+        Some(Ok(d)) => Some(d),
+        None => None,
+    };
+    let stop = CancellationToken::new();
+    let saved = PersistentDht::create(
+        Default::default(),
+        None,
+        ipv4_only,
+        None,
+        Some(stop.clone()),
+        device.as_ref(),
+    );
+    let dht = match saved.await {
+        Ok(dht) => dht,
+        // Another program (relay's CLI beside the app) has its port, or the
+        // cache folder can't be written to.
+        Err(_) => DhtState::with_config(DhtConfig {
+            listen_addr: Some(librqbit::dht::dht_listen_addr(None, None, ipv4_only)),
+            cancellation_token: Some(stop.clone()),
+            bind_device: device.as_ref(),
+            ..Default::default()
+        })
+        .await
+        .ok()?,
+    };
+    if let Some(old) = shared.replace(SharedDht {
+        dht: dht.clone(),
+        stop,
+        key,
+    }) {
+        old.stop.cancel();
+    }
+    Some(dht)
+}
+
+/// DHT was turned off: leave its network.
+async fn stop_shared_dht() {
+    if let Some(old) = DHT.lock().await.take() {
+        old.stop.cancel();
+    }
+}
+
+/// The HTTP client for web seeds.
+fn web_seed_client(opts: &TorrentOptions) -> Result<reqwest::Client> {
+    let client = crate::client_builder_with(&crate::ClientOptions {
+        connect_timeout: Duration::from_secs(15),
+        proxy: opts.proxy.clone(),
+        ..Default::default()
+    })?
+    // A torrent comes from anyone: it must not reach into the local network
+    // through a redirect.
+    .redirect(reqwest::redirect::Policy::custom(|r| {
+        let from_outside = r.previous().last().is_some_and(|u| !is_local(u));
+        if from_outside && is_local(r.url()) {
+            r.error("redirect to a local address")
+        } else {
+            reqwest::redirect::Policy::default().redirect(r)
+        }
+    }));
+    #[cfg(not(windows))]
+    let client = match &opts.interface {
+        Some(i) => client.interface(i),
+        None => client,
+    };
+    Ok(client.build()?)
+}
+
+/// Is this an address on this computer or the local network?
+fn is_local(url: &reqwest::Url) -> bool {
+    let v4 =
+        |a: Ipv4Addr| a.is_loopback() || a.is_private() || a.is_link_local() || a.is_unspecified();
+    let Some(host) = url.host_str() else {
+        return true;
+    };
+    match host.trim_matches(['[', ']']).parse::<IpAddr>() {
+        Ok(IpAddr::V4(a)) => v4(a),
+        Ok(IpAddr::V6(a)) => {
+            a.is_loopback()
+                || a.is_unspecified()
+                || a.is_unique_local()
+                || a.is_unicast_link_local()
+                || a.to_ipv4_mapped().is_some_and(v4)
+        }
+        Err(_) => host == "localhost" || host.ends_with(".localhost"),
+    }
+}
+
+/// Web servers that have the torrent's files (BEP 19): `url-list` in the
+/// torrent, `ws=` in a magnet link.
+fn web_seeds_of(torrent: &[u8], source: &str) -> Vec<reqwest::Url> {
+    let mut out: Vec<reqwest::Url> = Vec::new();
+    for u in url_list(torrent)
+        .into_iter()
+        .chain(magnet_params(source, "ws"))
+    {
+        if let Ok(url) = reqwest::Url::parse(u.trim()) {
+            // A local one with a query could make some device here do things.
+            let harmless = !is_local(&url) || url.query().is_none();
+            if matches!(url.scheme(), "http" | "https") && harmless && !out.contains(&url) {
+                out.push(url);
+            }
+        }
+    }
+    out
+}
+
+/// `url-list` of a `.torrent` file: one address or a list of them.
+fn url_list(torrent: &[u8]) -> Vec<String> {
+    /// A string at the start of `b`, and the rest.
+    fn string(b: &[u8]) -> Option<(&[u8], &[u8])> {
+        let colon = b.iter().take(20).position(|&c| c == b':')?;
+        let len: usize = std::str::from_utf8(&b[..colon]).ok()?.parse().ok()?;
+        b[colon + 1..].split_at_checked(len)
+    }
+    /// What follows the value at the start of `b`.
+    fn skip(mut b: &[u8]) -> Option<&[u8]> {
+        let mut depth = 0;
+        loop {
+            b = match b.first()? {
+                b'i' => &b[b.iter().position(|&c| c == b'e')? + 1..],
+                b'l' | b'd' => {
+                    depth += 1;
+                    &b[1..]
+                }
+                b'e' => {
+                    depth -= 1;
+                    &b[1..]
+                }
+                _ => string(b)?.1,
+            };
+            if depth <= 0 {
+                return Some(b);
+            }
+        }
+    }
+    fn find(torrent: &[u8]) -> Option<Vec<String>> {
+        let mut b = torrent.strip_prefix(b"d")?;
+        while b.first()? != &b'e' {
+            let (key, value) = string(b)?;
+            if key != b"url-list" {
+                b = skip(value)?;
+                continue;
+            }
+            let text = |s: &[u8]| String::from_utf8(s.to_vec()).ok();
+            let Some(mut items) = value.strip_prefix(b"l") else {
+                return Some(text(string(value)?.0).into_iter().collect());
+            };
+            let mut out = Vec::new();
+            while items.first()? != &b'e' {
+                let (item, rest) = string(items)?;
+                out.extend(text(item));
+                items = rest;
+            }
+            return Some(out);
+        }
+        None
+    }
+    find(torrent).unwrap_or_default()
 }
 
 /// The source as librqbit takes it: magnet links and URLs as they are,
@@ -684,6 +895,7 @@ fn snapshot(info: &Arc<TorrentInfo>, s: &TorrentStats, peers: &PeerSpeeds) -> To
         known_peers: stats.map_or(0, |p| p.seen),
         file_progress: s.file_progress.clone(),
         peer_list: peers.list.clone(),
+        web_seeds: 0,
     }
 }
 
@@ -785,6 +997,7 @@ async fn run(
         only_files: only.clone(),
         output_folder,
         initial_peers: Some(peers),
+        web_seeds: web_seeds_of(&list.torrent_bytes, source),
         disable_trackers: !opts.trackers,
         ..Default::default()
     };
@@ -802,6 +1015,7 @@ async fn run(
     let mut publish = |s: &TorrentStats, seeding: bool| {
         speeds.update(&handle);
         let mut p = snapshot(&shared, s, &speeds);
+        p.web_seeds = handle.live().map_or(0, |l| l.active_web_seeds() as u32);
         if p.state == TorrentState::Seeding && !seeding {
             p.state = TorrentState::Downloading; // complete, not yet seeding
         }
@@ -929,6 +1143,43 @@ mod tests {
         assert_eq!(g.name.as_deref(), Some("Photos"));
         assert_eq!((g.size, g.files), (Some(8), Some(2)));
         assert!(torrent_glance(b"not a torrent").is_err());
+    }
+
+    #[test]
+    fn web_seeds_in_torrents_and_links() {
+        let urls = |t: &[u8], s: &str| -> Vec<String> {
+            web_seeds_of(t, s).iter().map(|u| u.to_string()).collect()
+        };
+        let one =
+            b"d8:announce3:abc4:infod6:lengthi3e4:listl1:ai5eee8:url-list18:http://a.org/x.isoe";
+        assert_eq!(urls(one, ""), ["http://a.org/x.iso"]);
+        let list =
+            b"d4:infod6:lengthi3ee8:url-listl13:https://a.org13:https://a.org12:ftp://b.org/ee";
+        assert_eq!(urls(list, ""), ["https://a.org/"]);
+        assert_eq!(
+            urls(b"de", "magnet:?xt=urn:btih:ab&ws=http%3A%2F%2Fc.org%2Fd%2F"),
+            ["http://c.org/d/"]
+        );
+        // Broken, or meant to poke at the local network.
+        for bad in [&b""[..], b"d8:url-list", b"d8:url-list99:x", b"d4:infod"] {
+            assert!(urls(bad, "").is_empty());
+        }
+        assert!(urls(b"de", "magnet:?ws=http%3A%2F%2F192.168.1.1%2Fset%3Fx%3D1").is_empty());
+    }
+
+    #[test]
+    fn local_addresses() {
+        for (url, local) in [
+            ("http://127.0.0.1:80/", true),
+            ("http://192.168.0.9/", true),
+            ("http://[::1]/", true),
+            ("http://[::ffff:10.0.0.1]/", true),
+            ("http://localhost/", true),
+            ("https://archive.org/", false),
+            ("http://8.8.8.8/", false),
+        ] {
+            assert_eq!(is_local(&url.parse().unwrap()), local, "{url}");
+        }
     }
 
     #[test]

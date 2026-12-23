@@ -195,6 +195,8 @@ pub struct Live {
     pub seeders: u32,
     /// Peers found so far, connected or not.
     pub known_peers: u32,
+    /// Web servers a torrent is downloading from now.
+    pub web_seeds: u32,
     /// A torrent's connected peers, fastest first.
     pub peer_list: Vec<Peer>,
     /// Remarks from planning: where mirrors and checksums came from, sources

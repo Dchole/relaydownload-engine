@@ -26,7 +26,8 @@ ubuntu.iso  █████████████░░░░░░░░░�
   it.
 - **Checksums:** checks files against SHA-256, SHA-1 or MD5, and fetches only the damaged pieces
   again when a Metalink gives their hashes.
-- **Torrents:** magnet links and `.torrent` files, with a choice of files, sharing and limits.
+- **Torrents:** magnet links and `.torrent` files, from other people and from web servers (web
+  seeds), with a choice of files, sharing and limits.
 - **Videos:** HLS and DASH streams, and sites such as YouTube through
   [yt-dlp](https://github.com/yt-dlp/yt-dlp), with a choice of quality and sound.
 - **Web pages:** finds the files on a page, or on a whole section of a site.
@@ -160,7 +161,7 @@ covers both, with torrents, videos and web pages.
 - **Torrents** show your IP address to other peers, and only a SOCKS5 proxy covers them. They keep
   sharing after the download until as much is uploaded as was downloaded, unless you add
   `--no-seed`.
-- **Not supported:** FTP, videos protected with DRM, and torrent web seeds.
+- **Not supported:** FTP, and videos protected with DRM.
 - **If the build fails on `aws-lc`**, the library used for HTTPS, build with `ring` instead. That
   build has no torrents:
 

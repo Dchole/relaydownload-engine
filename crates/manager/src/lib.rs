@@ -1670,6 +1670,7 @@ impl Manager {
                 j.live.peers = 0;
                 j.live.seeders = 0;
                 j.live.known_peers = 0;
+                j.live.web_seeds = 0;
                 j.live.peer_list.clear();
                 j.live.detail.clear();
                 j.live.waiting = None;
@@ -2694,6 +2695,7 @@ async fn run_torrent(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ende
             j.live.peers = p.peers;
             j.live.seeders = p.seeders;
             j.live.known_peers = p.known_peers;
+            j.live.web_seeds = p.web_seeds;
             j.live.peer_list = p.peer_list.iter().map(peer_of).collect();
             let (status, detail) = match p.state {
                 TorrentState::Metadata if magnet => (

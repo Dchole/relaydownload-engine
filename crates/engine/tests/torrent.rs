@@ -4,7 +4,7 @@
 
 mod common;
 
-use common::test_data;
+use common::{serve, test_data, ServerOptions};
 use librqbit::{CreateTorrentOptions, ListenerOptions, Session, SessionOptions};
 use relay_engine::{
     download_torrent, torrent_info, TorrentOptions, TorrentOutcome, TorrentProgress,
@@ -333,4 +333,146 @@ async fn refuses_file_names_unsafe_on_windows() {
         .await
         .unwrap_err();
     assert!(err.to_string().contains("unsafe file name"), "{err}");
+}
+
+/// `seeder`'s torrent with a web seed added.
+fn with_web_seed(seeder: &Seeder, url: &str, work: &Path) -> String {
+    let mut t = std::fs::read(&seeder.torrent_file).unwrap();
+    assert_eq!(t.pop(), Some(b'e'));
+    t.extend(format!("8:url-list{}:{url}e", url.len()).into_bytes());
+    let file = work.join("web.torrent");
+    std::fs::write(&file, t).unwrap();
+    file.to_str().unwrap().to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_from_a_web_seed_alone() {
+    let work = temp_dir("web");
+    let data = test_data((5 << 20) + 777, 41);
+    let src = work.join("source").join("web.bin");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    std::fs::write(&src, &data).unwrap();
+    let seeder = seed(&src, &work).await;
+    let server = serve(Arc::new(data.clone()), ServerOptions::default()).await;
+
+    let out = work.join("out");
+    let mut opts = leecher(out.clone(), &seeder);
+    opts.peers.clear();
+    let source = with_web_seed(&seeder, &server.url, &work);
+    let TorrentOutcome::Completed(s) = fetch(&source, &opts).await else {
+        panic!("not completed")
+    };
+    assert_eq!(std::fs::read(out.join("web.bin")).unwrap(), data);
+    assert_eq!(s.transferred, data.len() as u64);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_changed_file_on_a_web_seed_does_no_harm() {
+    let work = temp_dir("web-changed");
+    let data = test_data(2 << 20, 42);
+    let src = work.join("source").join("web.bin");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    std::fs::write(&src, &data).unwrap();
+    let seeder = seed(&src, &work).await;
+    let mut changed = data.clone();
+    changed[700_000] ^= 1;
+    let server = serve(Arc::new(changed), ServerOptions::default()).await;
+
+    // The piece that differs has to come from the peer.
+    let out = work.join("out");
+    let source = with_web_seed(&seeder, &server.url, &work);
+    let TorrentOutcome::Completed(_) = fetch(&source, &leecher(out.clone(), &seeder)).await else {
+        panic!("not completed")
+    };
+    assert_eq!(std::fs::read(out.join("web.bin")).unwrap(), data);
+}
+
+/// Seeds keep new peers waiting, in silence, and can stop serving in the
+/// middle of a piece. Neither is a reason to hang up, nor to download what
+/// has arrived again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn waits_for_a_seed_that_keeps_it_queued() {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let work = temp_dir("queued");
+    let data = Arc::new(test_data(256 * 1024, 43));
+    let src = work.join("source").join("queued.bin");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    std::fs::write(&src, data.as_slice()).unwrap();
+    let mut seeder = seed(&src, &work).await;
+
+    let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    seeder.addr = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let sent: Arc<Mutex<HashMap<(u32, u32), u32>>> = Default::default();
+    let (conns, log, content) = (connections.clone(), sent.clone(), data.clone());
+    let peer = tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            // Asking for the metadata isn't needed: there's a torrent file.
+            conns.fetch_add(1, Ordering::SeqCst);
+            let mut hello = [0u8; 68];
+            s.read_exact(&mut hello).await.unwrap();
+            hello[20..28].fill(0); // no extensions
+            hello[48..68].copy_from_slice(b"-XX0001-abcdefghijkl");
+            s.write_all(&hello).await.unwrap();
+            // It has all 4 pieces.
+            s.write_all(&[0, 0, 0, 2, 5, 0xf0]).await.unwrap();
+            tokio::time::sleep(Duration::from_secs(12)).await;
+            s.write_all(&[0, 0, 0, 1, 1]).await.unwrap(); // unchoke
+
+            let mut served = 0;
+            let mut len = [0u8; 4];
+            while s.read_exact(&mut len).await.is_ok() {
+                let mut msg = vec![0u8; u32::from_be_bytes(len) as usize];
+                s.read_exact(&mut msg).await.unwrap();
+                if msg.first() != Some(&6) {
+                    continue;
+                }
+                let field = |i: usize| u32::from_be_bytes(msg[i..i + 4].try_into().unwrap());
+                let (index, begin, size) = (field(1), field(5), field(9));
+                if served == 6 {
+                    // In the middle of the second piece: choke, forget the
+                    // other requests, and go on a little later.
+                    served += 1;
+                    s.write_all(&[0, 0, 0, 1, 0]).await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    let mut dropped = [0u8; 4096];
+                    let _ = s.try_read(&mut dropped);
+                    s.write_all(&[0, 0, 0, 1, 1]).await.unwrap();
+                    continue;
+                }
+                served += 1;
+                *log.lock().unwrap().entry((index, begin)).or_default() += 1;
+                let at = (index * 64 * 1024 + begin) as usize;
+                let mut reply = (9 + size).to_be_bytes().to_vec();
+                reply.push(7);
+                reply.extend(index.to_be_bytes());
+                reply.extend(begin.to_be_bytes());
+                reply.extend(&content[at..at + size as usize]);
+                s.write_all(&reply).await.unwrap();
+            }
+        }
+    });
+
+    let out = work.join("out");
+    let source = seeder.torrent_file.to_str().unwrap();
+    let started = std::time::Instant::now();
+    let TorrentOutcome::Completed(_) = fetch(source, &leecher(out.clone(), &seeder)).await else {
+        panic!("not completed")
+    };
+    peer.abort();
+    // Requests lost to the choke are only noticed after 30 s if it's ignored.
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(25), "took {took:?}");
+    assert_eq!(std::fs::read(out.join("queued.bin")).unwrap(), *data);
+    assert_eq!(connections.load(Ordering::SeqCst), 1, "hung up on the seed");
+    let sent = sent.lock().unwrap();
+    assert_eq!(sent.len(), 16);
+    assert!(sent.values().all(|&n| n == 1), "asked again: {sent:?}");
 }

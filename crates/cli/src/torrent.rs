@@ -186,7 +186,7 @@ mod download {
 
         fn show(&mut self, p: &TorrentProgress) {
             let name = p.name.as_deref().unwrap_or("torrent");
-            if !self.named && p.state != TorrentState::Metadata {
+            if !self.named && p.total > 0 {
                 self.named = true;
                 ui::note(format!(
                     "Downloading {} ({}) over BitTorrent",
@@ -208,6 +208,9 @@ mod download {
             let mut peers = count(p.peers, "peer", "peers");
             if p.seeders > 0 {
                 peers += &format!(" ({})", count(p.seeders, "seed", "seeds"));
+            }
+            if p.web_seeds > 0 {
+                peers += &format!(" + {}", count(p.web_seeds, "web server", "web servers"));
             }
             let frac = p.downloaded as f64 / p.total.max(1) as f64;
             let pct = ui::steady(format!("{:.0}%", (frac * 100.0).floor()), 4, true);

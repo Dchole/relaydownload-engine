@@ -87,6 +87,9 @@ enum SupportedTracker {
     Http(Url),
 }
 
+// How many peers to ask for. Left out, most trackers send 50.
+pub(crate) const NUM_WANT: i32 = 200;
+
 impl std::fmt::Debug for SupportedTracker {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -277,7 +280,7 @@ impl TrackerComms {
             no_peer_id: false,
             event,
             ip: None,
-            numwant: None,
+            numwant: Some(NUM_WANT as usize),
             key: Some(self.key),
             trackerid: None,
         };

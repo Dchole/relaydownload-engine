@@ -151,13 +151,17 @@ relay some.torrent --list-files
 relay some.torrent --files 1,3-5
 ```
 
+**Where it comes from:** other people (peers), found through trackers, the DHT and each other, and
+web servers the torrent names (web seeds). The Internet Archive's torrents, for example, often have
+no peers and come from its web servers. Those use any proxy you set.
+
 **Sharing:** after the download, a torrent is shared until as much is uploaded as was downloaded.
 `--no-seed` stops when it's done, `--seed-ratio 2` shares twice its size, and `--seed` shares until
 you press Ctrl+C.
 
 **Privacy:** other peers see your IP address. `--interface NAME` keeps a torrent on one network
 connection, such as a VPN's, on Linux and macOS: if the VPN goes down, the torrent stops. Torrents
-use a proxy only when it's SOCKS5. With any other, they connect directly.
+use a proxy for peers only when it's SOCKS5. With any other, they connect to peers directly.
 
 Ctrl+C pauses. The same command checks what's on disk and goes on.
 
@@ -253,7 +257,7 @@ $ relay resume --all
 | `--port N` | port for incoming connections (any free one) |
 | `--interface NAME` | use only this network interface |
 | `--peer IP:PORT` | connect to this peer (repeatable) |
-| `--max-peers N` | the most peers at once |
+| `--max-peers N` | the most peers at once (200) |
 | `--no-dht`, `--no-upnp` | don't look for peers in the DHT; don't ask the router to open the port |
 
 ### Fine tuning

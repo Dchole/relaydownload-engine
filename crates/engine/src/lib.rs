@@ -107,6 +107,10 @@ pub struct ClientOptions {
 
 /// An HTTP client with these options.
 pub fn build_client_with(opts: &ClientOptions) -> Result<reqwest::Client> {
+    Ok(client_builder_with(opts)?.build()?)
+}
+
+fn client_builder_with(opts: &ClientOptions) -> Result<reqwest::ClientBuilder> {
     let mut builder = match &opts.browser {
         Some(ctx) => browser::builder(opts.connect_timeout, ctx),
         None => client_builder(opts.connect_timeout).user_agent(USER_AGENT),
@@ -122,7 +126,7 @@ pub fn build_client_with(opts: &ClientOptions) -> Result<reqwest::Client> {
             url => builder.proxy(parse_proxy(url)?),
         };
     }
-    Ok(builder.build()?)
+    Ok(builder)
 }
 
 /// Check a proxy setting: `http://`, `https://`, `socks5://` or `socks5h://`.
