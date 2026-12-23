@@ -41,6 +41,14 @@ impl Look {
             unicode: unicode(),
         }
     }
+
+    /// For standard output, where lists go.
+    pub fn stdout() -> Look {
+        Look {
+            color: anstream::AutoStream::choice(&std::io::stdout()) != anstream::ColorChoice::Never,
+            unicode: unicode(),
+        }
+    }
 }
 
 /// Can the terminal show characters beyond ASCII? Windows consoles can; on

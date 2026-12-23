@@ -78,7 +78,7 @@ pub use torrent::{
     PeerInfo, TorrentFile, TorrentGlance, TorrentInfo, TorrentOptions, TorrentOutcome,
     TorrentProgress, TorrentState, TorrentSummary,
 };
-pub use verify::{Algorithm, Checksum, Checksums, Hasher, Pieces};
+pub use verify::{hash_range, Algorithm, Checksum, Checksums, Hasher, Pieces};
 
 use std::time::Duration;
 

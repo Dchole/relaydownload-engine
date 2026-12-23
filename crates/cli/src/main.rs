@@ -1,5 +1,8 @@
 //! `relay`: command-line front end for the download engine.
 
+mod app;
+mod batch;
+mod links;
 mod media;
 mod page;
 mod torrent;
@@ -8,224 +11,250 @@ mod ui;
 use clap::Parser;
 use relay_engine::{
     build_client_with, download, is_torrent, plan, with_credentials, BrowserContext, Checksum,
-    ClientOptions, Event, Options, Outcome, Progress, Request, SourceStatus, SpeedLimit,
+    ClientOptions, Error, Event, Options, Outcome, Progress, Request, SourceStatus, SpeedLimit,
+    Target,
 };
+use std::collections::HashSet;
+use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use ui::{paint, Part, BAD, BOLD, DIM};
 
-/// Download a file over many connections, from one server or several mirrors,
-/// or over BitTorrent.
-#[derive(Parser, Clone)]
+const VIDEO: &str = "Videos (streams, and sites through yt-dlp)";
+const PAGES: &str = "Web pages";
+const TORRENTS: &str = "BitTorrent";
+const RARE: &str = "Fine tuning";
+
+const EXAMPLES: &str = "\
+Examples:
+  relay https://example.com/file.zip             download a file
+  relay -d ~/Downloads LINK LINK LINK            several files, into a folder
+  relay -i links.txt                             every link in a text file
+  relay --quality 720p https://youtube.com/...   a video, up to 720p
+  relay file.torrent                             a torrent, or a magnet link
+  relay add LINK                                 in the Relay app instead";
+
+/// Download files, videos and torrents, fast
+#[derive(Parser)]
 #[command(
     name = "relay",
     version,
-    after_help = "Several URLs are mirrors of the same file. A .meta4 or .metalink path or URL \
-                  is read as a Metalink. A .m3u8 (HLS) or .mpd (DASH) link is a video stream. \
-                  A magnet link, a .torrent file or URL, or an info hash is downloaded over \
-                  BitTorrent. A web page's link, in a terminal, shows the files found on the \
-                  page to tick and download (--list-page and --pick do it without asking)."
+    args_conflicts_with_subcommands = true,
+    subcommand_help_heading = "The Relay app",
+    override_usage = "relay [OPTIONS] LINK...\n       relay add|list|pause|resume ...",
+    after_help = format!("{EXAMPLES}\n\nEvery option: relay --help"),
+    after_long_help = EXAMPLES
 )]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<app::Command>,
+    #[command(flatten)]
+    args: Args,
+}
+
+#[derive(clap::Args, Clone)]
 struct Args {
-    /// URLs of the file, a Metalink file or URL, or a torrent.
-    #[arg(required_unless_present = "metalink")]
-    urls: Vec<String>,
-    /// A Metalink file or URL listing mirrors and checksums.
-    #[arg(short, long, value_name = "FILE|URL")]
-    metalink: Option<String>,
-    /// Expected hash of the file, e.g. sha-256=9f86d08… (also sha-1, md5).
-    #[arg(long, value_name = "ALGO=HEX")]
-    checksum: Option<Checksum>,
-    /// Output file (default: the name from the Metalink or the server). For
-    /// a torrent, the folder to save into (default: the current one).
-    #[arg(short, long)]
+    /// Links to download: files, web pages, videos, magnet links, .torrent
+    /// or .meta4 files
+    #[arg(value_name = "LINK")]
+    links: Vec<String>,
+    /// Read links from a file, one on each line (-: standard input)
+    #[arg(short, long, value_name = "FILE")]
+    input_file: Option<PathBuf>,
+    /// Folder to save into [default: this one]
+    #[arg(short, long, value_name = "FOLDER", value_parser = links::folder)]
+    dir: Option<PathBuf>,
+    /// File name to save as [default: the server's]
+    #[arg(short, long, value_name = "NAME")]
     output: Option<PathBuf>,
-    /// Connections per server, or "auto" to tune them while downloading.
-    #[arg(short = 'c', long, default_value = "auto", value_parser = parse_connections, value_name = "N|auto")]
-    connections: Connections,
-    /// Most connections to one server when tuning automatically.
-    #[arg(long, default_value_t = 16, value_name = "N")]
-    max_per_server: usize,
-    /// Most connections in total, over all servers.
-    #[arg(long, default_value_t = 32, value_name = "N")]
-    max_connections: usize,
-    /// Don't use mirrors or Metalinks that the server advertises.
-    #[arg(long)]
-    no_discover: bool,
-    /// Seconds without data before a connection is retried.
-    #[arg(short, long, default_value_t = 30)]
-    timeout: u64,
-    /// Speed limit over all connections, e.g. 2M or 500K (bytes per second).
+    /// Another copy of the same file, to download from both (repeatable)
+    #[arg(long, value_name = "LINK")]
+    mirror: Vec<String>,
+    /// Speed limit, e.g. 2M or 500K (bytes per second)
     #[arg(long, value_parser = torrent::parse_rate, value_name = "RATE")]
     limit: Option<u32>,
-    /// Proxy: http://host:port, socks5://host:port (user:pass@ allowed), or
-    /// "direct" to ignore the system's proxy settings.
+    /// Login for a site that asks for one
+    #[arg(short, long, value_name = "NAME:PASSWORD")]
+    user: Option<String>,
+    /// Proxy, e.g. http://host:8080 or socks5://host:1080 (direct: none)
     #[arg(long, value_name = "URL")]
     proxy: Option<String>,
-    /// User name and password for sites that ask for one (HTTP Basic auth).
-    #[arg(short, long, value_name = "USER:PASSWORD")]
-    user: Option<String>,
-    /// No progress output.
+    /// Check the file against its hash, e.g. sha-256=9f86d08...
+    #[arg(long, value_name = "ALGO=HEX")]
+    checksum: Option<Checksum>,
+    /// Print errors only
     #[arg(short, long)]
     quiet: bool,
-    /// Also show connection-tuning decisions.
-    #[arg(short, long)]
-    verbose: bool,
-    /// When to use colours ("auto": in a terminal, unless NO_COLOR is set).
-    #[arg(long, value_name = "WHEN", default_value = "auto")]
-    color: clap::ColorChoice,
 
-    /// List a video stream's qualities and audio tracks, and exit.
-    #[arg(long, help_heading = "Video streams and sites (HLS, DASH, yt-dlp)")]
-    list_formats: bool,
-    /// Quality: best (the default), worst, or the best up to a height, e.g. 720p.
-    #[arg(
-        long,
-        value_name = "Q",
-        help_heading = "Video streams and sites (HLS, DASH, yt-dlp)"
-    )]
+    /// Quality: best, worst, or up to a height, e.g. 720p [default: best]
+    #[arg(long, value_name = "Q", help_heading = VIDEO)]
     quality: Option<relay_engine::Quality>,
-    /// Exactly this quality, by the id --list-formats shows (VIDEO+AUDIO for both).
-    #[arg(
-        long,
-        value_name = "ID",
-        help_heading = "Video streams and sites (HLS, DASH, yt-dlp)"
-    )]
+    /// Choose the quality and sound in a menu
+    #[arg(short, long, help_heading = VIDEO)]
+    ask: bool,
+    /// List the qualities and sound tracks
+    #[arg(long, help_heading = VIDEO)]
+    list_formats: bool,
+    /// Take exactly this one from --list-formats (VIDEO+AUDIO for both)
+    #[arg(long, value_name = "ID", help_heading = VIDEO, hide_short_help = true)]
     format: Option<String>,
-    /// Ask which quality and sound to download, in a menu (in a terminal;
-    /// without it the best is taken). On a page, asked for each video ticked.
-    #[arg(
-        short,
-        long,
-        help_heading = "Video streams and sites (HLS, DASH, yt-dlp)"
-    )]
-    interactive: bool,
-    /// Preferred audio language, e.g. en or de.
-    #[arg(
-        long,
-        value_name = "LANG",
-        help_heading = "Video streams and sites (HLS, DASH, yt-dlp)"
-    )]
+    /// Sound in this language, e.g. en or de
+    #[arg(long, value_name = "LANG", help_heading = VIDEO, hide_short_help = true)]
     audio_lang: Option<String>,
-    /// ffmpeg to join what can't be joined natively (default: found on PATH).
-    #[arg(
-        long,
-        value_name = "PATH",
-        help_heading = "Video streams and sites (HLS, DASH, yt-dlp)"
-    )]
+    /// Where ffmpeg is [default: found on the PATH]
+    #[arg(long, value_name = "PATH", help_heading = VIDEO, hide_short_help = true)]
     ffmpeg: Option<PathBuf>,
-    /// yt-dlp, for videos on sites' pages such as YouTube (default: found on PATH).
-    #[arg(
-        long,
-        value_name = "PATH",
-        help_heading = "Video streams and sites (HLS, DASH, yt-dlp)"
-    )]
+    /// Where yt-dlp is [default: found on the PATH]
+    #[arg(long, value_name = "PATH", help_heading = VIDEO, hide_short_help = true)]
     ytdlp: Option<PathBuf>,
 
-    /// List the files found on a web page (its videos, sound, documents,
-    /// archives, programs and pictures), and exit.
-    #[arg(long, help_heading = "Web pages")]
+    /// List the files on a page
+    #[arg(long, help_heading = PAGES)]
     list_page: bool,
-    /// Download these of a web page's files, without asking: numbers as
-    /// --list-page shows them (1,3,5-7), kinds (video, audio, document,
-    /// archive, program, image, stream), or all.
-    #[arg(long, value_name = "WHICH", value_parser = page::parse_pick, help_heading = "Web pages")]
+    /// Download these files of a page: 1,3,5-7, kinds (video, audio,
+    /// document, archive, program, image, stream), or all
+    #[arg(long, value_name = "WHICH", value_parser = page::parse_pick, help_heading = PAGES)]
     pick: Option<page::Pick>,
-    /// Don't look at a link to see whether it's a web page: download it as it is.
-    #[arg(long, help_heading = "Web pages", conflicts_with_all = ["list_page", "pick", "follow"])]
+    /// Save the page itself, without looking for files on it
+    #[arg(long, help_heading = PAGES, hide_short_help = true,
+          conflicts_with_all = ["list_page", "pick", "follow"])]
     no_page: bool,
-    /// Grab a site: also read the pages a web page links to, this many links
-    /// deep (0: just the page), and offer the files of them all. Keeps to
-    /// the page's folder of the site (see --whole-site) and to its
-    /// robots.txt, and leaves alone sign-out and delete links.
-    #[arg(long, value_name = "N", help_heading = "Web pages")]
+    /// Also look on the pages it links to, this many links deep
+    #[arg(long, value_name = "N", help_heading = PAGES)]
     follow: Option<u32>,
-    /// With --follow: go anywhere on the site, not only below the page's
-    /// folder.
-    #[arg(long, requires = "follow", help_heading = "Web pages")]
+    /// With --follow: the whole site, not only below the page's folder
+    #[arg(long, requires = "follow", help_heading = PAGES, hide_short_help = true)]
     whole_site: bool,
-    /// With --follow: take files with these endings too, whatever they are
-    /// (srt,txt,psd).
-    #[arg(
-        long,
-        value_name = "EXT,…",
-        value_delimiter = ',',
-        requires = "follow",
-        help_heading = "Web pages"
-    )]
+    /// With --follow: files with these endings too, e.g. srt,psd
+    #[arg(long, value_name = "EXT,...", value_delimiter = ',', requires = "follow",
+          help_heading = PAGES, hide_short_help = true)]
     ext: Vec<String>,
-    /// With --follow: leave out files smaller than this, e.g. 500K or 10M
-    /// (when their server says their size).
-    #[arg(long, value_name = "SIZE", value_parser = page::parse_size, requires = "follow", help_heading = "Web pages")]
+    /// With --follow: leave out files smaller than this, e.g. 500K
+    #[arg(long, value_name = "SIZE", value_parser = page::parse_size, requires = "follow",
+          help_heading = PAGES, hide_short_help = true)]
     min_size: Option<u64>,
-    /// With --follow: read at most this many pages (default 500).
-    #[arg(
-        long,
-        value_name = "N",
-        requires = "follow",
-        help_heading = "Web pages"
-    )]
+    /// With --follow: read at most this many pages [default: 500]
+    #[arg(long, value_name = "N", requires = "follow", help_heading = PAGES,
+          hide_short_help = true)]
     max_pages: Option<usize>,
-    /// With --follow: read the pages the site's robots.txt asks programs
-    /// not to.
-    #[arg(long, requires = "follow", help_heading = "Web pages")]
+    /// With --follow: also read pages the site's robots.txt closes to
+    /// programs
+    #[arg(long, requires = "follow", help_heading = PAGES, hide_short_help = true)]
     ignore_robots: bool,
 
-    /// List the torrent's files and exit.
-    #[arg(long, help_heading = "BitTorrent")]
+    /// List the torrent's files
+    #[arg(long, help_heading = TORRENTS)]
     list_files: bool,
-    /// Download only these files, numbered as --list-files shows them.
-    #[arg(long, value_parser = torrent::parse_files, value_name = "1,3,5-7", help_heading = "BitTorrent")]
+    /// Download only these files, by their --list-files numbers
+    #[arg(long, value_parser = torrent::parse_files, value_name = "1,3,5-7",
+          help_heading = TORRENTS)]
     files: Option<torrent::FileList>,
-    /// Keep uploading after the download until Ctrl+C, whatever the ratio.
-    #[arg(long, help_heading = "BitTorrent", conflicts_with_all = ["seed_ratio", "no_seed"])]
-    seed: bool,
-    /// After the download, keep uploading until this many times the size is
-    /// uploaded (default: 1, as much as was downloaded; 0 stops right away).
-    #[arg(
-        long,
-        value_name = "RATIO",
-        help_heading = "BitTorrent",
-        conflicts_with = "no_seed"
-    )]
-    seed_ratio: Option<f64>,
-    /// Stop when the download is done, without sharing it.
-    #[arg(long, help_heading = "BitTorrent")]
+    /// Stop when it's downloaded, without sharing it
+    #[arg(long, help_heading = TORRENTS)]
     no_seed: bool,
-    /// Port for incoming peer connections (default: any free port).
-    #[arg(long, help_heading = "BitTorrent")]
-    port: Option<u16>,
-    /// Only use this network interface, e.g. a VPN's (Linux, macOS).
-    #[arg(long, value_name = "NAME", help_heading = "BitTorrent")]
-    interface: Option<String>,
-    /// Connect to this peer directly (repeatable).
-    #[arg(long, value_name = "IP:PORT", help_heading = "BitTorrent")]
-    peer: Vec<SocketAddr>,
-    /// Most peers to connect to at once.
-    #[arg(long, value_name = "N", help_heading = "BitTorrent")]
-    max_peers: Option<usize>,
-    /// Download speed limit, e.g. 2M.
-    #[arg(long, value_parser = torrent::parse_rate, value_name = "RATE", help_heading = "BitTorrent")]
-    down_limit: Option<u32>,
-    /// Upload speed limit, e.g. 500K.
-    #[arg(long, value_parser = torrent::parse_rate, value_name = "RATE", help_heading = "BitTorrent")]
+    /// Share until this many times its size is uploaded [default: 1]
+    #[arg(long, value_name = "RATIO", help_heading = TORRENTS, conflicts_with = "no_seed",
+          hide_short_help = true)]
+    seed_ratio: Option<f64>,
+    /// Share until Ctrl+C
+    #[arg(long, help_heading = TORRENTS, conflicts_with_all = ["seed_ratio", "no_seed"],
+          hide_short_help = true)]
+    seed: bool,
+    /// Upload speed limit, e.g. 500K
+    #[arg(long, value_parser = torrent::parse_rate, value_name = "RATE",
+          help_heading = TORRENTS, hide_short_help = true)]
     up_limit: Option<u32>,
-    /// Don't find peers through the DHT.
-    #[arg(long, help_heading = "BitTorrent")]
+    /// Port for incoming connections [default: any free one]
+    #[arg(long, help_heading = TORRENTS, hide_short_help = true)]
+    port: Option<u16>,
+    /// Use only this network interface, e.g. a VPN's (Linux, macOS)
+    #[arg(long, value_name = "NAME", help_heading = TORRENTS, hide_short_help = true)]
+    interface: Option<String>,
+    /// Connect to this peer (repeatable)
+    #[arg(long, value_name = "IP:PORT", help_heading = TORRENTS, hide_short_help = true)]
+    peer: Vec<SocketAddr>,
+    /// Most peers at once
+    #[arg(long, value_name = "N", help_heading = TORRENTS, hide_short_help = true)]
+    max_peers: Option<usize>,
+    /// Don't look for peers in the DHT
+    #[arg(long, help_heading = TORRENTS, hide_short_help = true)]
     no_dht: bool,
-    /// Don't ask the router to forward the port (UPnP).
-    #[arg(long, help_heading = "BitTorrent")]
+    /// Don't ask the router to open the port (UPnP)
+    #[arg(long, help_heading = TORRENTS, hide_short_help = true)]
     no_upnp: bool,
 
-    /// The folder files are saved into when several are downloaded (from
-    /// a page, with -o naming a folder).
+    /// Connections to each server, or auto to find the best number
+    #[arg(short = 'c', long, default_value = "auto", value_parser = parse_connections,
+          value_name = "N|auto", help_heading = RARE, hide_short_help = true)]
+    connections: Connections,
+    /// With auto: most connections to one server
+    #[arg(long, default_value_t = 16, value_name = "N", help_heading = RARE,
+          hide_short_help = true)]
+    max_per_server: usize,
+    /// Most connections in all
+    #[arg(long, default_value_t = 32, value_name = "N", help_heading = RARE,
+          hide_short_help = true)]
+    max_connections: usize,
+    /// Seconds without data before a connection is tried again
+    #[arg(short, long, default_value_t = 30, value_name = "SECONDS", help_heading = RARE,
+          hide_short_help = true)]
+    timeout: u64,
+    /// Read mirrors and hashes from this Metalink, whatever its name
+    #[arg(short, long, value_name = "FILE|URL", conflicts_with_all = ["links", "input_file"],
+          help_heading = RARE, hide_short_help = true)]
+    metalink: Option<String>,
+    /// Don't use mirrors the server advertises
+    #[arg(long, help_heading = RARE, hide_short_help = true)]
+    no_discover: bool,
+    /// Also show how the number of connections is found
+    #[arg(short, long, help_heading = RARE, hide_short_help = true)]
+    verbose: bool,
+    /// Colours: auto, always or never
+    #[arg(long, value_name = "WHEN", default_value = "auto", hide_possible_values = true,
+          help_heading = RARE, hide_short_help = true)]
+    color: clap::ColorChoice,
+
+    /// One of several downloads, from links or from a page: files that are
+    /// here already aren't downloaded again.
     #[arg(skip)]
-    into: Option<PathBuf>,
+    several: bool,
+    /// What this run has saved, or tried to: another file of the same name
+    /// gets a name of its own.
+    #[arg(skip)]
+    taken: Arc<Mutex<Vec<PathBuf>>>,
+}
+
+impl Args {
+    /// The folder to save into, made if it isn't there.
+    fn folder(&self) -> anyhow::Result<PathBuf> {
+        let Some(dir) = &self.dir else {
+            return Ok(PathBuf::new());
+        };
+        make_folder(dir)?;
+        Ok(dir.clone())
+    }
+
+    /// Where to save when -o says so.
+    fn named(&self) -> anyhow::Result<Option<PathBuf>> {
+        let Some(name) = &self.output else {
+            return Ok(None);
+        };
+        let path = self.folder()?.join(name);
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            make_folder(parent)?;
+        }
+        Ok(Some(path))
+    }
+}
+
+fn make_folder(dir: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| anyhow::anyhow!("can't make the folder {}: {e}", dir.display()))
 }
 
 #[derive(Clone, Copy)]
@@ -246,93 +275,317 @@ fn parse_connections(s: &str) -> Result<Connections, String> {
 
 #[tokio::main]
 async fn main() -> ExitCode {
-    let args = Args::parse();
-    match args.color {
+    let cli = Cli::parse();
+    match cli.args.color {
         clap::ColorChoice::Auto => anstream::ColorChoice::Auto,
         clap::ColorChoice::Always => anstream::ColorChoice::Always,
         clap::ColorChoice::Never => anstream::ColorChoice::Never,
     }
     .write_global();
-    match run(args).await {
+    let proxy = cli.args.proxy.clone();
+    let result = match cli.command {
+        Some(command) => app::run(command).await,
+        None if cli.args.links.is_empty()
+            && cli.args.input_file.is_none()
+            && cli.args.metalink.is_none() =>
+        {
+            eprintln!("Give relay a link to download.\n\n{EXAMPLES}\n\nEvery option: relay --help");
+            return ExitCode::from(2);
+        }
+        None => run(cli.args).await,
+    };
+    match result {
         Ok(code) => code,
         Err(e) => {
             ui::clear_status();
-            anstream::eprintln!("{} {e:#}", paint(BAD, "error:"));
+            anstream::eprintln!("{} {}", paint(BAD, "error:"), error_text(&e));
+            if let Some(hint) = hint(&e, proxy.as_deref()) {
+                anstream::eprintln!("  {}", paint(DIM, hint));
+            }
             ExitCode::FAILURE
         }
     }
 }
 
-async fn run(args: Args) -> anyhow::Result<ExitCode> {
-    let torrents = args.urls.iter().filter(|u| is_torrent(u)).count();
-    if torrents > 0 {
-        if torrents != 1 || args.urls.len() != 1 || args.metalink.is_some() {
-            anyhow::bail!("give one torrent at a time, without other URLs or a Metalink");
-        }
-        if let Some(r) = args.seed_ratio {
-            if !(r >= 0.0 && r.is_finite()) {
-                anyhow::bail!("--seed-ratio must be a number, 0 or more");
-            }
-        }
-        return run_torrent(&args).await;
+/// What went wrong, in words.
+fn error_text(e: &anyhow::Error) -> String {
+    match e.downcast_ref::<Error>() {
+        Some(e) => e.in_words(None),
+        None => format!("{e:#}"),
     }
-    if args.list_files || args.files.is_some() {
+}
+
+/// What to try about an error, when there's something.
+fn hint(e: &anyhow::Error, proxy: Option<&str>) -> Option<String> {
+    let e = e.downcast_ref::<Error>()?;
+    let status = match e {
+        Error::LinkDead(code, _) => Some(*code),
+        _ => None,
+    };
+    Some(match status {
+        Some(401) => "Give your login with -u NAME:PASSWORD".into(),
+        Some(403) => "If it opens in your browser, copy a fresh link from there.".into(),
+        Some(_) => "Check the link, or copy it again from the page it was on.".into(),
+        None if e.no_connection() => match proxy {
+            Some("direct" | "none") | None => {
+                let set = ["HTTPS_PROXY", "https_proxy", "ALL_PROXY", "all_proxy"]
+                    .iter()
+                    .find(|v| std::env::var(v).is_ok_and(|v| !v.is_empty()))
+                    .filter(|_| proxy.is_none());
+                match set {
+                    Some(name) => format!(
+                        "Check the link and your internet connection. The proxy in {name} is \
+                         used; --proxy direct goes without it."
+                    ),
+                    None => "Check the link and your internet connection. If your network \
+                             needs a proxy: --proxy http://host:port"
+                        .into(),
+                }
+            }
+            Some(_) => "Check the --proxy address, the link and your internet connection.".into(),
+        },
+        None if matches!(e, Error::Unreachable(_)) => "Try again in a while.".into(),
+        None => return None,
+    })
+}
+
+/// Stopped with Ctrl+C: from the first call on, which then does no more
+/// than this.
+fn stop_token() -> CancellationToken {
+    static STOP: OnceLock<CancellationToken> = OnceLock::new();
+    STOP.get_or_init(|| {
+        let stop = CancellationToken::new();
+        let on_ctrl_c = stop.clone();
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                on_ctrl_c.cancel();
+            }
+        });
+        stop
+    })
+    .clone()
+}
+
+/// Wait for `work`, unless it's stopped with Ctrl+C (`None`).
+async fn unless_stopped<T>(work: impl Future<Output = T>) -> Option<T> {
+    let stop = stop_token();
+    tokio::select! {
+        done = work => Some(done),
+        () = stop.cancelled() => {
+            ui::clear_status();
+            None
+        }
+    }
+}
+
+async fn run(mut args: Args) -> anyhow::Result<ExitCode> {
+    let mut links = std::mem::take(&mut args.links);
+    if let Some(file) = &args.input_file {
+        links.extend(links::read_list(file)?);
+    }
+    let check = |l: &String| links::check(l).map_err(anyhow::Error::msg);
+    let mut links: Vec<String> = links.iter().map(check).collect::<Result<_, _>>()?;
+    args.mirror = args.mirror.iter().map(check).collect::<Result<_, _>>()?;
+    // The same link twice is one download.
+    let mut seen = HashSet::new();
+    links.retain(|l| seen.insert(l.clone()));
+    check_options(&args, &links)?;
+
+    if let Some(user) = &args.user {
+        let all: Vec<String> = links.iter().chain(&args.mirror).cloned().collect();
+        if links::on_several_hosts(&all) {
+            anyhow::bail!(
+                "-u would send your login to several sites; put it in that site's link instead: \
+                 https://name:password@example.com/file"
+            );
+        }
+        let (name, password) = user.split_once(':').unwrap_or((user, ""));
+        let (name, password) = (name.to_owned(), password.to_owned());
+        for l in links.iter_mut().chain(&mut args.mirror) {
+            *l = with_credentials(l, &name, &password);
+        }
+    }
+    let client = client_for(&args, None)?;
+    match links.as_slice() {
+        // From the Metalink given with -m.
+        [] => download_file(&args, &client, args.mirror.clone()).await,
+        [link] => download_link(&args, &client, link).await,
+        several => {
+            args.several = true;
+            let mut batch = batch::Batch::new(several.len(), args.quiet);
+            for link in several {
+                let name = links::label(link);
+                batch.start(&name);
+                let result = download_link(&args, &client, link).await;
+                if let Some(stopped) = batch.end(&name, result, args.proxy.as_deref()) {
+                    return Ok(stopped);
+                }
+            }
+            Ok(batch.finish())
+        }
+    }
+}
+
+/// Refuse options that don't go together with these links, before anything
+/// is downloaded.
+fn check_options(args: &Args, links: &[String]) -> anyhow::Result<()> {
+    if let Some(name) = &args.output {
+        let folder = args.dir.clone().unwrap_or_default().join(name);
+        let text = name.to_string_lossy();
+        if text.ends_with(['/', std::path::MAIN_SEPARATOR]) || folder.is_dir() {
+            anyhow::bail!(
+                "-o is the file's name, and {} is a folder: use -d for the folder",
+                name.display()
+            );
+        }
+        if args.dir.is_some() && name.is_absolute() {
+            anyhow::bail!("give -d the folder and -o just the file's name");
+        }
+        if links.iter().any(|l| is_torrent(l)) {
+            anyhow::bail!("a torrent names its own files: use -d for the folder to save them in");
+        }
+    }
+    if links.len() > 1 {
+        if args.output.is_some() {
+            anyhow::bail!(
+                "-o names one file, and there are {} links: use -d for the folder",
+                links.len()
+            );
+        }
+        if !args.mirror.is_empty() {
+            anyhow::bail!(
+                "--mirror is another copy of one file, and there are {} links",
+                links.len()
+            );
+        }
+        if args.checksum.is_some() {
+            anyhow::bail!(
+                "--checksum is for one file, and there are {} links",
+                links.len()
+            );
+        }
+        if args.seed {
+            anyhow::bail!("--seed shares until Ctrl+C: give that torrent on its own");
+        }
+    }
+    if !links.iter().any(|l| is_torrent(l)) && (args.list_files || args.files.is_some()) {
         anyhow::bail!("--list-files and --files are for torrents");
     }
-    let one = args.urls.len() == 1;
-    let stream = one && relay_engine::is_stream_url(&args.urls[0]);
-    // A video on a site's page: a site known for them, or asked for with
-    // the video options (unless the page's files are listed or picked, when
-    // --quality chooses among its videos' qualities).
-    let site = one
-        && !stream
-        && !(args.list_page || args.pick.is_some() || args.follow.is_some())
-        && (relay_engine::unsupported_site(&args.urls[0]).is_some()
-            || args.list_formats
-            || args.quality.is_some()
-            || args.format.is_some()
-            || args.audio_lang.is_some());
-    if !one && (args.list_formats || args.quality.is_some() || args.format.is_some()) {
-        anyhow::bail!("--list-formats, --quality and --format take one video link");
+    if let Some(r) = args.seed_ratio {
+        if !(r >= 0.0 && r.is_finite()) {
+            anyhow::bail!("--seed-ratio must be a number, 0 or more");
+        }
     }
-    if args.interactive && !ui::can_ask() {
+    if args.ask && !ui::can_ask() {
         anyhow::bail!(
-            "-i asks in a menu, so it needs a terminal; in a script choose with --quality or \
+            "--ask shows a menu, so it needs a terminal; in a script choose with --quality or \
              --format"
         );
-    }
-    let on_page = args.list_page || args.pick.is_some() || args.follow.is_some();
-    if on_page && (!one || args.metalink.is_some() || stream || site) {
-        anyhow::bail!("--list-page, --pick and --follow take one web page link");
     }
     if let Some(p) = &args.proxy {
         if p != "direct" && p != "none" {
             relay_engine::parse_proxy(p)?;
         }
     }
-    let client = client_for(&args, None)?;
-    let urls: Vec<String> = match &args.user {
-        Some(user) => {
-            let (name, password) = user.split_once(':').unwrap_or((user, ""));
-            args.urls
-                .iter()
-                .map(|u| with_credentials(u, name, password))
-                .collect()
-        }
-        None => args.urls.clone(),
-    };
-    if stream || site {
-        return media::run(&args, client, &urls[0], site).await;
+    Ok(())
+}
+
+/// Download what one link leads to: a torrent, a video, files on a page,
+/// or a file.
+async fn download_link(
+    args: &Args,
+    client: &relay_engine::reqwest::Client,
+    link: &str,
+) -> anyhow::Result<ExitCode> {
+    let on_page = args.list_page || args.pick.is_some() || args.follow.is_some();
+    let torrent = is_torrent(link);
+    let stream = relay_engine::is_stream_url(link);
+    // A video on a site's page: a site known for them, or asked for with
+    // the video options (unless the page's files are listed or picked, when
+    // --quality chooses among its videos' qualities).
+    let site = !torrent
+        && !stream
+        && !on_page
+        && (relay_engine::unsupported_site(link).is_some()
+            || args.list_formats
+            || args.quality.is_some()
+            || args.format.is_some()
+            || args.audio_lang.is_some());
+    if !args.mirror.is_empty() && (torrent || stream || site || on_page) {
+        anyhow::bail!("--mirror is for a file's link, not a torrent, a video or a page");
     }
-    if one
-        && args.metalink.is_none()
-        && (on_page || (!args.no_page && page::worth_a_look(&args, &urls[0])))
-    {
-        if let Some(code) = page::run(&args, &client, &urls[0]).await? {
+    if on_page && (torrent || stream) {
+        anyhow::bail!("--list-page, --pick and --follow take a web page's link");
+    }
+    if torrent {
+        return run_torrent(args, link).await;
+    }
+    if stream || site {
+        return media::run(args, client.clone(), link, site).await;
+    }
+    // One of several isn't asked about, so that the rest needn't wait for
+    // an answer.
+    let look =
+        !args.no_page && !args.several && args.mirror.is_empty() && page::worth_a_look(args, link);
+    if on_page || look {
+        if let Some(code) = page::run(args, client, link).await? {
             return Ok(code);
         }
     }
-    download_file(&args, &client, urls).await
+    let mut urls = vec![link.to_owned()];
+    urls.extend(args.mirror.iter().cloned());
+    download_file(args, client, urls).await
+}
+
+/// Where a file goes when -o doesn't say.
+enum Place {
+    At(PathBuf),
+    /// It's here already.
+    Here(PathBuf),
+}
+
+/// Find the place for the file `name` in `dir`: under its own name, or as
+/// "name (2)" when another file has it. A file of the same size (and hash,
+/// if it's known) is the same one.
+async fn place(args: &Args, dir: &Path, name: &str, target: &Target) -> anyhow::Result<Place> {
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let mut path = dir.join(name);
+    let mut n = 2;
+    loop {
+        let taken = args.taken.lock().unwrap().contains(&path);
+        if !taken {
+            let Ok(there) = std::fs::metadata(&path) else {
+                break;
+            };
+            if there.is_file()
+                && target.file.size == Some(there.len())
+                && matches(&path, there.len(), target.checksums.whole.as_ref()).await?
+            {
+                args.taken.lock().unwrap().push(path.clone());
+                return Ok(Place::Here(path));
+            }
+        }
+        path = dir.join(format!("{stem} ({n}){ext}"));
+        n += 1;
+    }
+    args.taken.lock().unwrap().push(path.clone());
+    Ok(Place::At(path))
+}
+
+/// Does the file have this hash? (Without one, yes.)
+async fn matches(path: &Path, size: u64, want: Option<&Checksum>) -> anyhow::Result<bool> {
+    let Some(want) = want.cloned() else {
+        return Ok(true);
+    };
+    let path = path.to_owned();
+    let hash = tokio::task::spawn_blocking(move || {
+        let file = std::fs::File::open(path)?;
+        relay_engine::hash_range(&file, want.algorithm, 0, size).map(|h| h == want.digest)
+    });
+    Ok(hash.await??)
 }
 
 /// The HTTP client for these options; `browser` carries a referrer.
@@ -356,22 +609,35 @@ async fn download_file(
 ) -> anyhow::Result<ExitCode> {
     let quiet = args.quiet;
     let timeout = Duration::from_secs(args.timeout);
-    let plan = plan(
-        client,
-        &Request {
-            urls,
-            metalink: args.metalink.clone(),
-            checksum: args.checksum.clone(),
-            discover: !args.no_discover,
-            timeout,
-        },
-    )
-    .await?;
+    let request = Request {
+        urls,
+        metalink: args.metalink.clone(),
+        checksum: args.checksum.clone(),
+        discover: !args.no_discover,
+        timeout,
+    };
+    let Some(plan) = unless_stopped(plan(client, &request)).await else {
+        return Ok(ExitCode::from(130));
+    };
+    let plan = plan?;
     let target = &plan.target;
-    let out = args.output.clone().unwrap_or_else(|| match &args.into {
-        Some(dir) => dir.join(&plan.name),
-        None => PathBuf::from(&plan.name),
-    });
+    let out = match args.named()? {
+        Some(out) => out,
+        None => match place(args, &args.folder()?, &plan.name, target).await? {
+            Place::At(path) => path,
+            Place::Here(path) => {
+                if !quiet {
+                    anstream::println!(
+                        "{} {} is here already ({}). To download it again, give a name with -o.",
+                        ui::ok_mark(),
+                        paint(BOLD, path.display()),
+                        ui::size(target.file.size.unwrap_or(0)),
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
+        },
+    };
     let name = out
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -420,7 +686,17 @@ async fn download_file(
         if !checks.is_empty() {
             ui::note(paint(DIM, format!("  Checksums: {}", checks.join(", "))));
         }
-        if !target.file.ranges {
+        let page = target
+            .file
+            .content_type
+            .as_deref()
+            .is_some_and(|t| t == "text/html" || t == "application/xhtml+xml");
+        if page && args.several {
+            ui::note(paint(
+                DIM,
+                "  That's a web page: give its link on its own to choose from the files on it",
+            ));
+        } else if !target.file.ranges {
             ui::warn(
                 "the server can't send parts of the file: one connection, and an \
                  interrupted download starts over",
@@ -483,14 +759,8 @@ async fn download_file(
         }
     });
 
-    let cancel = CancellationToken::new();
+    let cancel = stop_token();
     let (tx, rx) = watch::channel(Progress::default());
-    let on_ctrl_c = cancel.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            on_ctrl_c.cancel();
-        }
-    });
 
     let job = {
         let (client, target, out, cancel) =
@@ -662,12 +932,12 @@ fn host(url: &str) -> String {
 }
 
 #[cfg(feature = "torrent")]
-async fn run_torrent(args: &Args) -> anyhow::Result<ExitCode> {
-    torrent::run(args, &args.urls[0]).await
+async fn run_torrent(args: &Args, link: &str) -> anyhow::Result<ExitCode> {
+    torrent::run(args, link).await
 }
 
 #[cfg(not(feature = "torrent"))]
-async fn run_torrent(_: &Args) -> anyhow::Result<ExitCode> {
+async fn run_torrent(_: &Args, _: &str) -> anyhow::Result<ExitCode> {
     anyhow::bail!(
         "this build of relay has no BitTorrent support (it was built without the \
          `torrent` feature, e.g. with the ring TLS backend)"

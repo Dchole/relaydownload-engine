@@ -16,6 +16,10 @@
 //! ← {"ok":true,"id":4}
 //! ```
 
+mod launch;
+
+pub use launch::{allow_foreground, find_app, start_app};
+
 use interprocess::local_socket::tokio::{prelude::*, Stream};
 use interprocess::local_socket::{GenericFilePath, GenericNamespaced, ListenerOptions, Name};
 use serde::{Deserialize, Serialize};

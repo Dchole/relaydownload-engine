@@ -202,9 +202,9 @@ impl From<relay_engine::Error> for Ended {
         if e.is_link_dead() {
             Ended::Expired(dead_link(&e))
         } else if e.is_transient() {
-            Ended::Network(e.to_string())
+            Ended::Network(e.in_words(None))
         } else {
-            Ended::Failed(e.to_string())
+            Ended::Failed(e.in_words(None))
         }
     }
 }
@@ -495,10 +495,10 @@ impl Manager {
                 if page || self.ytdlp().is_some() {
                     self.site_info(url, browser).await
                 } else {
-                    Err(e.to_string())
+                    Err(e.in_words(None))
                 }
             }
-            Err(e) => Err(e.to_string()),
+            Err(e) => Err(e.in_words(None)),
         }
     }
 
@@ -594,7 +594,7 @@ impl Manager {
         let opts = self.ready_site_options(&self.settings(), browser).await?;
         self.site_info_with(url.trim(), &opts)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.in_words(None))
     }
 
     fn site_options(
@@ -652,7 +652,9 @@ impl Manager {
         let result = read
             .get_or_init(|| async {
                 let _turn = self.inner.site_readers.acquire().await;
-                self.read_site(url, opts).await.map_err(|e| e.to_string())
+                self.read_site(url, opts)
+                    .await
+                    .map_err(|e| e.in_words(None))
             })
             .await
             .clone();
@@ -744,7 +746,7 @@ impl Manager {
         };
         relay_engine::inspect(&client, &with_login(url.trim(), &settings.logins))
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.in_words(None))
     }
 
     /// Follow a site's links from `start` and list the files its pages offer,
@@ -786,7 +788,7 @@ impl Manager {
             }
             grabbed
         })
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.in_words(None))
     }
 
     /// What a link is, from its headers alone (nothing is downloaded).
@@ -798,7 +800,7 @@ impl Manager {
         };
         relay_engine::peek(&client, &with_login(url.trim(), &settings.logins))
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.in_words(None))
     }
 
     /// A small file, such as a thumbnail; refused when larger than `max`.
@@ -815,7 +817,7 @@ impl Manager {
         };
         relay_engine::fetch_small(&client, &with_login(url.trim(), &settings.logins), max)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.in_words(None))
     }
 
     /// Whether a link is a web page rather than a file (its headers only).
@@ -831,7 +833,7 @@ impl Manager {
         };
         relay_engine::is_web_page(&client, &with_login(url.trim(), &settings.logins))
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.in_words(None))
     }
 
     /// The HTTP client downloads use (with the proxy from the settings), for
@@ -1403,7 +1405,7 @@ impl Manager {
         opts.out_dir = dir.unwrap_or(settings.download_dir);
         relay_engine::torrent_info(source, &opts, cancel)
             .await
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.in_words(None))
     }
 
     /// Stop everything, keeping running downloads queued for the next start,
@@ -2723,7 +2725,7 @@ async fn run_torrent(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ende
             Ended::Completed
         }
         Ok(Ok(TorrentOutcome::Paused)) => Ended::Stopped,
-        Ok(Err(e)) => Ended::Failed(e.to_string()),
+        Ok(Err(e)) => Ended::Failed(e.in_words(None)),
         Err(e) => Ended::Failed(format!("internal error: {e}")),
     }
 }

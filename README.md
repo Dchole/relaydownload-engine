@@ -148,18 +148,30 @@ The `relay` program is then in `target/release/` (`relay.exe` on Windows):
 # connections tuned automatically (the default)
 target/release/relay https://example.com/file.iso
 
-# exactly 16 connections, chosen output name
-target/release/relay -c 16 -o file.iso https://example.com/file.iso
+# several files, one after another, into a folder
+target/release/relay -d ~/Downloads https://example.com/one.zip https://example.com/two.zip
 
-# several mirrors of the same file: pieces come from all of them at once
-target/release/relay https://a.example/file.iso https://b.example/file.iso
+# every link in a text file (one on each line; # starts a comment)
+target/release/relay -i links.txt
+
+# a name of your own
+target/release/relay -o my.iso https://example.com/file.iso
+
+# another copy of the same file: pieces come from both at once
+target/release/relay https://a.example/file.iso --mirror https://b.example/file.iso
 
 # a Metalink file or URL (recognised by .meta4 or .metalink; -m for other names)
 target/release/relay file.iso.meta4
 
 # check the whole file against a known hash
 target/release/relay --checksum sha-256=9f86d081884c7d65... https://example.com/file.iso
+
+# in the Relay app's list instead of the terminal
+target/release/relay add https://example.com/file.iso
 ```
+
+`relay` with nothing after it shows examples, `relay -h` the options used most, and
+`relay --help` all of them.
 
 What it looks like with two mirrors (the status line is redrawn in place):
 
@@ -238,22 +250,56 @@ tuning off and uses N connections per source.
 Press Ctrl+C to pause; run the same command again to resume. Progress is kept in
 `<file>.part` and `<file>.dmstate` until the download completes.
 
+A file that's here already isn't downloaded again (it has the same name and size, and the same
+hash when that's known), so a list of links can be run again to finish it. Another file with
+the same name is never written over: the new one is saved as `name (2)`. Only a name given with
+`-o` replaces a file.
+
+With several links, each is a file of its own. One that fails doesn't stop the rest, a web page
+is saved as it is instead of being asked about, and a torrent stops when it's downloaded
+(`--seed-ratio` shares it first).
+
 | Flag | Meaning |
 |---|---|
+| `-i FILE` | read links from a file, one on each line; `-` is standard input |
+| `-d FOLDER` | the folder to save into, made if it isn't there (default: the current one) |
+| `-o NAME` | the file's name (default: the one from the Metalink or the server, made safe for every OS); a path works too |
+| `--mirror LINK` | another copy of the same file (repeatable) |
+| `--limit RATE` | speed limit over all connections, torrents included, e.g. `2M` or `500K` bytes per second |
+| `-u NAME:PASSWORD` | login for a site that asks for one |
+| `--proxy URL` | `http://host:port`, `https://…` or `socks5://…` (with `user:password@` if needed); `direct` ignores the system's proxy |
+| `--checksum ALGO=HEX` | expected hash of the whole file: `sha-256`, `sha-1` or `md5` |
+| `-q` | print errors only |
 | `-c N\|auto` | connections per source, or `auto` to tune them (default `auto`; `-c 1` with one source = single stream) |
 | `--max-per-server N` | most connections to one source when tuning (default 16) |
 | `--max-connections N` | most connections in total (default 32) |
-| `-o PATH` | output file (default: the name from the Metalink or the server, made safe for every OS) |
-| `-m FILE\|URL` | a Metalink to read mirrors and checksums from |
-| `--checksum ALGO=HEX` | expected hash of the whole file: `sha-256`, `sha-1` or `md5` |
-| `--no-discover` | ignore mirrors and Metalinks the server advertises |
 | `-t SECONDS` | retry a connection that sends nothing for this long (default 30) |
-| `--limit RATE` | speed limit over all connections, e.g. `2M` or `500K` bytes per second |
-| `--proxy URL` | `http://host:port`, `https://…` or `socks5://…` (with `user:password@` if needed); `direct` ignores the system's proxy |
-| `-u USER:PASSWORD` | user name and password for a site that asks for them |
-| `-q` | no progress output |
+| `-m FILE\|URL` | a Metalink to read mirrors and checksums from, whatever its name |
+| `--no-discover` | ignore mirrors and Metalinks the server advertises |
 | `-v` | also show connection-tuning decisions |
 | `--color WHEN` | `auto` (the default), `always` or `never` |
+
+### The Relay app from the terminal
+
+`add`, `list`, `pause` and `resume` work on the download list of the Relay app, over its
+[local API](#the-local-api). `add` and `resume` start the app in the background if it isn't running.
+
+```text
+$ relay add https://example.com/file.iso --queue Tonight
+✓ Added to Tonight: file.iso  number 12
+$ relay list
+  12  downloading  45%    2.1 GiB   38.2 MiB/s  file.iso  (Tonight)
+  11  paused       12%  700.0 MiB               talk.mp4
+$ relay pause 12
+✓ Paused: file.iso
+$ relay resume --all
+```
+
+| Command | Meaning |
+|---|---|
+| `relay add LINK…` | add downloads, each link a file of its own. Takes `-d`, `-o`, `-i` and `--mirror` as above, `--quality` for a video, `--queue NAME`, `--paused`, and `--ask` to open the app's Add window instead |
+| `relay list` | the downloads that aren't finished and the last 10 that are; `--all` for every one, `--json` for scripts |
+| `relay pause NUMBER…`, `relay resume NUMBER…` | by the numbers `list` shows, or `--all` |
 
 ### Web pages
 
@@ -282,8 +328,8 @@ page's link is downloaded as it is (named `index.html`, or after its address wit
 # what's on the page, numbered, with each file's address
 target/release/relay --list-page https://example.com/downloads
 
-# these, by number, kind or all: into the folder -o names when there are several
-target/release/relay --pick 2,3 -o manuals https://example.com/downloads
+# these, by number, kind or all
+target/release/relay --pick 2,3 -d manuals https://example.com/downloads
 target/release/relay --pick video,image https://example.com/downloads
 ```
 
@@ -301,7 +347,7 @@ several versions is one line, with its versions offered best first:
   link to the full-size one (a `<picture>` too). Two of one size in different formats say
   which is which (`800 px wide · WEBP`, `800 px wide · JPG`).
 
-The best is downloaded unless `-i` asks which (or, for a video, `--quality 720p` takes the best
+The best is downloaded unless `--ask` asks which (or, for a video, `--quality 720p` takes the best
 up to that height). When the page has a player whose file its HTML doesn't give (one its
 scripts fill in, or an embedded one) and yt-dlp is installed, yt-dlp is asked for the page's
 video, which is offered first, with its qualities. Files a page's scripts load later aren't
@@ -332,13 +378,13 @@ is beside `relay` or on the `PATH`, and they are kept as two files if not. A sin
 stream is turned into an MP4 with ffmpeg when there is one, and kept as `.ts` otherwise.
 
 The best quality is downloaded, with the default sound (or the one `--audio-lang` names).
-`-i` asks instead, in a menu, with the best already chosen so Enter takes it: the quality
+`--ask` (`-a`) asks instead, in a menu, with the best already chosen so Enter takes it: the quality
 (with its size, or an estimate), then the sound when there are several languages. It works for
-videos on sites' pages too, and on a web page for each video ticked there. `-i` needs a
+videos on sites' pages too, and on a web page for each video ticked there. `--ask` needs a
 terminal; scripts choose with `--quality` or `--format`.
 
 ```text
-$ relay -i https://example.com/talk/master.m3u8
+$ relay --ask https://example.com/talk/master.m3u8
 ? Quality
 > 720p · 2.5 Mb/s         ~2.4 MiB
   360p · 800 kb/s       ~781.2 KiB
@@ -416,12 +462,12 @@ comes through on Windows too.
 ### BitTorrent
 
 A magnet link, a `.torrent` file or URL, or a bare 40-character info hash is downloaded over
-BitTorrent (through [librqbit](https://github.com/ikatson/rqbit)). `-o` is then the folder to
-save into; a torrent with several files gets a sub-folder named after it.
+BitTorrent (through [librqbit](https://github.com/ikatson/rqbit)). `-d` is the folder to save
+into; a torrent with several files gets a sub-folder named after it.
 
 ```bash
 target/release/relay "magnet:?xt=urn:btih:…"
-target/release/relay ubuntu.iso.torrent -o ~/Downloads
+target/release/relay ubuntu.iso.torrent -d ~/Downloads
 
 # list the files, then download only some of them
 target/release/relay some.torrent --list-files
@@ -452,7 +498,7 @@ stops instead of continuing over your normal connection.
 | `--seed` | keep uploading after the download until Ctrl+C, whatever the ratio |
 | `--seed-ratio R` | keep uploading until R times the size is uploaded (default 1; 0 stops at once) |
 | `--no-seed` | stop when the download is done |
-| `--down-limit RATE`, `--up-limit RATE` | speed limits, e.g. `2M`, `500K` (bytes per second) |
+| `--limit RATE`, `--up-limit RATE` | download and upload speed limits, e.g. `2M`, `500K` (bytes per second) |
 | `--port N` | port for incoming connections (default: any free port; forwarded with UPnP) |
 | `--interface NAME` | only use this network interface, e.g. a VPN's |
 | `--peer IP:PORT` | connect to this peer directly (repeatable) |
@@ -488,7 +534,7 @@ target/release/relay --follow 1 https://example.com/course/
 
 # every PDF and subtitle file of 1 MiB or more on the site, two links deep, without asking
 target/release/relay --follow 2 --whole-site --ext srt --min-size 1M --pick document,other \
-  -o course https://example.com/course/
+  -d course https://example.com/course/
 ```
 
 ```text

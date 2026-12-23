@@ -2,7 +2,7 @@
 //! pages through yt-dlp.
 
 use crate::ui::{self, paint, Part, BOLD, DIM};
-use crate::Args;
+use crate::{stop_token, unless_stopped, Args};
 use relay_engine::media::{
     find_ffmpeg, find_ytdlp, site_info, Joined, MediaStage, SiteOptions, Variant,
 };
@@ -11,12 +11,11 @@ use relay_engine::{
     download_media, media_info, sanitize_filename, stream_name, MediaChoice, MediaInfo,
     MediaOptions, MediaOutcome, MediaProgress, Quality, SpeedLimit,
 };
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
-use tokio_util::sync::CancellationToken;
 
 pub async fn run(args: &Args, client: Client, url: &str, site: bool) -> anyhow::Result<ExitCode> {
     run_with(args, client, url, site, None).await
@@ -67,13 +66,19 @@ pub async fn run_with(
             if !quiet {
                 ui::note(paint(DIM, "Asking yt-dlp what the page offers…"));
             }
-            site_video(args, ytdlp.clone(), url).await?
+            match unless_stopped(site_video(args, ytdlp.clone(), url)).await {
+                Some(info) => info?,
+                None => return Ok(ExitCode::from(130)),
+            }
         }
         (None, None) => {
             if !quiet {
                 ui::note(paint(DIM, "Reading the stream's playlist…"));
             }
-            media_info(&client, url).await?
+            match unless_stopped(media_info(&client, url)).await {
+                Some(info) => info?,
+                None => return Ok(ExitCode::from(130)),
+            }
         }
     };
     if args.list_formats {
@@ -83,7 +88,7 @@ pub async fn run_with(
     if info.protected {
         anyhow::bail!("this video is protected with DRM and can't be downloaded");
     }
-    let choice = if args.interactive && args.format.is_none() {
+    let choice = if args.ask && args.format.is_none() {
         match ask(&info, args).await? {
             Some(choice) => choice,
             None => {
@@ -94,17 +99,33 @@ pub async fn run_with(
     } else {
         pick(&info, args)?
     };
-    let name = args.output.clone().unwrap_or_else(|| {
-        let name = info
-            .title
-            .as_deref()
-            .and_then(sanitize_filename)
-            .unwrap_or_else(|| stream_name(url));
-        match &args.into {
-            Some(dir) => dir.join(name),
-            None => PathBuf::from(name),
+    let name = match args.named()? {
+        Some(name) => name,
+        None => args.folder()?.join(
+            info.title
+                .as_deref()
+                .and_then(sanitize_filename)
+                .unwrap_or_else(|| stream_name(url)),
+        ),
+    };
+    if args.several {
+        // An earlier run's video isn't downloaded again; this run's own is
+        // another video with the same title.
+        let mut taken = args.taken.lock().unwrap();
+        if !taken.contains(&name) {
+            taken.push(name.clone());
+            if let Some(there) = made_already(&name) {
+                if !quiet {
+                    anstream::println!(
+                        "{} {} is here already",
+                        ui::ok_mark(),
+                        paint(BOLD, there.display())
+                    );
+                }
+                return Ok(ExitCode::SUCCESS);
+            }
         }
-    });
+    }
     let shown = name
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -159,13 +180,7 @@ pub async fn run_with(
         proxy,
         ..MediaOptions::default()
     };
-    let cancel = CancellationToken::new();
-    let on_ctrl_c = cancel.clone();
-    tokio::spawn(async move {
-        if tokio::signal::ctrl_c().await.is_ok() {
-            on_ctrl_c.cancel();
-        }
-    });
+    let cancel = stop_token();
     let (tx, rx) = watch::channel(MediaProgress::default());
     let job = {
         let (client, info, choice, name, cancel) = (
@@ -235,6 +250,20 @@ pub async fn run_with(
 }
 
 /// The quality and audio track the options ask for.
+/// The finished video of this name, whose ending depends on what it was
+/// made from.
+fn made_already(name: &Path) -> Option<PathBuf> {
+    ["mp4", "webm", "mkv", "ts", "m4a", "aac"]
+        .iter()
+        .map(|ext| {
+            let mut file = name.as_os_str().to_owned();
+            file.push(".");
+            file.push(ext);
+            PathBuf::from(file)
+        })
+        .find(|f| f.is_file())
+}
+
 fn pick(info: &MediaInfo, args: &Args) -> anyhow::Result<MediaChoice> {
     let mut choice = info.choose(
         args.quality.unwrap_or(Quality::Best),

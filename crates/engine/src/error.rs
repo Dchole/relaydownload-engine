@@ -30,6 +30,11 @@ pub enum Error {
     /// No source answered, because of the network or a failing server.
     #[error("{0}")]
     Unreachable(String),
+    /// No connection to a source could be made at all: its address isn't
+    /// found, nothing answers there, or the network is down (or wants a
+    /// proxy).
+    #[error("{0}")]
+    NoConnection(String),
     /// The link no longer leads to the file: the server refuses it or has
     /// nothing there (HTTP 401, 403, 404 or 410), as when a link that
     /// works for a while has expired.
@@ -62,7 +67,11 @@ impl Error {
             }
             Error::Io(e) => network_io(e),
             Error::Status(code) | Error::RangeIgnored(code) => status(*code),
-            Error::Busy(_) | Error::ClosedEarly | Error::Timeout | Error::Unreachable(_) => true,
+            Error::Busy(_)
+            | Error::ClosedEarly
+            | Error::Timeout
+            | Error::Unreachable(_)
+            | Error::NoConnection(_) => true,
             // The connection ended before the whole file arrived.
             Error::Incomplete { .. } => true,
             _ => false,
@@ -110,6 +119,111 @@ impl Error {
     }
 }
 
+impl Error {
+    /// The error in plain words, naming the server: "can't connect to
+    /// example.com". `url` is what was asked for, when the error doesn't
+    /// say it itself.
+    pub fn in_words(&self, url: Option<&str>) -> String {
+        let own = match self {
+            Error::Http(e) => e.url().cloned(),
+            _ => None,
+        };
+        let host = own
+            .or_else(|| reqwest::Url::parse(url?).ok())
+            .and_then(|u| {
+                let host = u.host_str()?;
+                Some(match u.port() {
+                    Some(port) => format!("{host}:{port}"),
+                    None => host.to_owned(),
+                })
+            });
+        // As the one who does something, and as where it's done.
+        let the_server = match &host {
+            Some(h) => format!("the server at {h}"),
+            None => "the server".into(),
+        };
+        let place = host.unwrap_or_else(|| "the server".into());
+        let status = match self {
+            Error::Http(e) => e.status().map(|s| s.as_u16()),
+            Error::Status(s) | Error::Busy(s) => Some(*s),
+            _ => None,
+        };
+        match (status, self) {
+            (Some(401), _) => {
+                format!(
+                    "{the_server} asks for a user name and password (HTTP 401)")
+            }
+            (Some(403), _) => format!(
+                "{the_server} refused access (HTTP 403); the link may need a sign-in, or may have expired"),
+            (Some(s @ (404 | 410)), _) => {
+                format!("{the_server} has no file at this link (HTTP {s})")
+            }
+            (Some(s @ (429 | 503)), _) => {
+                format!("{the_server} is too busy right now (HTTP {s})")
+            }
+            (Some(s @ 500..), _) => format!("{the_server} has a problem (HTTP {s})"),
+            (Some(s), _) => format!("{the_server} answered HTTP {s}"),
+            (None, Error::Http(e)) if e.is_timeout() => {
+                format!("{the_server} didn't answer in time")
+            }
+            (None, Error::Http(e)) if e.is_connect() => match why_no_connection(e) {
+                NoLink::Name => format!("can't find {place}"),
+                NoLink::Certificate => format!(
+                    "{the_server} has a security certificate that can't be trusted, so the connection \
+                     isn't safe"),
+                NoLink::Proxy => format!("the proxy couldn't connect to {place}"),
+                NoLink::Other => format!("can't connect to {place}"),
+            },
+            (None, Error::Http(e)) if e.is_builder() => "that isn't a web link".into(),
+            (None, Error::Http(e)) if e.is_redirect() => {
+                format!("{the_server} sends the link round in circles")
+            }
+            (None, Error::Http(_)) => format!("{the_server} broke off the connection"),
+            (None, Error::Timeout) => format!("{the_server} didn't answer in time"),
+            (None, other) => other.to_string(),
+        }
+    }
+
+    /// Was no connection made at all (rather than an answer refused)?
+    pub fn no_connection(&self) -> bool {
+        match self {
+            Error::NoConnection(_) | Error::Timeout => true,
+            Error::Http(e) => {
+                e.is_timeout()
+                    || (e.is_connect() && !matches!(why_no_connection(e), NoLink::Certificate))
+            }
+            _ => false,
+        }
+    }
+}
+
+enum NoLink {
+    Name,
+    Certificate,
+    Proxy,
+    Other,
+}
+
+/// Why a connection failed, which the HTTP client only says in the text of
+/// the errors underneath.
+fn why_no_connection(e: &reqwest::Error) -> NoLink {
+    let mut source = std::error::Error::source(e);
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if text.contains("dns error") || text.contains("failed to lookup address") {
+            return NoLink::Name;
+        }
+        if text.contains("certificate") {
+            return NoLink::Certificate;
+        }
+        if text.contains("tunnel") || text.contains("proxy") || text.contains("SOCKS") {
+            return NoLink::Proxy;
+        }
+        source = cause.source();
+    }
+    NoLink::Other
+}
+
 /// An I/O error from a connection rather than from the disk.
 fn network_io(e: &std::io::Error) -> bool {
     use std::io::ErrorKind::*;
@@ -126,4 +240,47 @@ fn network_io(e: &std::io::Error) -> bool {
             | NetworkUnreachable
             | HostUnreachable
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    async fn failure(url: &str) -> Error {
+        // Not through a proxy, which would answer for the server.
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        client.get(url).send().await.unwrap_err().into()
+    }
+
+    #[tokio::test]
+    async fn network_errors_name_the_server() {
+        let port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let e = failure(&format!("http://user:secret@127.0.0.1:{port}/a.bin")).await;
+        assert_eq!(
+            e.in_words(None),
+            format!("can't connect to 127.0.0.1:{port}")
+        );
+        assert!(e.no_connection());
+
+        let e = failure("http://no-such-host.invalid/a.bin").await;
+        assert_eq!(e.in_words(None), "can't find no-such-host.invalid");
+        assert!(e.no_connection());
+    }
+
+    #[test]
+    fn answers_name_the_server_when_its_known() {
+        let url = Some("https://example.com/a.bin?token=secret");
+        assert_eq!(
+            Error::Status(404).in_words(url),
+            "the server at example.com has no file at this link (HTTP 404)"
+        );
+        assert_eq!(
+            Error::Timeout.in_words(None),
+            "the server didn't answer in time"
+        );
+        assert!(!Error::Status(404).no_connection());
+    }
 }

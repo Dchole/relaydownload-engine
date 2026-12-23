@@ -8,7 +8,8 @@
 //! output are a terminal. A script, a pipe or `--quiet` never waits on a
 //! question; there a page's link is downloaded as it is, as before.
 
-use crate::ui::{self, paint, BAD, BOLD, DIM};
+use crate::batch::Batch;
+use crate::ui::{self, paint, BOLD, DIM};
 use crate::{client_for, download_file, media, Args};
 use relay_engine::grab::{Progress as GrabProgress, Rules, Scope};
 use relay_engine::reqwest::{Client, Url};
@@ -141,7 +142,7 @@ pub fn worth_a_look(args: &Args, url: &str) -> bool {
     someone_there(args) && may_be_page(url)
 }
 
-fn may_be_page(url: &str) -> bool {
+pub fn may_be_page(url: &str) -> bool {
     let Ok(url) = Url::parse(url) else {
         return false;
     };
@@ -632,7 +633,7 @@ fn print_list(looked: &Looked) {
             "{}",
             paint(
                 DIM,
-                "Pick with --pick, e.g. --pick 1,3-5, --pick video or --pick all; -i asks \
+                "Pick with --pick, e.g. --pick 1,3-5, --pick video or --pick all; --ask asks \
                  which quality or size"
             )
         );
@@ -752,7 +753,7 @@ async fn ask(looked: &Looked, with_page: bool) -> anyhow::Result<Option<Chosen>>
     }))
 }
 
-/// Which version of `f` to download: asked with -i, else for a video the
+/// Which version of `f` to download: asked with --ask, else for a video the
 /// best up to --quality, else the best. `None`: cancelled.
 async fn version_of(args: &Args, f: &Found) -> anyhow::Result<Option<String>> {
     if f.versions.len() < 2 {
@@ -767,7 +768,7 @@ async fn version_of(args: &Args, f: &Found) -> anyhow::Result<Option<String>> {
             .unwrap_or(f.versions.len() - 1),
         _ => 0,
     };
-    if !args.interactive {
+    if !args.ask {
         return Ok(Some(f.versions[usual].url.clone()));
     }
     let lines = f
@@ -805,13 +806,10 @@ async fn download(
     let mut each = args.clone();
     each.pick = None;
     if total > 1 {
-        // Several: -o names the folder they go into.
-        if let Some(dir) = args.output.clone() {
-            std::fs::create_dir_all(&dir)
-                .map_err(|e| anyhow::anyhow!("can't make the folder {}: {e}", dir.display()))?;
-            each.output = None;
-            each.into = Some(dir);
+        if args.output.is_some() {
+            anyhow::bail!("-o names one file, and there are {total}: use -d for the folder");
         }
+        each.several = true;
     }
     // A client for each page the files are on, sending it as the referrer.
     let mut clients: HashMap<String, Client> = HashMap::new();
@@ -830,17 +828,14 @@ async fn download(
         clients.insert(referrer.to_owned(), c.clone());
         Ok(c)
     };
-    let mut failed: Vec<String> = Vec::new();
-    let mut done = 0;
+    let mut batch = Batch::new(total, args.quiet);
     let jobs = files
         .iter()
         .map(|&i| Some(i))
         .chain(with_page.then_some(None));
-    for (n, job) in jobs.enumerate() {
+    for job in jobs {
         let name = job.map_or("the page itself", |i| page.found[i].name.as_str());
-        if total > 1 && !args.quiet {
-            ui::note(paint(DIM, format!("[{}/{total}] {name}", n + 1)));
-        }
+        batch.start(name);
         let result = match job {
             None => download_file(&each, client, vec![url.to_owned()]).await,
             Some(0) if looked.site.is_some() => {
@@ -855,7 +850,7 @@ async fn download(
                         let mut named = each.clone();
                         if named.output.is_none() {
                             let name = sanitize_filename(&f.name).unwrap_or_else(|| "video".into());
-                            named.output = Some(named.into.clone().unwrap_or_default().join(name));
+                            named.output = Some(name.into());
                         }
                         media::run(&named, from_page(i)?, &link, false).await
                     }
@@ -868,35 +863,11 @@ async fn download(
                 }
             }
         };
-        match result {
-            Ok(code) if code == ExitCode::SUCCESS => done += 1,
-            // Stopped with Ctrl+C or Esc: the rest wait too.
-            Ok(code) => return Ok(code),
-            Err(e) => {
-                ui::clear_status();
-                anstream::eprintln!("{} {name}: {e:#}", paint(BAD, "error:"));
-                failed.push(name.to_owned());
-            }
+        if let Some(stopped) = batch.end(name, result, args.proxy.as_deref()) {
+            return Ok(stopped);
         }
     }
-    if total > 1 && !args.quiet {
-        let line = if failed.is_empty() {
-            format!("{} Downloaded {done} of {}", ui::ok_mark(), count(total))
-        } else {
-            format!(
-                "{} Downloaded {done} of {}; failed: {}",
-                ui::fail_mark(),
-                count(total),
-                failed.join(", ")
-            )
-        };
-        anstream::println!("{line}");
-    }
-    Ok(if failed.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    })
+    Ok(batch.finish())
 }
 
 #[cfg(test)]

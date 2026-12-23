@@ -110,38 +110,22 @@ async fn select_probed(
         .position(|(_, i)| i.ranges && size_ok(i))
         .or_else(|| infos.iter().position(|(_, i)| size_ok(i)));
     let Some(r) = reference else {
-        if let Some(e) = first_error
-            .as_ref()
-            .filter(|e| infos.is_empty() && e.is_transient())
-        {
-            return Err(Error::Unreachable(if candidates.len() == 1 {
-                unreachable(e)
+        if let Some(e) = first_error.as_ref().filter(|_| infos.is_empty()) {
+            let words = e.in_words(Some(&candidates[0]));
+            let text = if candidates.len() == 1 {
+                words
             } else {
-                format!("no source could be reached; the first: {}", unreachable(e))
-            }));
-        }
-        if let Some(code) = first_error
-            .as_ref()
-            .filter(|_| infos.is_empty())
-            .and_then(status_of)
-            .filter(|&c| crate::error::dead_status(c))
-        {
-            let e = first_error.as_ref().unwrap();
-            return Err(Error::LinkDead(
-                code,
-                if candidates.len() == 1 {
-                    unreachable(e)
-                } else {
-                    format!("no source could be reached; the first: {}", unreachable(e))
-                },
-            ));
+                format!("no source could be reached; the first: {words}")
+            };
+            return Err(match status_of(e) {
+                Some(code) if crate::error::dead_status(code) => Error::LinkDead(code, text),
+                _ if e.no_connection() => Error::NoConnection(text),
+                _ if e.is_transient() => Error::Unreachable(text),
+                _ => Error::NoSources(text),
+            });
         }
         return Err(Error::NoSources(match (expected_size, infos.is_empty()) {
-            (_, true) => match first_error {
-                Some(e) if candidates.len() == 1 => unreachable(&e),
-                Some(e) => format!("no source could be reached; the first: {}", unreachable(&e)),
-                None => "no source could be reached".into(),
-            },
+            (_, true) => "no source could be reached".into(),
             (Some(size), false) => format!("no source serves a file of {size} bytes"),
             (None, false) => "no usable source".into(),
         }));
@@ -226,8 +210,6 @@ async fn select_probed(
     })
 }
 
-/// An error without the URL (already shown) and without nested detail.
-/// Why a source can't be used, for someone who isn't an HTTP expert.
 fn status_of(e: &Error) -> Option<u16> {
     match e {
         Error::Http(h) => h.status().map(|s| s.as_u16()),
@@ -236,21 +218,7 @@ fn status_of(e: &Error) -> Option<u16> {
     }
 }
 
-fn unreachable(e: &Error) -> String {
-    match status_of(e) {
-        Some(401) => "the site asks for a user name and password (HTTP 401)".into(),
-        Some(s @ 403) => format!(
-            "the server refused access (HTTP {s}); the link may need a sign-in, \
-             or may have expired"
-        ),
-        Some(404 | 410) => "the server has no file at this link (HTTP 404)".into(),
-        _ => match e {
-            Error::Http(_) => format!("the server couldn't be reached ({})", short_error(e)),
-            other => other.to_string(),
-        },
-    }
-}
-
+/// An error without the URL (already shown) and without nested detail.
 fn short_error(e: &Error) -> String {
     match e {
         Error::Http(h) if h.is_connect() => "can't connect".into(),

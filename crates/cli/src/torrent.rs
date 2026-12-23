@@ -6,7 +6,7 @@ pub use download::run;
 #[cfg(feature = "torrent")]
 mod download {
     use crate::ui::{self, paint, Part, BOLD, DIM};
-    use crate::Args;
+    use crate::{stop_token, Args};
     use relay_engine::{
         download_torrent, torrent_info, TorrentInfo, TorrentOptions, TorrentOutcome,
         TorrentProgress, TorrentState,
@@ -15,15 +15,15 @@ mod download {
     use std::process::ExitCode;
     use std::time::{Duration, Instant};
     use tokio::sync::watch;
-    use tokio_util::sync::CancellationToken;
 
     pub async fn run(args: &Args, source: &str) -> anyhow::Result<ExitCode> {
         let quiet = args.quiet;
         let mut opts = TorrentOptions {
-            out_dir: args.output.clone().unwrap_or_else(|| PathBuf::from(".")),
+            out_dir: args.dir.clone().unwrap_or_else(|| PathBuf::from(".")),
             // Share until as much is uploaded as was downloaded, as torrent
-            // clients do, unless told otherwise.
-            seed_ratio: if args.no_seed {
+            // clients do, unless told otherwise. One of several downloads
+            // makes way for the next.
+            seed_ratio: if args.no_seed || (args.several && args.seed_ratio.is_none()) {
                 None
             } else if args.seed {
                 Some(f64::INFINITY)
@@ -39,20 +39,13 @@ mod download {
             peers: args.peer.clone(),
             interface: args.interface.clone(),
             max_peers: args.max_peers,
-            download_limit: args.down_limit.or(args.limit),
+            download_limit: args.limit,
             proxy: args.proxy.clone(),
             upload_limit: args.up_limit,
             ..TorrentOptions::default()
         };
 
-        let cancel = CancellationToken::new();
-        let on_ctrl_c = cancel.clone();
-        tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                on_ctrl_c.cancel();
-            }
-        });
-
+        let cancel = stop_token();
         if args.list_files {
             if !quiet && !source.to_ascii_lowercase().ends_with(".torrent") {
                 ui::note("Getting the file list from peers…");
