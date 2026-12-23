@@ -35,8 +35,17 @@ ubuntu.iso  █████████████░░░░░░░░░�
 
 ## Install
 
-You need [Rust](https://rustup.rs) and a C compiler. On Windows, the Rust installer offers to set
-one up.
+Relay runs on Windows, macOS and Linux. On each you need [Rust](https://rustup.rs) and a C compiler:
+
+| System | Getting a C compiler |
+|---|---|
+| Windows | say yes when the Rust installer offers to install Visual Studio's build tools |
+| macOS | `xcode-select --install` |
+| Debian, Ubuntu | `sudo apt install build-essential` |
+| Fedora | `sudo dnf install gcc` |
+| Arch | `sudo pacman -S base-devel` |
+
+Then:
 
 ```bash
 cargo install --locked --git https://github.com/Dchole/relaydownload-engine relay-cli
