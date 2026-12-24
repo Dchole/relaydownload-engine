@@ -44,6 +44,10 @@ pub struct ServerOptions {
     pub digest: bool,
     /// Answer 503 while this many responses are already being sent.
     pub max_conns: Option<usize>,
+    /// The status that `max_conns` answers with, if not 503, and after how
+    /// many refusals nobody gets an answer any more (0: never).
+    pub refuse_with: Option<&'static str>,
+    pub block_after_refusals: usize,
     /// Answer 429 to this many requests after the probe, like a server that
     /// limits how fast requests may come.
     pub too_many_first: usize,
@@ -283,8 +287,13 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
         }
         if let Some(max) = opts.max_conns {
             if stats.sending.load(Ordering::SeqCst) >= max {
-                stats.refused.fetch_add(1, Ordering::SeqCst);
-                let busy = "HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\n\r\n";
+                let refused = stats.refused.fetch_add(1, Ordering::SeqCst) + 1;
+                if refused == opts.block_after_refusals {
+                    *stats.blocked_until.lock().unwrap() =
+                        Some(std::time::Instant::now() + Duration::from_secs(3600));
+                }
+                let status = opts.refuse_with.unwrap_or("503 Service Unavailable");
+                let busy = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
                 if sock.write_all(busy.as_bytes()).await.is_err() {
                     return;
                 }

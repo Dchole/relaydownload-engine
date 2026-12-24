@@ -387,3 +387,23 @@ async fn comes_back_with_fewer_connections_after_a_block() {
     assert_eq!(srv.stats.blocks.load(Ordering::SeqCst), 1);
     assert!(took < Duration::from_secs(30), "took {took:?}");
 }
+
+/// A server that takes 3 downloads at once, answers 429 to more, and stops
+/// answering altogether after a few of those: Relay stays under its limit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_strict_server_is_not_asked_again_and_again() {
+    let data = Arc::new(test_data(30 << 20, 34));
+    let opts = ServerOptions {
+        rate: Some(1 << 20),
+        max_conns: Some(3),
+        refuse_with: Some("429 Too Many Requests"),
+        block_after_refusals: 5,
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), opts).await;
+    let took = tuned("strict", &data, &srv.url, Duration::from_secs(5)).await;
+    let refused = srv.stats.refused.load(Ordering::SeqCst);
+    assert!((1..=3).contains(&refused), "{refused} refused");
+    // 10 seconds with 3 connections all the time.
+    assert!(took < Duration::from_secs(15), "took {took:?}");
+}

@@ -2,7 +2,7 @@
 //!
 //! - **ramp**: double the connections while each doubling adds at least 15%
 //!   speed; when one doesn't, go back to the last level that paid off.
-//! - **trim**: try 25% fewer; keep the cut while speed stays within 5%. Skipped
+//! - **trim**: try 25% fewer, down to 4; keep the cut while speed stays within 5%. Skipped
 //!   when the last doubling nearly doubled the speed: every connection is
 //!   pulling its weight, and a trial with fewer would only lose time.
 //! - **steady**: follow the speed; every 10 s try ~25% more and keep it if
@@ -21,6 +21,9 @@ const RAMP_GAIN: f64 = 0.15;
 const LINEAR_GAIN: f64 = 1.6;
 const TRIM_KEEP: f64 = 0.95;
 const PROBE_GAIN: f64 = 0.10;
+/// Trimming stops here: fewer save next to nothing, and a download on a single
+/// connection is at the mercy of that one.
+const TRIM_FLOOR: usize = 4;
 /// Seconds between steady-state probes for more speed.
 const REPROBE: f64 = 10.0;
 /// Stop deciding when the rest would take less than this many seconds:
@@ -177,7 +180,7 @@ impl Tuner {
                         }
                     }
                     if self.phase == Phase::Trim && new == cur {
-                        let smaller = (cur * 3 / 4).max(1);
+                        let smaller = (cur * 3 / 4).max(TRIM_FLOOR);
                         let use_all = self.at_server_limit && cur == cap;
                         if smaller < cur && !short && !use_all {
                             new = smaller;
@@ -267,11 +270,9 @@ mod tests {
     #[test]
     fn trims_connections_that_add_nothing() {
         // The server's total is fixed: one connection is as fast as many.
-        let seen = simulate(8, 32, 30.0, |_| 5e6);
-        assert!(
-            *seen.last().unwrap() <= 4,
-            "should shed idle connections: {seen:?}"
-        );
+        let seen = simulate(16, 32, 30.0, |_| 5e6);
+        assert!(seen.contains(&TRIM_FLOOR), "{seen:?}");
+        assert!(seen.iter().all(|&n| n >= TRIM_FLOOR), "{seen:?}");
     }
 
     #[test]

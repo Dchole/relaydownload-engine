@@ -43,7 +43,7 @@ cargo run --release -p relay-engine --example download -- https://example.com/fi
 
 | Field | Default | What it does |
 |---|---|---|
-| `connections` | 16 | connections each server starts with |
+| `connections` | 16 | connections each server gets first, opened 4, then 8, then 16 |
 | `auto_connections` | `true` | find the best number while downloading |
 | `max_per_source`, `max_connections` | 16, 32 | the most to one server, and in all |
 | `limit` | none | an `Arc<SpeedLimit>`; downloads that share one share its speed |

@@ -31,19 +31,20 @@ everything, so the end isn't held up by one slow connection.
 Connections use HTTP/1.1, also where a server offers HTTP/2. HTTP/2 would carry all parts over a
 single connection, and then a limit on that connection's speed would slow down the whole file.
 
-Each server starts with 16 connections: 8 at first, and the rest as soon as it answers. The number
-is then tuned while downloading:
+Each server starts with 4 connections, then gets 8 and 16 as soon as it has accepted the ones
+before. The number is then tuned while downloading:
 
 - It doubles while that makes the download at least 15% faster.
-- It drops when fewer connections are just as fast.
+- It drops when fewer connections are just as fast, but not below 4.
 - It's tried upwards again every 10 seconds.
 
 Some servers limit connections or requests:
 
-- **HTTP 429** ("too many requests"): new requests are spaced out, from a quarter of a second to
-  two seconds apart. The gap closes again as requests get through.
-- **HTTP 429 or 503, again and again:** the server gets no more connections than it has accepted
-  at once.
+- **HTTP 503** ("busy"): the server gets no more connections than it has accepted at once.
+- **HTTP 429** ("too many requests"): the same at first, and new requests are spaced out, from a
+  quarter of a second to two seconds apart. Three seconds later one more connection is tried. If
+  it's accepted, more follow. If it's refused, that number is the server's limit, and Relay doesn't
+  ask again.
 - **New connections aren't answered:** after three in a row, no more are opened for a while.
 - **The server goes silent altogether:** one connection keeps trying. When the server answers again,
   the number starts from one, and stays at half of what it was or less.

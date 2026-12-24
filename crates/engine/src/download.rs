@@ -38,9 +38,6 @@ const SOURCE_MAX_FAILURES: u32 = 3;
 /// Bytes a connection must deliver before being cut for the cut not to count
 /// as a failure.
 const USEFUL_BEFORE_CUT: u64 = 1024 * 1024;
-/// HTTP 429 replies in a row a connection takes as "slow down" before taking
-/// them as the server's connection limit.
-const RATE_LIMIT_TRIES: u32 = 3;
 /// Bounds of the gap between new requests to a server that answers 429
 /// ("too many requests"): many limit how often requests come, so retrying
 /// each on its own clock only keeps the server saying no.
@@ -54,10 +51,19 @@ const SOURCE_MAX_BAD_PIECES: f64 = 3.0;
 const TICK: Duration = Duration::from_millis(200);
 /// The same while a server's first connections are being answered.
 const OPENING_TICK: Duration = Duration::from_millis(40);
-/// Connections a server gets at first. The rest follow as soon as half of
-/// these are answered: a server that limits connections may block an address
-/// that opens many at once, and a program can't tell beforehand.
-const FIRST_WAVE: usize = 8;
+/// Connections a server gets at first. When all are accepted it gets twice as
+/// many, and so on: a server that limits connections may block an address
+/// after a few refusals, and a program can't tell its limit beforehand.
+const FIRST_WAVE: usize = 4;
+/// Seconds to wait for the last of a wave before opening the next.
+const WAVE_WAIT: f64 = 0.5;
+/// The most connections for a server that went silent on us.
+const WARY_MAX: usize = 8;
+/// Seconds after a refusal (HTTP 429) before one more connection is tried,
+/// to learn whether it was about their number or about how fast they came.
+const TRIAL_AFTER: f64 = 3.0;
+/// No such trial when the download needs only this many seconds more.
+const TRIAL_LEFT: f64 = 6.0;
 /// A connection silent for this long is replaced while others receive data
 /// ([`Options::read_timeout`] if that is less). Doubled with each try, for
 /// servers that really take that long.
@@ -332,6 +338,8 @@ struct Src {
     /// Only the first few connections are open; the rest wait for them to be
     /// answered.
     opening: bool,
+    /// When the last of them were opened.
+    wave_at: f64,
     /// It stopped answering altogether: a single connection keeps trying
     /// until more arrives.
     quiet: Option<Quiet>,
@@ -341,6 +349,14 @@ struct Src {
     unanswered: u32,
     /// Connection limit learned from 429/503 replies.
     ceiling: Option<usize>,
+    /// It is certain: one more connection by itself was refused too, or the
+    /// server says it is full (503).
+    ceiling_sure: bool,
+    /// Extra connections being tried above an uncertain limit (0: none), how
+    /// many to try next, and when.
+    trial: usize,
+    next_trial: usize,
+    trial_at: f64,
     /// Connections currently receiving data, and the most there have been.
     streaming: usize,
     max_streaming: usize,
@@ -385,9 +401,13 @@ impl Src {
         self.last_request = Some(self.last_request.map_or(now, |t| t.max(now)));
     }
 
-    /// A request was let through: the gap can shrink again.
+    /// A request was let through: the gap can shrink again, but not to
+    /// nothing while more connections are being tried after a refusal.
     fn accepted(&mut self) {
         self.request_gap /= 2;
+        if self.ceiling.is_some() && !self.ceiling_sure {
+            self.request_gap = self.request_gap.max(MIN_REQUEST_GAP);
+        }
         if self.request_gap < MIN_REQUEST_GAP / 4 {
             self.request_gap = Duration::ZERO;
         }
@@ -404,10 +424,15 @@ impl Src {
             peak: 0,
             requested: 0,
             opening: false,
+            wave_at: 0.0,
             quiet: None,
             wary: usize::MAX,
             unanswered: 0,
             ceiling: None,
+            ceiling_sure: false,
+            trial: 0,
+            next_trial: 1,
+            trial_at: 0.0,
             streaming: 0,
             max_streaming: 0,
             tuner: Tuner::new(0.0),
@@ -428,7 +453,7 @@ impl Src {
             downloaded: self.bytes,
             connections: self.workers,
             peak_connections: self.peak,
-            limit: self.ceiling,
+            limit: self.ceiling.filter(|_| self.ceiling_sure),
             bad_pieces: self.bad_pieces,
             dropped: self.dropped.clone(),
         }
@@ -509,7 +534,7 @@ impl Book {
         let rates: Vec<f64> = self.sources.iter().map(|s| s.conn_rate).collect();
         // Splitting a segment costs a request, which a server that says
         // they come too fast would rather not get.
-        let split = self.sources[src].request_gap.is_zero();
+        let split = self.sources[src].request_gap.is_zero() || self.sources[src].trial > 0;
         let rate = |i: usize| rates.get(i).copied().unwrap_or(0.0);
         let seg = self.schedule.claim_by(worker, src, rate, split, now)?;
         if self.schedule.get(seg).avoid.contains(&src) {
@@ -524,17 +549,24 @@ impl Book {
 
     /// Most connections source `i` may have right now.
     fn cap(&self, i: usize, opts: &Options) -> usize {
+        let cap = self.room(i, opts);
+        cap.min(self.sources[i].ceiling.unwrap_or(usize::MAX))
+            .max(1)
+    }
+
+    /// The same, leaving aside the limit it signalled.
+    fn room(&self, i: usize, opts: &Options) -> usize {
+        if !opts.auto_connections {
+            return self.sources[i].requested;
+        }
         let others: usize = (0..self.sources.len())
             .filter(|&j| j != i && self.alive(j))
             .map(|j| self.sources[j].want)
             .sum();
-        let mut cap = opts
-            .max_per_source
-            .min(opts.max_connections.saturating_sub(others));
-        if let Some(c) = self.sources[i].ceiling {
-            cap = cap.min(c);
-        }
-        cap.min(self.sources[i].wary).max(1)
+        opts.max_per_source
+            .min(opts.max_connections.saturating_sub(others))
+            .min(self.sources[i].wary)
+            .max(1)
     }
 
     fn fit_to_ceiling(&mut self, i: usize, opts: &Options) {
@@ -550,11 +582,15 @@ impl Book {
 
     /// A 429/503 reply from source `i`. Its limit is at least the number of
     /// connections it has served at once; a refusal below that is a busy
-    /// moment, not a limit. Returns whether this connection should stand down.
-    fn on_busy(&mut self, i: usize, opts: &Options) -> bool {
+    /// moment, not a limit. 429 may also be about how fast requests come, so
+    /// that limit is tried again later, carefully (`follow_answers`).
+    /// Returns whether this connection should stand down.
+    fn on_busy(&mut self, i: usize, code: u16, now: f64, opts: &Options) -> bool {
         let s = &mut self.sources[i];
         let limit = s.max_streaming.max(1);
-        if s.ceiling != Some(limit) {
+        let alone = s.trial == 1 && s.streaming >= limit;
+        if (code == 503 || alone) && !(s.ceiling_sure && s.ceiling == Some(limit)) {
+            s.ceiling_sure = true;
             emit(
                 opts,
                 Event::ConnectionLimit {
@@ -564,9 +600,39 @@ impl Book {
             );
         }
         s.ceiling = Some(limit);
+        s.opening = false;
+        s.trial = 0;
+        s.next_trial = 1;
+        s.trial_at = now + TRIAL_AFTER;
         self.fit_to_ceiling(i, opts);
         let s = &self.sources[i];
         s.workers > s.want
+    }
+
+    /// See whether source `i` takes more connections than it did when it
+    /// refused some: one more, then twice as many each time that works.
+    fn try_more(&mut self, i: usize, now: f64, left: f64, opts: &Options) {
+        let room = self.room(i, opts);
+        let s = &mut self.sources[i];
+        let Some(limit) = s.ceiling.filter(|_| !s.ceiling_sure) else {
+            return;
+        };
+        if s.trial > 0 {
+            if s.max_streaming < limit {
+                return; // not answered yet
+            }
+            s.next_trial = s.trial * 2;
+            s.trial = 0;
+            s.trial_at = now;
+        }
+        if limit >= room {
+            s.ceiling = None; // it was only about their pace
+            s.tuner = Tuner::new(now);
+        } else if now >= s.trial_at && s.streaming >= limit && left > TRIAL_LEFT {
+            s.trial = s.next_trial.min(room - limit);
+            s.ceiling = Some(limit + s.trial);
+            s.want = limit + s.trial;
+        }
     }
 
     /// Source `i` left a connection unanswered while others receive data.
@@ -601,8 +667,9 @@ impl Book {
     }
 
     /// Bring the wanted connections of source `i` up to date with how it
-    /// answers: the second wave, and the return after a silence.
-    fn follow_answers(&mut self, i: usize, now: f64, opts: &Options) {
+    /// answers: the next wave, more after a refusal, and the return after a
+    /// silence. `left` is how many seconds the download still needs.
+    fn follow_answers(&mut self, i: usize, now: f64, left: f64, opts: &Options) {
         let cap = self.cap(i, opts);
         let s = &mut self.sources[i];
         if let Some(q) = s.quiet.filter(|q| s.bytes > q.bytes) {
@@ -610,7 +677,7 @@ impl Book {
             if !q.outage && opts.auto_connections {
                 // It may have blocked us for opening too many. By now some
                 // have given up, so count from the most there were.
-                s.wary = (s.peak.min(s.wary) / 2).clamp(1, FIRST_WAVE);
+                s.wary = (s.peak.min(s.wary) / 2).clamp(1, WARY_MAX);
             }
             if opts.auto_connections {
                 s.tuner = Tuner::new(now); // find the right number afresh
@@ -619,14 +686,19 @@ impl Book {
             }
         }
         if s.opening {
-            if s.failures > 0 || s.unanswered > 0 || s.ceiling.is_some() || !s.request_gap.is_zero()
-            {
+            let answered = s.max_streaming >= s.want
+                || (s.max_streaming * 2 >= s.want && now >= s.wave_at + WAVE_WAIT);
+            if s.failures > 0 || s.unanswered > 0 || !s.request_gap.is_zero() {
                 s.opening = false; // let the tuner find out carefully
-            } else if s.max_streaming * 2 >= s.want {
-                s.opening = false;
-                s.want = s.want.max(s.requested.min(cap));
+            } else if answered {
+                s.want = (s.want * 2).min(s.requested).min(cap).max(s.want);
+                s.wave_at = now;
+                s.opening = s.want < s.requested.min(cap);
                 s.tuner = Tuner::new(now);
             }
+        }
+        if s.quiet.is_none() {
+            self.try_more(i, now, left, opts);
         }
     }
 }
@@ -960,7 +1032,7 @@ fn control(sh: &Arc<Shared>, workers: &mut JoinSet<()>, speed: f64) {
         if !b.alive(i) {
             continue;
         }
-        b.follow_answers(i, now, opts);
+        b.follow_answers(i, now, remaining as f64 / speed.max(1.0), opts);
         let s = &mut b.sources[i];
         let dt = now - s.rate_at;
         if dt >= 0.25 && s.streaming * 2 < s.want {
@@ -1234,14 +1306,13 @@ async fn fetch_with_retries(
         }
         attempt += 1;
         let busy = matches!(err, Error::Busy(_));
-        // 429 is usually about how fast requests come (a burst of them as
-        // the connections open), not how many connections are open: wait and
-        // try again, and only take it as a limit when it keeps coming.
-        let slow_down = matches!(err, Error::Busy(429)) && attempt < RATE_LIMIT_TRIES;
-        if busy && !slow_down && sh.book.lock().unwrap().on_busy(*src, &sh.opts) {
-            // Not the source's fault: it is full, and this connection is
-            // one more than it allows.
-            return Ok(Fetched::Done); // the worker loop retires us
+        if let Error::Busy(code) = err {
+            // Not the source's fault: it is full, or wants fewer requests.
+            // Asking again at once could get us blocked.
+            let mut b = sh.book.lock().unwrap();
+            if b.on_busy(*src, code, sh.now(), &sh.opts) {
+                return Ok(Fetched::Done); // the worker loop retires us
+            }
         }
         let unanswered = delivered == 0
             && match &err {
@@ -1294,15 +1365,9 @@ async fn fetch_with_retries(
             return Ok(Fetched::GaveUp);
         }
         let delay = if busy {
-            // Spread out, so the retries don't arrive as another burst. After
-            // a 429 the source's request gap does the spacing.
+            // Spread out, so the retries don't arrive as another burst.
             let jitter = (seg as u64 * 97 + attempt as u64 * 31) % 400;
-            let base = if slow_down {
-                0
-            } else {
-                500 * attempt.min(20) as u64
-            };
-            Duration::from_millis(base + jitter)
+            Duration::from_millis(500 * attempt.min(20) as u64 + jitter)
         } else if attempt == 1 {
             Duration::from_millis(200)
         } else {
@@ -1337,7 +1402,7 @@ impl<'a> Streaming<'a> {
         if s.ceiling.is_some_and(|c| s.max_streaming > c) {
             // The limit was underestimated: it served more than that at once.
             s.ceiling = Some(s.max_streaming);
-            b.fit_to_ceiling(src, &sh.opts);
+            s.want = s.want.max(s.streaming);
         }
         Streaming { sh, src }
     }
@@ -1398,7 +1463,14 @@ async fn fetch(sh: &Shared, seg: usize, src: usize, attempt: u32) -> Result<Fetc
         return Ok(Fetched::Done);
     }
     loop {
-        let wait = sh.book.lock().unwrap().sources[src].request_turn();
+        let wait = {
+            let mut b = sh.book.lock().unwrap();
+            let s = &mut b.sources[src];
+            if s.workers > s.want {
+                return Ok(Fetched::Done); // surplus by now: don't even ask
+            }
+            s.request_turn()
+        };
         if wait.is_zero() {
             break;
         }

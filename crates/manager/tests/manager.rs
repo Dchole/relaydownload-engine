@@ -1348,7 +1348,8 @@ async fn finds_a_new_link_on_the_page_it_came_from() {
         rate,
         ..Default::default()
     };
-    let old = serve(data.clone(), zip(Some(expired.clone()), Some(400_000))).await;
+    // Slow enough that the link expires halfway: over a second with 16.
+    let old = serve(data.clone(), zip(Some(expired.clone()), Some(100_000))).await;
     let new = serve(data.clone(), zip(None, None)).await;
     let new_url = new.url.replace("file.bin", "file.zip");
     let page = serve(
