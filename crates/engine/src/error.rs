@@ -46,6 +46,11 @@ pub enum Error {
     Metalink(String),
     #[error("proxy: {0}")]
     Proxy(String),
+    /// Small Linux systems (containers, above all) come without any.
+    #[error(
+        "this system has no certificates to check servers with; install its ca-certificates package"
+    )]
+    NoCertificates,
     #[error("{0}")]
     Media(String),
     #[error("internal error: {0}")]
@@ -55,6 +60,18 @@ pub enum Error {
 pub type Result<T, E = Error> = std::result::Result<T, E>;
 
 impl Error {
+    /// Why an HTTP client couldn't be made.
+    pub(crate) fn no_client(e: reqwest::Error) -> Self {
+        let mut source = std::error::Error::source(&e);
+        while let Some(s) = source {
+            if s.to_string().contains("CA certificates") {
+                return Error::NoCertificates;
+            }
+            source = s.source();
+        }
+        Error::Http(e)
+    }
+
     /// A network problem that may go away by itself: a dropped or timed-out
     /// connection, a busy or failing server (5xx, 408, 429). Trying again
     /// later can work. Not: a missing file, refused access, a full disk, a

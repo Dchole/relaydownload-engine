@@ -108,7 +108,7 @@ pub struct ClientOptions {
 
 /// An HTTP client with these options.
 pub fn build_client_with(opts: &ClientOptions) -> Result<reqwest::Client> {
-    Ok(client_builder_with(opts)?.build()?)
+    client_builder_with(opts)?.build().map_err(Error::no_client)
 }
 
 fn client_builder_with(opts: &ClientOptions) -> Result<reqwest::ClientBuilder> {

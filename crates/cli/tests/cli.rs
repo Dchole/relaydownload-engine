@@ -417,3 +417,19 @@ mod app {
         }
     }
 }
+
+/// Small Linux systems come without certificates: say so, instead of blaming
+/// the link.
+#[cfg(target_os = "linux")]
+#[test]
+fn says_when_the_system_has_no_certificates() {
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_relay"))
+        .arg("https://example.com/file.zip")
+        .env("SSL_CERT_FILE", "/nowhere")
+        .env("SSL_CERT_DIR", "/nowhere")
+        .output()
+        .unwrap();
+    let said = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success());
+    assert!(said.contains("ca-certificates"), "{said}");
+}

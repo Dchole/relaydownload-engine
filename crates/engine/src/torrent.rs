@@ -412,7 +412,7 @@ fn web_seed_client(opts: &TorrentOptions) -> Result<reqwest::Client> {
         Some(i) => client.interface(i),
         None => client,
     };
-    Ok(client.build()?)
+    client.build().map_err(Error::no_client)
 }
 
 /// Is this an address on this computer or the local network?

@@ -2,7 +2,7 @@
 //! its user agent. A download handed over by the browser extension carries
 //! them, so a file that needs a login, or a page visit first, still works.
 
-use crate::Result;
+use crate::{Error, Result};
 use reqwest::cookie::Jar;
 use reqwest::header::{HeaderMap, HeaderValue, REFERER};
 use reqwest::Url;
@@ -61,7 +61,9 @@ pub fn build_browser_client(
     connect_timeout: Duration,
     ctx: &BrowserContext,
 ) -> Result<reqwest::Client> {
-    Ok(builder(connect_timeout, ctx).build()?)
+    builder(connect_timeout, ctx)
+        .build()
+        .map_err(Error::no_client)
 }
 
 pub(crate) fn builder(connect_timeout: Duration, ctx: &BrowserContext) -> reqwest::ClientBuilder {
