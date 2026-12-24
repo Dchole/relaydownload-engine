@@ -201,7 +201,7 @@ async fn pauses_and_resumes() {
     let server = serve(
         data.clone(),
         ServerOptions {
-            rate: Some(500_000),
+            rate: Some(100_000),
             ..Default::default()
         },
     )
@@ -227,7 +227,7 @@ async fn downloads_running_at_exit_resume_on_the_next_start() {
     let server = serve(
         data.clone(),
         ServerOptions {
-            rate: Some(500_000),
+            rate: Some(100_000),
             ..Default::default()
         },
     )
@@ -252,7 +252,7 @@ async fn removes_a_running_download_and_its_files() {
     let server = serve(
         data,
         ServerOptions {
-            rate: Some(500_000),
+            rate: Some(100_000),
             ..Default::default()
         },
     )
@@ -463,7 +463,7 @@ async fn the_schedule_ending_sends_downloads_back_to_the_queue() {
     let server = serve(
         data.clone(),
         ServerOptions {
-            rate: Some(500_000),
+            rate: Some(100_000),
             ..Default::default()
         },
     )
