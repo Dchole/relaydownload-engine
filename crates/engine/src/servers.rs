@@ -27,7 +27,7 @@ const DELETED: u64 = 30 * DAY;
 const LOOK_AGAIN: Duration = Duration::from_millis(50);
 const GIVE_UP_ONE: Duration = Duration::from_secs(5);
 /// A server may count a connection for this long after it was closed.
-const STILL_COUNTED: Duration = Duration::from_millis(250);
+pub(crate) const STILL_COUNTED: Duration = Duration::from_millis(250);
 
 /// The connection limits of servers, shared by all downloads that hold it.
 /// Downloads from the same server at the same time divide its connections

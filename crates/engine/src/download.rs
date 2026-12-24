@@ -14,7 +14,7 @@ use crate::fileio::write_at;
 use crate::limit::SpeedLimit;
 use crate::probe::parse_content_range;
 use crate::schedule::Schedule;
-use crate::servers::{Place, Room, ServerLimits, Share};
+use crate::servers::{Place, Room, ServerLimits, Share, STILL_COUNTED};
 use crate::sources::Target;
 use crate::state;
 use crate::tuning::Tuner;
@@ -1056,7 +1056,15 @@ async fn segmented(
         s.place = opts.servers.as_ref().and_then(|known| known.enter(&s.url));
     }
     drop(room);
-    let initial: usize = sources.iter().map(|s| s.want).sum();
+    // One part for each connection. With a known limit that's fewer: each
+    // part is a request, and the limit may be on those.
+    let parts = |s: &Src| {
+        let share = s.place.as_ref().and_then(Place::share);
+        let share = share.filter(|_| opts.auto_connections);
+        s.want
+            .min(share.map_or(usize::MAX, |s| s.connections.max(1)))
+    };
+    let initial: usize = sources.iter().map(parts).sum();
     if opts.auto_connections {
         for s in sources.iter_mut().filter(|s| s.want > FIRST_WAVE) {
             s.want = FIRST_WAVE;
@@ -1852,7 +1860,7 @@ async fn fetch(
                 _ = sh.stop.cancelled() => return Ok(Fetched::Done),
             }
         }
-        let (finished, complete) = {
+        let (finished, limited, complete) = {
             let mut b = sh.book.lock().unwrap();
             if !b.alive(src) {
                 return Ok(Fetched::Done);
@@ -1882,13 +1890,20 @@ async fn fetch(
                     complete = pb.wrote(pos, pos + n, sh.size, src);
                 }
             }
-            (sg.remaining() == 0, complete)
+            // Others took over the rest of what was asked for, so this closes
+            // the connection. A server at its limit may need a moment for it.
+            let limited = sg.end < end && sources[src].ceiling.is_some();
+            (sg.remaining() == 0, limited, complete)
         };
         for i in complete {
             check_piece(sh, i).await?;
         }
         if finished {
-            return Ok(Fetched::Done);
+            return Ok(if limited {
+                Fetched::Backoff(STILL_COUNTED)
+            } else {
+                Fetched::Done
+            });
         }
     }
 }

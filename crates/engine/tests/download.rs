@@ -567,6 +567,8 @@ async fn more_downloads_than_connections_take_turns() {
     );
     assert!(!c.exists());
     assert_eq!(srv.stats.refused.load(Ordering::SeqCst), 0);
+    // One to see what is there, and one for each file.
+    assert_eq!(srv.stats.requests.load(Ordering::SeqCst), 3);
 }
 
 /// A server that stops answering soon after a refusal: the next download
