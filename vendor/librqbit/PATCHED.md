@@ -20,6 +20,13 @@ What differs:
   `src/chunk_tracker.rs`). When a piece changes hands, only the missing
   chunks are requested. If such a piece fails its hash check, no peer is
   blamed; it's downloaded again from one peer at a time.
+- **Less data thrown away** (`src/piece_tracker.rs`). Peers took pieces over
+  from slower ones all the time, and what the slower ones had already sent was
+  dropped: about 14% in a big swarm. Now they do so only when no untouched
+  pieces are left, and only if they'd be done in less than half the time.
+- **Requests by speed** (`src/torrent_state/live/mod.rs`,
+  `src/chunk_rate.rs`). Every peer was asked for 128 chunks at once, which a
+  slow one takes minutes to send. Now it's 3 seconds' worth, up to 250.
 - **Web seeds**, BEP 19 (`src/torrent_state/live/web_seed.rs`, options
   `web_seeds` and `web_seed_client`). When one redirects to several servers,
   the fastest is used.

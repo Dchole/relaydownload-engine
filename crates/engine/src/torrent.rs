@@ -320,6 +320,16 @@ type DhtKey = (Option<String>, bool, tokio::runtime::Id);
 
 static DHT: tokio::sync::Mutex<Option<SharedDht>> = tokio::sync::Mutex::const_new(None);
 
+/// Where a DHT node that knows no others asks first. One of them can be down for a
+/// while, and then it would find no peers.
+const DHT_START: [&str; 5] = [
+    "dht.transmissionbt.com:6881",
+    "dht.libtorrent.org:25401",
+    "router.bittorrent.com:6881",
+    "router.utorrent.com:6881",
+    "dht.aelitis.com:6881",
+];
+
 /// The shared DHT node, started if needed. Without one torrents still work,
 /// through trackers and peers, so failing to start it is no error.
 async fn shared_dht(interface: Option<&str>, ipv4_only: bool) -> Option<librqbit::dht::Dht> {
@@ -340,11 +350,12 @@ async fn shared_dht(interface: Option<&str>, ipv4_only: bool) -> Option<librqbit
         None => None,
     };
     let stop = CancellationToken::new();
+    let start: Vec<String> = DHT_START.iter().map(|s| s.to_string()).collect();
     let saved = PersistentDht::create(
         Default::default(),
         None,
         ipv4_only,
-        None,
+        Some(start.clone()),
         Some(stop.clone()),
         device.as_ref(),
     );
@@ -354,6 +365,7 @@ async fn shared_dht(interface: Option<&str>, ipv4_only: bool) -> Option<librqbit
         // cache folder can't be written to.
         Err(_) => DhtState::with_config(DhtConfig {
             listen_addr: Some(librqbit::dht::dht_listen_addr(None, None, ipv4_only)),
+            bootstrap_addrs: Some(start),
             cancellation_token: Some(stop.clone()),
             bind_device: device.as_ref(),
             ..Default::default()

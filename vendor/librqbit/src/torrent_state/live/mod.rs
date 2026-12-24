@@ -40,9 +40,9 @@
 // > same order (peers one first, then the global one).
 
 pub mod peer;
-mod web_seed;
 pub mod peers;
 pub mod stats;
+mod web_seed;
 
 use std::{
     borrow::Cow,
@@ -86,6 +86,7 @@ use tracing::{Instrument, debug, debug_span, error, info, trace, warn};
 
 use crate::{
     Error,
+    chunk_rate::ChunkRate,
     chunk_tracker::{ChunkMarkingResult, ChunkTracker, HaveNeededSelected},
     file_ops::FileOps,
     limits::Limits,
@@ -296,7 +297,10 @@ impl TorrentStateLive {
                 paused.shared.options.peer_limit.unwrap_or(128),
             )),
             last_replaced: Mutex::new(Instant::now()),
-            web_seeds: Self::make_web_seeds(&paused.shared.options.web_seeds, session.web_seed_client()),
+            web_seeds: Self::make_web_seeds(
+                &paused.shared.options.web_seeds,
+                session.web_seed_client(),
+            ),
             new_pieces_notify: Notify::new(),
             peer_queue_tx,
             finished_notify: Notify::new(),
@@ -1019,7 +1023,7 @@ impl TorrentStateLive {
     }
 }
 
-const DEFAULT_PEER_REQUEST_WINDOW: usize = 128;
+const DEFAULT_PEER_REQUEST_WINDOW: usize = 250;
 
 // Peers that choke us are silent, except for a keep-alive every 2 minutes. They
 // have us in a queue: hanging up means starting over at its end.
@@ -1035,11 +1039,20 @@ const USELESS_PEER_TIMEOUT: Duration = Duration::from_secs(180);
 // ...but no more often than this.
 const REPLACE_PEER_INTERVAL: Duration = Duration::from_secs(3);
 
+// Keep about this much work requested from a peer. Less would leave a fast one idle
+// between requests, more would leave a slow one sitting on pieces for minutes.
+const REQUEST_QUEUE_TIME: Duration = Duration::from_secs(3);
+const MIN_REQUEST_WINDOW: usize = 8;
+const FIRST_REQUEST_WINDOW: usize = 16;
+
 struct PeerFlowControl {
     i_am_choked: bool,
-    // How many requests to keep outstanding: 1 while stalled, else full_window.
+    // How many requests to keep outstanding: 1 while stalled, else by the peer's speed.
     request_window: usize,
+    // The most the peer and we allow.
     full_window: usize,
+    // Until it's known the window grows with each chunk, doubling every round trip.
+    rate: ChunkRate,
     // The last chunk received, or request sent with no others outstanding.
     last_progress: Instant,
     // The last chunk received, or when we connected.
@@ -1048,19 +1061,42 @@ struct PeerFlowControl {
 
 impl PeerFlowControl {
     fn new(max_request_window: usize) -> Self {
+        let now = Instant::now();
         Self {
             i_am_choked: true,
-            request_window: max_request_window,
+            request_window: FIRST_REQUEST_WINDOW.min(max_request_window),
             full_window: max_request_window,
-            last_progress: Instant::now(),
-            last_chunk: Instant::now(),
+            rate: ChunkRate::new(now),
+            last_progress: now,
+            last_chunk: now,
         }
     }
 
-    fn on_chunk(&mut self) {
-        self.last_progress = Instant::now();
-        self.last_chunk = self.last_progress;
-        self.request_window = self.full_window;
+    fn set_full_window(&mut self, full_window: usize) {
+        self.full_window = full_window;
+        self.request_window = self.request_window.min(full_window);
+    }
+
+    fn on_first_request(&mut self, now: Instant) {
+        self.last_progress = now;
+        self.rate.resume(now);
+    }
+
+    fn on_stalled(&mut self) {
+        self.request_window = 1;
+        self.rate = ChunkRate::new(Instant::now());
+    }
+
+    fn on_chunk(&mut self, now: Instant) {
+        self.last_progress = now;
+        self.last_chunk = now;
+        self.rate.on_chunk(now);
+        let window = match self.rate.get() {
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            Some(rate) => (rate * REQUEST_QUEUE_TIME.as_secs_f64()).ceil() as usize,
+            None => self.request_window + 1,
+        };
+        self.request_window = window.max(MIN_REQUEST_WINDOW).min(self.full_window);
     }
 }
 
@@ -1227,8 +1263,7 @@ impl PeerConnectionHandler for &'_ PeerHandler {
                     reqq,
                     request_window, "updated peer request window from extended handshake"
                 );
-                flow.full_window = request_window;
-                flow.request_window = request_window;
+                flow.set_full_window(request_window);
                 drop(flow);
                 self.notify_request_slots_changed();
             }
@@ -1333,7 +1368,9 @@ impl PeerHandler {
 
                 // Release all pieces owned by this peer (fixes the bug where pieces
                 // could be in both queue_pieces AND inflight_pieces after peer death)
-                let released = g.get_pieces_mut()?.release_pieces_owned_by(self.addr);
+                let pieces = g.get_pieces_mut()?;
+                let released = pieces.release_pieces_owned_by(self.addr);
+                pieces.forget_speed(self.addr);
                 if released > 0 {
                     trace!(
                         "peer dead, released {} in-flight pieces back to queue",
@@ -1466,7 +1503,7 @@ impl PeerHandler {
         Ok(())
     }
 
-    /// Acquire a piece for this peer: try steal (10x) → reserve → steal (3x).
+    /// Acquire a piece for this peer: reserve, or if none are left, steal (3x).
     ///
     /// Returns the piece index to download, or None if no pieces are available.
     fn acquire_next_piece(&self) -> crate::Result<Option<ValidPieceIndex>> {
@@ -1723,15 +1760,15 @@ impl PeerHandler {
             update_interest(self, true)?;
             aframe!(self.wait_for_request_slot()).await;
 
-            // Acquire a piece using the strategy: try steal (10x) → reserve → steal (3x).
+            // Acquire a piece: reserve, or if none are left, steal (3x).
             let new_piece_notify = self.state.new_pieces_notify.notified();
             let next = match self.acquire_next_piece()? {
                 Some(next) => next,
                 None => {
                     debug!("no pieces to request");
                     match aframe!(tokio::time::timeout(
-                        // Half of default rw timeout not to race with it.
-                        Duration::from_secs(5),
+                        // Slower peers' pieces become stealable with time.
+                        Duration::from_secs(1),
                         new_piece_notify
                     ))
                     .await
@@ -1784,7 +1821,8 @@ impl PeerHandler {
                     .peers
                     .with_live_mut(handle, "add chunk request", |live| {
                         if live.requested_inflight_count() == 0 {
-                            self.lock_flow_control("first request").last_progress = Instant::now();
+                            self.lock_flow_control("first request")
+                                .on_first_request(Instant::now());
                         }
                         live.add_inflight_request(chunk)
                     }) {
@@ -1861,7 +1899,7 @@ impl PeerHandler {
                 && self.requested_inflight_count().is_some_and(|n| n > 0)
             {
                 debug!("peer stalled, giving its pieces to others");
-                self.lock_flow_control("stalled").request_window = 1;
+                self.lock_flow_control("stalled").on_stalled();
                 self.give_up_requests(true);
             }
 
@@ -1913,7 +1951,7 @@ impl PeerHandler {
             .fetched_bytes
             .fetch_add(piece.len() as u64, Ordering::Relaxed);
         self.counters.fetched_chunks.fetch_add(1, Ordering::Relaxed);
-        self.lock_flow_control("on_chunk").on_chunk();
+        self.lock_flow_control("on_chunk").on_chunk(Instant::now());
 
         let should_process = self
             .state

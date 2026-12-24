@@ -16,7 +16,7 @@ pub struct PieceTracker {
 
 pub struct InflightPiece {
     pub peer: PeerHandle,     // Which peer "owns" this piece
-    pub started: Instant,     // When download started (for steal threshold)
+    pub started: Instant,     // When download started (for stealing)
 }
 ```
 
@@ -109,7 +109,7 @@ IN_FLIGHT (peer A) → IN_FLIGHT (peer B)
 ```
 
 `PieceTracker::acquire_piece()` with steal logic:
-1. Finds piece in `inflight` owned by slow peer (elapsed > threshold × avg_time)
+1. Finds piece in `inflight` that this peer would finish in less than half the time its owner needs
 2. Updates `inflight[p].peer = self`
 3. Updates `inflight[p].started = now`
 4. Returns `AcquireResult::Stolen { piece, from_peer }`
@@ -223,8 +223,10 @@ Care must be taken when modifying state transition logic to maintain this orderi
 
 `PieceTracker::acquire_piece()` uses a three-phase strategy:
 
-1. **Try steal (10x threshold)** - Very slow peers get pieces stolen first
-2. **Try reserve** - Check priority pieces, then queue_pieces
-3. **Try steal (3x threshold)** - Moderately slow peers as fallback
+1. **Priority pieces** (streaming): reserve, or steal one that takes 10x as long
+2. **Reserve** from queue_pieces
+3. **Steal**, when nothing is queued: from the peer that will take the longest over its
+   pieces, if this one would be done in less than half the time
 
-This balances fairness with efficiency - we prefer reserving new pieces but will steal from slow peers to avoid bottlenecks.
+What a slow peer has already sent when it loses a piece is thrown away, so stealing is left
+to the end, where it keeps slow peers from holding up the download.

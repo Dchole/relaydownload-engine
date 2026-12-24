@@ -294,6 +294,12 @@ impl ChunkTracker {
             .is_some_and(|r| r.any())
     }
 
+    pub fn missing_chunks(&self, index: ValidPieceIndex) -> usize {
+        self.chunk_status
+            .get(self.lengths.chunk_range(index))
+            .map_or(0, |r| r.count_zeros())
+    }
+
     pub fn forget_written_chunks(&mut self, index: ValidPieceIndex) {
         if let Some(s) = self.chunk_status.get_mut(self.lengths.chunk_range(index)) {
             s.fill(false);
