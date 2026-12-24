@@ -200,7 +200,7 @@ struct Args {
     #[arg(long, default_value_t = 32, value_name = "N", help_heading = RARE,
           hide_short_help = true)]
     max_connections: usize,
-    /// Seconds without data before a connection is tried again
+    /// The longest wait for data, in seconds, before a connection is tried again
     #[arg(short, long, default_value_t = 30, value_name = "SECONDS", help_heading = RARE,
           hide_short_help = true)]
     timeout: u64,

@@ -326,3 +326,64 @@ async fn connections_that_keep_failing_leave_the_work_to_others() {
     assert!(matches!(outcome, Outcome::Completed(_)), "got {outcome:?}");
     assert_eq!(std::fs::read(&out).unwrap(), *data);
 }
+
+/// Runs a download with the number of connections tuned, and returns how
+/// long it took.
+async fn tuned(name: &str, data: &[u8], url: &str, read_timeout: Duration) -> Duration {
+    let out = temp_dir(name).join("out.bin");
+    let opts = Options {
+        auto_connections: true,
+        read_timeout,
+        ..options(16)
+    };
+    let started = std::time::Instant::now();
+    let outcome = fetch(url, &out, &opts, CancellationToken::new()).await;
+    assert!(matches!(outcome, Outcome::Completed(_)), "got {outcome:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+    started.elapsed()
+}
+
+/// One connection goes silent and stays open: the others finish its part,
+/// instead of the download waiting for its timeout.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_silent_connection_does_not_hold_up_the_end() {
+    let data = Arc::new(test_data(16 << 20, 31));
+    let opts = ServerOptions {
+        rate: Some(1 << 20),
+        silent_request: Some((3, 200_000)),
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), opts).await;
+    let took = tuned("silent", &data, &srv.url, Duration::from_secs(30)).await;
+    assert!(took < Duration::from_secs(8), "took {took:?}");
+}
+
+/// The same with one that carries on, but far slower than the others.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_crawling_connection_does_not_hold_up_the_end() {
+    let data = Arc::new(test_data(16 << 20, 32));
+    let opts = ServerOptions {
+        rate: Some(1 << 20),
+        slow_request: Some((3, 16 * 1024)),
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), opts).await;
+    let took = tuned("crawl", &data, &srv.url, Duration::from_secs(30)).await;
+    assert!(took < Duration::from_secs(8), "took {took:?}");
+}
+
+/// A server that ignores an address for opening too many connections: one
+/// connection waits for it to answer again, and then there are fewer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn comes_back_with_fewer_connections_after_a_block() {
+    let data = Arc::new(test_data(24 << 20, 33));
+    let opts = ServerOptions {
+        rate: Some(1 << 20),
+        block_above: Some((12, Duration::from_secs(7))),
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), opts).await;
+    let took = tuned("block", &data, &srv.url, Duration::from_secs(1)).await;
+    assert_eq!(srv.stats.blocks.load(Ordering::SeqCst), 1);
+    assert!(took < Duration::from_secs(30), "took {took:?}");
+}

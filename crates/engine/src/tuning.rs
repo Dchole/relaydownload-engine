@@ -78,6 +78,18 @@ impl Tuner {
         }
     }
 
+    /// The server doesn't answer more than `want` connections: stay there, and
+    /// try for more after the usual pause.
+    pub fn hold(&mut self, now: f64, want: usize) {
+        self.phase = Phase::Steady;
+        self.trial = false;
+        self.best_rate = None;
+        self.best_want = want;
+        self.changed = now;
+        self.sample_t = None;
+        self.next_probe = now + REPROBE;
+    }
+
     /// Tell the tuner that the cap it gets is the number of connections the
     /// server accepts. Fewer isn't tried then: a server that limits
     /// connections usually limits each one's speed too.

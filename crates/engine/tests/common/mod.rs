@@ -23,6 +23,12 @@ pub struct ServerOptions {
     /// Throttle only response number `.0` (0 = the probe) to `.1` bytes/s,
     /// like one slow path to the server.
     pub slow_request: Option<(usize, u64)>,
+    /// Response number `.0` (0 = the probe) sends `.1` bytes and then
+    /// nothing more, with its connection left open.
+    pub silent_request: Option<(usize, usize)>,
+    /// With more than `.0` responses at once, send nothing to anyone for
+    /// `.1`, like a firewall that blocks an address.
+    pub block_above: Option<(usize, std::time::Duration)>,
     /// Make the first response (the probe) this many bytes shorter, like a
     /// page that is generated afresh, with a different size, for each request.
     pub probe_shorter_by: usize,
@@ -99,6 +105,28 @@ pub struct Stats {
     pub sent: AtomicUsize,
     sending: AtomicUsize,
     failed: AtomicUsize,
+    /// Times `block_above` struck, and until when it holds.
+    pub blocks: AtomicUsize,
+    blocked_until: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+impl Stats {
+    fn is_blocked(&self) -> bool {
+        let until = *self.blocked_until.lock().unwrap();
+        until.is_some_and(|t| std::time::Instant::now() < t)
+    }
+}
+
+/// Send nothing while `held`. False once the client has hung up.
+async fn hold(sock: &TcpStream, held: impl Fn() -> bool) -> bool {
+    while held() {
+        let wait = Duration::from_millis(20);
+        if let Ok(Ok(0) | Err(_)) = tokio::time::timeout(wait, sock.peek(&mut [0])).await {
+            return false;
+        }
+        tokio::time::sleep(wait).await;
+    }
+    true
 }
 
 pub struct TestServer {
@@ -244,6 +272,15 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
                 continue;
             }
         }
+        if let Some((max, time)) = opts.block_above {
+            if stats.sending.load(Ordering::SeqCst) >= max && !stats.is_blocked() {
+                *stats.blocked_until.lock().unwrap() = Some(std::time::Instant::now() + time);
+                stats.blocks.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        if !hold(&sock, || stats.is_blocked()).await {
+            return;
+        }
         if let Some(max) = opts.max_conns {
             if stats.sending.load(Ordering::SeqCst) >= max {
                 stats.refused.fetch_add(1, Ordering::SeqCst);
@@ -325,7 +362,13 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
         } else {
             body.len()
         };
-        for chunk in body[..limit].chunks(16 * 1024) {
+        for (i, chunk) in body[..limit].chunks(16 * 1024).enumerate() {
+            let silent = opts
+                .silent_request
+                .is_some_and(|(n, after)| n == request_no && i * 16 * 1024 >= after);
+            if !hold(&sock, || silent || stats.is_blocked()).await {
+                return;
+            }
             if opts.is_offline() || opts.is_expired() || sock.write_all(chunk).await.is_err() {
                 return;
             }

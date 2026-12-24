@@ -267,7 +267,7 @@ $ relay resume --all
 | `-c`, `--connections N` | connections to each server, or `auto` (the default) to find the best number |
 | `--max-per-server N` | with `auto`: the most to one server (16) |
 | `--max-connections N` | the most in all (32) |
-| `-t`, `--timeout SECONDS` | seconds without data before a connection is tried again (30) |
+| `-t`, `--timeout SECONDS` | the longest wait for data before a connection is tried again (30) |
 | `-m`, `--metalink FILE` | read mirrors and hashes from this Metalink, whatever its name |
 | `--no-discover` | don't use mirrors the server lists |
 | `-v`, `--verbose` | show how the number of connections is found |

@@ -52,6 +52,23 @@ const MAX_REQUEST_GAP: Duration = Duration::from_secs(2);
 const SOURCE_MAX_BAD_PIECES: f64 = 3.0;
 /// How often the controller runs.
 const TICK: Duration = Duration::from_millis(200);
+/// The same while a server's first connections are being answered.
+const OPENING_TICK: Duration = Duration::from_millis(40);
+/// Connections a server gets at first. The rest follow as soon as half of
+/// these are answered: a server that limits connections may block an address
+/// that opens many at once, and a program can't tell beforehand.
+const FIRST_WAVE: usize = 8;
+/// A connection silent for this long is replaced while others receive data
+/// ([`Options::read_timeout`] if that is less). Doubled with each try, for
+/// servers that really take that long.
+const SILENT: Duration = Duration::from_secs(5);
+/// The same when nothing else arrives either.
+const SILENT_ALONE: Duration = Duration::from_secs(10);
+/// How often a connection waiting for data checks whether it's still needed.
+const LOOK_UP: Duration = Duration::from_millis(100);
+/// Connections in a row a server leaves unanswered, while others still
+/// receive data, before it is asked for no more than those.
+const UNANSWERED_MAX: u32 = 3;
 
 #[derive(Debug, Clone)]
 pub struct Options {
@@ -65,7 +82,8 @@ pub struct Options {
     pub max_per_source: usize,
     /// Most connections in total, over all sources.
     pub max_connections: usize,
-    /// Give up on a connection that delivers nothing for this long.
+    /// The longest wait for data before a connection is tried again; most are
+    /// tried again sooner, after 5 or 10 seconds.
     pub read_timeout: Duration,
     /// Don't split a segment into halves smaller than this.
     pub min_split: u64,
@@ -309,8 +327,18 @@ struct Src {
     /// How many it should have.
     want: usize,
     peak: usize,
-    /// Fixed mode: the count asked for.
+    /// The count to start with, or in fixed mode to keep.
     requested: usize,
+    /// Only the first few connections are open; the rest wait for them to be
+    /// answered.
+    opening: bool,
+    /// It stopped answering altogether: a single connection keeps trying
+    /// until more arrives.
+    quiet: Option<Quiet>,
+    /// The most connections it gets since it went silent on us.
+    wary: usize,
+    /// Connections it left unanswered in a row.
+    unanswered: u32,
     /// Connection limit learned from 429/503 replies.
     ceiling: Option<usize>,
     /// Connections currently receiving data, and the most there have been.
@@ -375,6 +403,10 @@ impl Src {
             want: 0,
             peak: 0,
             requested: 0,
+            opening: false,
+            quiet: None,
+            wary: usize::MAX,
+            unanswered: 0,
             ceiling: None,
             streaming: 0,
             max_streaming: 0,
@@ -401,6 +433,18 @@ impl Src {
             dropped: self.dropped.clone(),
         }
     }
+}
+
+/// A source that stopped answering.
+#[derive(Clone, Copy)]
+struct Quiet {
+    /// What it had sent until then.
+    bytes: u64,
+    /// The connections it had.
+    open: usize,
+    /// Connections couldn't even be tried, or were turned down: the network
+    /// here is gone, or the server restarts. It isn't ignoring us.
+    outage: bool,
 }
 
 struct Book {
@@ -458,7 +502,7 @@ impl Book {
     /// Find `worker` something to do: a segment, and the source to fetch it
     /// from. The worker moves to another source if its own was dropped or
     /// already sent damaged data for the range.
-    fn claim(&mut self, worker: usize, mut src: usize) -> Option<(usize, usize)> {
+    fn claim(&mut self, worker: usize, mut src: usize, now: f64) -> Option<(usize, usize)> {
         if !self.alive(src) {
             if let Some(alt) = self.best_source(&[]) {
                 src = self.move_worker(src, alt);
@@ -468,9 +512,8 @@ impl Book {
         // Splitting a segment costs a request, which a server that says
         // they come too fast would rather not get.
         let split = self.sources[src].request_gap.is_zero();
-        let seg =
-            self.schedule
-                .claim_by(worker, src, |i| rates.get(i).copied().unwrap_or(0.0), split)?;
+        let rate = |i: usize| rates.get(i).copied().unwrap_or(0.0);
+        let seg = self.schedule.claim_by(worker, src, rate, split, now)?;
         if self.schedule.get(seg).avoid.contains(&src) {
             let avoid = self.schedule.get(seg).avoid.clone();
             // If every source is suspect, try this one again anyway.
@@ -493,7 +536,7 @@ impl Book {
         if let Some(c) = self.sources[i].ceiling {
             cap = cap.min(c);
         }
-        cap.max(1)
+        cap.min(self.sources[i].wary).max(1)
     }
 
     fn fit_to_ceiling(&mut self, i: usize, opts: &Options) {
@@ -526,6 +569,67 @@ impl Book {
         self.fit_to_ceiling(i, opts);
         let s = &self.sources[i];
         s.workers > s.want
+    }
+
+    /// Source `i` left a connection unanswered while others receive data.
+    /// After a few of those it gets no more than it serves now, for a while:
+    /// more attempts would only look like an attack. Returns whether this
+    /// connection should stand down.
+    fn on_unanswered(&mut self, i: usize, now: f64, opts: &Options) -> bool {
+        let s = &mut self.sources[i];
+        s.unanswered += 1;
+        if s.unanswered >= UNANSWERED_MAX && s.streaming > 0 && opts.auto_connections {
+            s.unanswered = 0;
+            s.opening = false;
+            s.want = s.want.min(s.streaming);
+            s.tuner.hold(now, s.want);
+        }
+        s.workers > s.want
+    }
+
+    /// Nothing arrives any more: one connection keeps trying source `i`, and
+    /// the others hang up. Returns whether this one should.
+    fn go_quiet(&mut self, i: usize, err: &Error) -> bool {
+        let s = &mut self.sources[i];
+        let outage = matches!(err, Error::Http(e) if e.is_connect() && !e.is_timeout());
+        let q = s.quiet.get_or_insert(Quiet {
+            bytes: s.bytes,
+            open: s.workers,
+            outage,
+        });
+        q.outage |= outage;
+        s.opening = false;
+        s.want = 1;
+        s.workers > s.want
+    }
+
+    /// Bring the wanted connections of source `i` up to date with how it
+    /// answers: the second wave, and the return after a silence.
+    fn follow_answers(&mut self, i: usize, now: f64, opts: &Options) {
+        let cap = self.cap(i, opts);
+        let s = &mut self.sources[i];
+        if let Some(q) = s.quiet.filter(|q| s.bytes > q.bytes) {
+            s.quiet = None;
+            if !q.outage && opts.auto_connections {
+                // It may have blocked us for opening too many.
+                s.wary = (q.open.min(s.wary) / 2).clamp(1, FIRST_WAVE);
+            }
+            if opts.auto_connections {
+                s.tuner = Tuner::new(now); // find the right number afresh
+            } else {
+                s.want = s.requested.min(s.ceiling.unwrap_or(usize::MAX));
+            }
+        }
+        if s.opening {
+            if s.failures > 0 || s.unanswered > 0 || s.ceiling.is_some() || !s.request_gap.is_zero()
+            {
+                s.opening = false; // let the tuner find out carefully
+            } else if s.max_streaming * 2 >= s.want {
+                s.opening = false;
+                s.want = s.want.max(s.requested.min(cap));
+                s.tuner = Tuner::new(now);
+            }
+        }
     }
 }
 
@@ -623,6 +727,12 @@ async fn segmented(
         s.requested = s.want;
     }
     let initial: usize = sources.iter().map(|s| s.want).sum();
+    if opts.auto_connections {
+        for s in sources.iter_mut().filter(|s| s.want > FIRST_WAVE) {
+            s.want = FIRST_WAVE;
+            s.opening = true;
+        }
+    }
 
     let saved = if part.exists() {
         state::load(&state_path, size, &remote.validator, pieces)
@@ -730,6 +840,9 @@ async fn segmented(
             _ = tick.tick() => {
                 let rate = speed.update(&sh);
                 control(&sh, &mut workers, rate);
+                if sh.book.lock().unwrap().sources.iter().any(|s| s.opening) {
+                    tick.reset_after(OPENING_TICK);
+                }
                 publish(&sh);
                 if last_save.elapsed() >= opts.checkpoint_every {
                     save(&sh)?;
@@ -838,14 +951,26 @@ fn control(sh: &Arc<Shared>, workers: &mut JoinSet<()>, speed: f64) {
     let now = sh.now();
     let remaining = sh.size - sh.done.load(Ordering::Relaxed).min(sh.size);
     let mut b = sh.book.lock().unwrap();
+    // Under a speed limit the connections wait for each other, so how fast
+    // one is says nothing about it.
+    if opts.limit.as_ref().is_some_and(|l| l.rate() > 0) {
+        b.schedule.forget_pace(now);
+    } else {
+        b.schedule.measure(now);
+    }
     for i in 0..b.sources.len() {
-        if !b.alive(i) || !opts.auto_connections {
+        if !b.alive(i) {
             continue;
         }
-        let cap = b.cap(i, opts);
+        b.follow_answers(i, now, opts);
         let s = &mut b.sources[i];
         let dt = now - s.rate_at;
-        if dt >= 0.25 {
+        if dt >= 0.25 && s.streaming * 2 < s.want {
+            // Hardly any are left, perhaps only the slow ones: keep what is
+            // known about a normal connection.
+            s.rate_bytes = s.bytes;
+            s.rate_at = now;
+        } else if dt >= 0.25 {
             let r = s.bytes.saturating_sub(s.rate_bytes) as f64 / dt / s.streaming.max(1) as f64;
             s.conn_rate = if s.conn_rate > 0.0 {
                 0.6 * s.conn_rate + 0.4 * r
@@ -855,6 +980,11 @@ fn control(sh: &Arc<Shared>, workers: &mut JoinSet<()>, speed: f64) {
             s.rate_bytes = s.bytes;
             s.rate_at = now;
         }
+        if !opts.auto_connections || s.quiet.is_some() {
+            continue;
+        }
+        let cap = b.cap(i, opts);
+        let s = &mut b.sources[i];
         s.want = s.want.min(cap);
         s.tuner.set_server_limit(s.ceiling == Some(cap));
         if let Some(c) = s.tuner.step(now, s.bytes, s.want, cap, remaining, speed) {
@@ -872,11 +1002,15 @@ fn control(sh: &Arc<Shared>, workers: &mut JoinSet<()>, speed: f64) {
         }
     }
     // Start no more connections than there is work to hand out.
-    let mut budget = b.schedule.claimable();
+    let rates: Vec<f64> = b.sources.iter().map(|s| s.conn_rate).collect();
+    let mut started = 0;
     for i in 0..b.sources.len() {
+        let rate = |i: usize| rates.get(i).copied().unwrap_or(0.0);
+        let mut budget = b.schedule.claimable(i, rate, now).saturating_sub(started);
         while budget > 0 && b.alive(i) && b.sources[i].workers < b.sources[i].want {
             spawn_worker(sh, &mut b, workers, i, Duration::ZERO);
             budget -= 1;
+            started += 1;
         }
     }
 }
@@ -1037,7 +1171,7 @@ async fn worker(id: usize, mut src: usize, delay: Duration, sh: Arc<Shared>) {
                 counted = false;
                 break;
             }
-            b.claim(id, src)
+            b.claim(id, src, sh.now())
         };
         let Some((seg, s)) = claimed else {
             break;
@@ -1080,7 +1214,7 @@ async fn fetch_with_retries(
     let mut attempt = std::mem::take(streak);
     loop {
         let before = sh.book.lock().unwrap().schedule.get(seg).pos;
-        let err = match fetch(sh, seg, *src).await {
+        let err = match fetch(sh, seg, *src, attempt).await {
             Ok(f) => {
                 // Healthy again only once a request ends cleanly: a source
                 // that sends a little and then cuts off every time is broken.
@@ -1110,6 +1244,23 @@ async fn fetch_with_retries(
             // Not the source's fault: it is full, and this connection is
             // one more than it allows.
             return Ok(Fetched::Done); // the worker loop retires us
+        }
+        let unanswered = delivered == 0
+            && match &err {
+                Error::Timeout => true,
+                Error::Http(e) => e.is_connect(),
+                _ => false,
+            };
+        if transient && !busy {
+            let mut b = sh.book.lock().unwrap();
+            let surplus = if !others_deliver(sh) {
+                b.go_quiet(*src, &err)
+            } else {
+                unanswered && b.on_unanswered(*src, sh.now(), &sh.opts)
+            };
+            if surplus {
+                return Ok(Fetched::Done); // the worker loop retires us
+            }
         }
         if !busy {
             let moved = {
@@ -1183,6 +1334,7 @@ impl<'a> Streaming<'a> {
         let mut b = sh.book.lock().unwrap();
         let s = &mut b.sources[src];
         s.streaming += 1;
+        s.unanswered = 0;
         s.max_streaming = s.max_streaming.max(s.streaming);
         if s.ceiling.is_some_and(|c| s.max_streaming > c) {
             // The limit was underestimated: it served more than that at once.
@@ -1201,10 +1353,42 @@ impl Drop for Streaming<'_> {
     }
 }
 
+/// Wait for `data` from the server. None when it's no longer needed: the
+/// download stops, or another connection took over all of segment `seg`.
+/// Fails when the server stays silent for too long.
+async fn unless_idle<T>(
+    sh: &Shared,
+    seg: usize,
+    attempt: u32,
+    data: impl std::future::Future<Output = T>,
+) -> Result<Option<T>> {
+    tokio::pin!(data);
+    let since = Instant::now();
+    loop {
+        tokio::select! {
+            r = &mut data => return Ok(Some(r)),
+            _ = tokio::time::sleep(LOOK_UP) => {}
+            _ = sh.stop.cancelled() => return Ok(None),
+        }
+        if sh.book.lock().unwrap().schedule.get(seg).remaining() == 0 {
+            return Ok(None);
+        }
+        let silent = if others_deliver(sh) {
+            SILENT
+        } else {
+            SILENT_ALONE
+        };
+        if since.elapsed() >= (silent * (1 << attempt.min(4))).min(sh.opts.read_timeout) {
+            return Err(Error::Timeout);
+        }
+    }
+}
+
 /// Fetch what is left of segment `seg` from source `src` and write it into
 /// place. Returns early (Ok) if another connection takes over the rest, the
 /// source is dropped, or this connection is surplus.
-async fn fetch(sh: &Shared, seg: usize, src: usize) -> Result<Fetched> {
+/// `attempt` is how many requests in a row failed before this one.
+async fn fetch(sh: &Shared, seg: usize, src: usize, attempt: u32) -> Result<Fetched> {
     let (start, end, url) = {
         let mut b = sh.book.lock().unwrap();
         let s = b.schedule.get_mut(seg);
@@ -1231,10 +1415,10 @@ async fn fetch(sh: &Shared, seg: usize, src: usize) -> Result<Fetched> {
         .get(&url)
         .header(header::RANGE, format!("bytes={}-{}", start, end - 1))
         .send();
-    let resp = tokio::select! {
-        r = tokio::time::timeout(sh.opts.read_timeout, request) => r.map_err(|_| Error::Timeout)??,
-        _ = sh.stop.cancelled() => return Ok(Fetched::Done),
+    let Some(resp) = unless_idle(sh, seg, attempt, request).await? else {
+        return Ok(Fetched::Done);
     };
+    let resp = resp?;
     let status = resp.status();
     if status == StatusCode::TOO_MANY_REQUESTS {
         sh.book.lock().unwrap().sources[src].too_fast(sent);
@@ -1259,9 +1443,8 @@ async fn fetch(sh: &Shared, seg: usize, src: usize) -> Result<Fetched> {
     let _streaming = Streaming::start(sh, src);
     let mut body = resp.bytes_stream();
     loop {
-        let next = tokio::select! {
-            n = tokio::time::timeout(sh.opts.read_timeout, body.next()) => n.map_err(|_| Error::Timeout)?,
-            _ = sh.stop.cancelled() => return Ok(Fetched::Done),
+        let Some(next) = unless_idle(sh, seg, attempt, body.next()).await? else {
+            return Ok(Fetched::Done);
         };
         let Some(chunk) = next else {
             let left = sh.book.lock().unwrap().schedule.get(seg).remaining();

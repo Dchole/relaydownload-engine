@@ -25,12 +25,14 @@ over.
 
 The file is split into parts, one for each connection. Each connection writes straight into its
 place in the `.part` file. When one finishes, it takes over some of the part that would finish
-last, divided by how fast the two are, so the end isn't held up by one slow connection.
+last, divided by how fast the two are. From a connection that is stuck or crawls it takes
+everything, so the end isn't held up by one slow connection.
 
 Connections use HTTP/1.1, also where a server offers HTTP/2. HTTP/2 would carry all parts over a
 single connection, and then a limit on that connection's speed would slow down the whole file.
 
-Each server starts with 16 connections, and the number is tuned while downloading:
+Each server starts with 16 connections: 8 at first, and the rest as soon as it answers. The number
+is then tuned while downloading:
 
 - It doubles while that makes the download at least 15% faster.
 - It drops when fewer connections are just as fast.
@@ -42,6 +44,12 @@ Some servers limit connections or requests:
   two seconds apart. The gap closes again as requests get through.
 - **HTTP 429 or 503, again and again:** the server gets no more connections than it has accepted
   at once.
+- **New connections aren't answered:** after three in a row, no more are opened for a while.
+- **The server goes silent altogether:** one connection keeps trying. When the server answers again,
+  the number starts from one, and stays at half of what it was or less.
+
+A connection that receives nothing for 5 seconds while others do is replaced (10 seconds when
+nothing arrives at all). That time doubles with each try, up to the timeout you set.
 
 By default a server gets at most 16 connections, and a download at most 32 in all.
 
