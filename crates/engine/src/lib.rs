@@ -7,8 +7,9 @@
 //!   straight into its place in a preallocated `.part` file.
 //! - **Dynamic segmentation**: a connection that finishes takes half of the
 //!   largest unfinished segment, so a slow segment never holds up the end.
-//! - **Connection reuse**: connections come from a keep-alive pool (HTTP/1.1)
-//!   or are multiplexed (HTTP/2), so later segments skip TCP/TLS setup.
+//! - **Connection reuse**: connections come from a keep-alive pool, so later
+//!   segments skip TCP/TLS setup. They are HTTP/1.1: with HTTP/2 all segments
+//!   would share one.
 //! - **Resume**: progress is checkpointed to a `.dmstate` file; cancelling and
 //!   calling [`download`] again continues where it stopped.
 //! - **Verification**: with piece hashes (e.g. from a Metalink), every piece
@@ -85,8 +86,8 @@ use std::time::Duration;
 /// The `User-Agent` the engine sends, unless the browser's is given.
 pub const USER_AGENT: &str = concat!("Relay/", env!("CARGO_PKG_VERSION"));
 
-/// An HTTP client set up for downloading: keep-alive pool, HTTP/2 when the
-/// server offers it, the system's trusted certificates and proxy settings.
+/// An HTTP client set up for downloading: keep-alive pool, a connection for each
+/// request at a time, the system's trusted certificates and proxy settings.
 pub fn build_client(connect_timeout: Duration) -> Result<reqwest::Client> {
     build_client_with(&ClientOptions {
         connect_timeout,
@@ -149,6 +150,9 @@ fn client_builder(connect_timeout: Duration) -> reqwest::ClientBuilder {
     let _ = crypto_provider().install_default();
     reqwest::Client::builder()
         .connect_timeout(connect_timeout)
+        // HTTP/2 would put all parts of a file on one connection, and that one's
+        // speed is what many parts are there to get around.
+        .http1_only()
         .pool_max_idle_per_host(64)
 }
 
@@ -168,3 +172,33 @@ fn crypto_provider() -> rustls::crypto::CryptoProvider {
 
 #[cfg(not(any(feature = "aws-lc", feature = "ring")))]
 compile_error!("enable a TLS backend: the `aws-lc` (default) or `ring` feature");
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncReadExt;
+
+    /// Each part of a file gets a connection of its own, also where the server
+    /// has HTTP/2.
+    #[tokio::test]
+    async fn https_connections_are_not_shared() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("https://{}/", server.local_addr().unwrap());
+        let opts = ClientOptions {
+            connect_timeout: Duration::from_secs(5),
+            proxy: Some("direct".into()),
+            ..Default::default()
+        };
+        let client = build_client_with(&opts).unwrap();
+        let request = tokio::spawn(client.get(url).send());
+        let (mut conn, _) = server.accept().await.unwrap();
+        // The client's first message names the protocols it speaks. It can come in
+        // pieces: a TLS record says how long it is.
+        let mut head = [0u8; 5];
+        conn.read_exact(&mut head).await.unwrap();
+        let mut hello = vec![0u8; u16::from_be_bytes([head[3], head[4]]) as usize];
+        conn.read_exact(&mut hello).await.unwrap();
+        request.abort();
+        assert!(!hello.windows(3).any(|w| w == b"\x02h2"));
+    }
+}
