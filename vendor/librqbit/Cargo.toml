@@ -318,6 +318,7 @@ default-features = false
 [dependencies.tracker_comms]
 version = "9.1.0"
 default-features = false
+path = "../librqbit-tracker-comms"
 package = "librqbit-tracker-comms"
 
 [dependencies.upnp-serve]

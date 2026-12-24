@@ -1,6 +1,6 @@
 # Patched copy of librqbit 9.1.0
 
-Used through `[patch.crates-io]` in the workspace `Cargo.toml`. librqbit is
+Used by path, from `crates/engine` and `crates/manager`. librqbit is
 by Igor Katson, <https://github.com/ikatson/rqbit>, under the Apache License
 2.0 (see `LICENSE-APACHE` at the top of this repository). The web UI, tests'
 data and examples are left out.

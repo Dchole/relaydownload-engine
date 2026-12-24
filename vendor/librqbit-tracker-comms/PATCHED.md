@@ -1,6 +1,6 @@
 # Patched copy of librqbit-tracker-comms 9.1.0
 
-Used through `[patch.crates-io]` in the workspace `Cargo.toml`.
+Used by path, from `vendor/librqbit`.
 
 Two changes. Trackers are asked for 200 peers; without a number most send 50.
 The other is in `UdpTrackerClient::new` (`src/tracker_comms_udp.rs`).

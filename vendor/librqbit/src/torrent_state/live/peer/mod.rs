@@ -364,11 +364,13 @@ impl LivePeerState {
         let count = self.inflight_requests.len();
         for req in self.inflight_requests.drain() {
             if cancel {
-                let _ = self.tx.send(WriterRequest::Message(Message::Cancel(Request {
-                    index: req.piece_index.get(),
-                    begin: req.offset,
-                    length: req.size,
-                })));
+                let _ = self
+                    .tx
+                    .send(WriterRequest::Message(Message::Cancel(Request {
+                        index: req.piece_index.get(),
+                        begin: req.offset,
+                        length: req.size,
+                    })));
             }
             // Some can already be on their way.
             self.late_cancelled_request_tolerance += 1;

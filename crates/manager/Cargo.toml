@@ -30,5 +30,5 @@ torrent = ["relay-engine/torrent"]
 [dev-dependencies]
 # For the engine's test server, which the tests share.
 sha2 = "0.11.3"
-librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"] }
+librqbit = { version = "9.1.0", path = "../../vendor/librqbit", default-features = false, features = ["rust-tls"] }
 tokio = { version = "1.54.2", features = ["net", "io-util", "macros", "rt-multi-thread", "time"] }

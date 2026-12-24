@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/engine", "crates/manager", "crates/ipc", "crates/cli"]
+# The patched BitTorrent library: a plain dependency by path, not a
+# [patch], which programs that use these crates wouldn't get.
+exclude = ["vendor"]
 
 [workspace.package]
 version = "0.1.0"
@@ -11,8 +14,3 @@ license = "MIT OR Apache-2.0"
 lto = "thin"
 codegen-units = 1
 strip = "symbols"
-
-# Fixes and additions to the BitTorrent library: see PATCHED.md in each.
-[patch.crates-io]
-librqbit = { path = "vendor/librqbit" }
-librqbit-tracker-comms = { path = "vendor/librqbit-tracker-comms" }

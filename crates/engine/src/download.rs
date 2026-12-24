@@ -440,8 +440,6 @@ impl Src {
 struct Quiet {
     /// What it had sent until then.
     bytes: u64,
-    /// The connections it had.
-    open: usize,
     /// Connections couldn't even be tried, or were turned down: the network
     /// here is gone, or the server restarts. It isn't ignoring us.
     outage: bool,
@@ -594,7 +592,6 @@ impl Book {
         let outage = matches!(err, Error::Http(e) if e.is_connect() && !e.is_timeout());
         let q = s.quiet.get_or_insert(Quiet {
             bytes: s.bytes,
-            open: s.workers,
             outage,
         });
         q.outage |= outage;
@@ -611,8 +608,9 @@ impl Book {
         if let Some(q) = s.quiet.filter(|q| s.bytes > q.bytes) {
             s.quiet = None;
             if !q.outage && opts.auto_connections {
-                // It may have blocked us for opening too many.
-                s.wary = (q.open.min(s.wary) / 2).clamp(1, FIRST_WAVE);
+                // It may have blocked us for opening too many. By now some
+                // have given up, so count from the most there were.
+                s.wary = (s.peak.min(s.wary) / 2).clamp(1, FIRST_WAVE);
             }
             if opts.auto_connections {
                 s.tuner = Tuner::new(now); // find the right number afresh

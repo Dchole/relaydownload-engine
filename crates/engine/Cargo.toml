@@ -9,7 +9,7 @@ aes = "0.9.4"
 base64 = "0.23.1"
 cbc = "0.2.1"
 futures-util = "0.3.34"
-librqbit = { version = "9.1.0", default-features = false, features = ["rust-tls"], optional = true }
+librqbit = { version = "9.1.0", path = "../../vendor/librqbit", default-features = false, features = ["rust-tls"], optional = true }
 md-5 = "0.11.0"
 percent-encoding = "2.3.2"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "stream", "system-proxy", "cookies", "socks"] }
