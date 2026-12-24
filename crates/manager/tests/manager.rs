@@ -1418,3 +1418,46 @@ async fn a_link_that_now_leads_to_a_page_is_not_saved_as_the_file() {
         .exists());
     assert!(!work.join("downloads").join("movie.mkv").exists());
 }
+
+/// Downloads in the list share what is known about a server: once its limit
+/// is found, it never has to refuse one of them, whenever they start.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn downloads_from_a_strict_server_share_its_connections() {
+    let work = temp_dir("strict");
+    let srv = serve(
+        Arc::new(test_data(20 << 20, 51)),
+        ServerOptions {
+            rate: Some(1 << 20),
+            max_conns: Some(2),
+            refuse_with: Some("429 Too Many Requests"),
+            ..Default::default()
+        },
+    )
+    .await;
+    let host = srv.url.split('/').nth(2).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    std::fs::create_dir_all(work.join("data")).unwrap();
+    std::fs::write(
+        work.join("data").join(relay_manager::SERVERS),
+        format!(r#"{{"{host}": {{"limit": 2, "sure": true, "found": {now}, "times": 1}}}}"#),
+    )
+    .unwrap();
+    let m = open(&work);
+    let one = add(&m, &srv.url);
+    let running = |j: &Job| j.status == Status::Downloading && j.downloaded > 0;
+    wait_for(&m, one, 10, running).await;
+    let two = add(&m, &format!("{}?2", srv.url));
+    wait_for(&m, two, 10, running).await;
+    // Both connections are taken: the third says that it waits.
+    let three = add(&m, &format!("{}?3", srv.url));
+    wait_for(&m, three, 10, |j| j.live.detail.contains("other downloads")).await;
+    m.remove(one, true);
+    wait_for(&m, three, 10, running).await;
+    for id in [two, three] {
+        wait_for(&m, id, 40, completed).await;
+    }
+    assert_eq!(srv.stats.refused.load(Ordering::SeqCst), 0);
+}

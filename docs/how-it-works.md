@@ -49,6 +49,19 @@ Some servers limit connections or requests:
 - **The server goes silent altogether:** one connection keeps trying. When the server answers again,
   the number starts from one, and stays at half of what it was or less.
 
+Relay remembers the limits it finds, so that later downloads don't run into them:
+
+- The next download from that server starts with that many connections and isn't refused.
+- Downloads from one server at the same time share its connections. When all are taken, the next
+  download waits for one.
+- A limit is trusted for a day, and for a week once it was found again. After that Relay finds out
+  anew.
+- The list has only the server's name, its limit and when it was found. It's the file `servers.json`
+  in the data folder, never leaves the computer, and can be deleted at any time.
+
+The first download from a server can still be refused. A fixed number of connections (`-c 8`) is
+used as given.
+
 A connection that receives nothing for 5 seconds while others do is replaced (10 seconds when
 nothing arrives at all). That time doubles with each try, up to the timeout you set.
 

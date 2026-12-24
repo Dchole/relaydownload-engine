@@ -48,7 +48,12 @@ cargo run --release -p relay-engine --example download -- https://example.com/fi
 | `max_per_source`, `max_connections` | 16, 32 | the most to one server, and in all |
 | `limit` | none | an `Arc<SpeedLimit>`; downloads that share one share its speed |
 | `patience` | 5 minutes | how long to wait for the network before failing |
+| `servers` | none | an `Arc<ServerLimits>`: remembers how many connections servers take, and shares them between downloads |
 | `events` | none | where to send news, such as a dropped mirror or a refused connection |
+
+With `servers`, call `ServerLimits::make_room` before `plan`, and drop what it returns right before
+`download`: the question about the file needs a connection too. `ServerLimits::open` keeps the limits
+in a file, `ServerLimits::in_memory` only while the program runs.
 
 ### Proxies, logins and browsers
 

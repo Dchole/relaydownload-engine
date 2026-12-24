@@ -14,6 +14,7 @@ use crate::fileio::write_at;
 use crate::limit::SpeedLimit;
 use crate::probe::parse_content_range;
 use crate::schedule::Schedule;
+use crate::servers::{Place, Room, ServerLimits, Share};
 use crate::sources::Target;
 use crate::state;
 use crate::tuning::Tuner;
@@ -75,6 +76,9 @@ const TRIAL_LEFT_FEW: f64 = 3.0;
 const TRIALS_MAX: u32 = 4;
 /// No such trial when the download needs only this many seconds more.
 const TRIAL_LEFT: f64 = 6.0;
+/// A server that goes silent within this many seconds of a refusal did so
+/// because of it, so it is asked for no more than it served.
+const BLOCKED_WITHIN: f64 = 30.0;
 /// A connection silent for this long is replaced while others receive data
 /// ([`Options::read_timeout`] if that is less). Doubled with each try, for
 /// servers that really take that long.
@@ -123,6 +127,10 @@ pub struct Options {
     pub events: Option<mpsc::UnboundedSender<Event>>,
     /// A speed limit, possibly shared with other downloads.
     pub limit: Option<Arc<SpeedLimit>>,
+    /// What is known about how many connections servers take, kept up to
+    /// date with what this download finds out. With `auto_connections` it
+    /// stays within those limits from the start.
+    pub servers: Option<Arc<ServerLimits>>,
 }
 
 impl Default for Options {
@@ -140,6 +148,7 @@ impl Default for Options {
             connect_stagger: Duration::from_millis(5),
             events: None,
             limit: None,
+            servers: None,
         }
     }
 }
@@ -179,6 +188,11 @@ pub enum Event {
 /// See [`Event::Connections`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConnectionNews {
+    /// The server takes no more than this many, as is known from before.
+    Remembered(usize),
+    /// This many are for this download: others use the server too, or did
+    /// until now.
+    Share(usize),
     /// Up to this many are opened, at the start or because the server
     /// accepted the ones before.
     Opening(usize),
@@ -277,6 +291,44 @@ pub async fn download(
             segmented(client, target, size, out, opts, cancel, progress).await
         }
         _ => single_stream(client, target, out, opts, cancel, progress).await,
+    }
+}
+
+/// Wait while other downloads use all the connections the server takes, if
+/// that is known. None when cancelled meanwhile.
+async fn wait_for_place(
+    target: &Target,
+    size: u64,
+    out: &Path,
+    opts: &Options,
+    cancel: &CancellationToken,
+    progress: &watch::Sender<Progress>,
+) -> Option<Option<Room>> {
+    let (Some(servers), true) = (&opts.servers, opts.auto_connections) else {
+        return Some(None);
+    };
+    let url = match target.sources.as_slice() {
+        [] => &target.file.url,
+        [one] => one,
+        _ => return Some(None), // there are other servers
+    };
+    if servers.full(url) {
+        let state_path = with_suffix(out, ".dmstate");
+        let pieces = target.checksums.pieces.as_ref();
+        let missing = state::load(&state_path, size, &target.file.validator, pieces)
+            .map_or(size, |s| {
+                s.segments.iter().map(|(from, to)| to - from).sum()
+            });
+        progress.send_replace(Progress {
+            downloaded: size.saturating_sub(missing),
+            total: Some(size),
+            retrying: Some("waiting for other downloads from this server".into()),
+            ..Progress::default()
+        });
+    }
+    tokio::select! {
+        room = servers.make_room_for(url, FIRST_WAVE) => Some(Some(room)),
+        _ = cancel.cancelled() => None,
     }
 }
 
@@ -399,8 +451,17 @@ struct Src {
     /// It is certain: one more connection by itself was refused too, or the
     /// server says it is full (503).
     ceiling_sure: bool,
+    /// It comes from what was known before, not from a refusal just now.
+    ceiling_known: bool,
     /// The limit the user was told about.
     told: Option<usize>,
+    /// When it last refused a connection.
+    refused_at: Option<f64>,
+    /// Where limits are remembered, what was last noted there, and the last
+    /// share of the server's connections that came from there.
+    place: Option<Place>,
+    noted: Option<(usize, bool)>,
+    share: Option<Share>,
     /// Requests sent and not answered yet.
     asked: usize,
     /// Extra connections being tried above an uncertain limit (0: none), how
@@ -484,7 +545,12 @@ impl Src {
             unanswered: 0,
             ceiling: None,
             ceiling_sure: false,
+            ceiling_known: false,
             told: None,
+            refused_at: None,
+            place: None,
+            noted: None,
+            share: None,
             asked: 0,
             trial: 0,
             next_trial: 1,
@@ -636,9 +702,11 @@ impl Book {
             .filter(|&j| j != i && self.alive(j))
             .map(|j| self.sources[j].want)
             .sum();
+        let share = self.sources[i].share.filter(|s| s.sure);
         opts.max_per_source
             .min(opts.max_connections.saturating_sub(others))
             .min(self.sources[i].wary)
+            .min(share.map_or(usize::MAX, |s| s.connections))
             .max(1)
     }
 
@@ -666,7 +734,14 @@ impl Book {
         if s.trial == 1 && s.streaming >= s.max_streaming.max(1) {
             s.trials_refused += 1;
         }
-        if code == 503 || s.trials_refused >= if limit < FEW { TRIALS_MAX } else { 1 } {
+        // Below a limit known from before it's a bad moment, such as a
+        // connection of the last download that the server still counts.
+        let known = std::mem::take(&mut s.ceiling_known);
+        if known {
+            s.ceiling_sure = false;
+        }
+        s.refused_at = Some(now);
+        if (code == 503 && !known) || s.trials_refused >= if limit < FEW { TRIALS_MAX } else { 1 } {
             s.ceiling_sure = true;
         }
         s.ceiling = Some(limit);
@@ -709,7 +784,9 @@ impl Book {
             TRIAL_LEFT
         };
         if limit >= room {
-            s.ceiling = None; // it was only about their pace
+            // It was only about their pace, or as many as were known before.
+            s.ceiling = s.share.filter(|s| s.sure).map(|_| limit);
+            s.ceiling_sure = s.ceiling.is_some();
             s.tuner = Tuner::new(now);
         } else if now >= s.trial_at && s.streaming >= limit && left > enough {
             s.trial = s.next_trial.min(room - limit);
@@ -752,13 +829,80 @@ impl Book {
         q.outage |= outage;
         s.opening = false;
         s.want = 1;
+        if let (Some(refused), Some(limit)) = (s.refused_at, s.ceiling) {
+            if !outage && now - refused <= BLOCKED_WITHIN {
+                s.ceiling = Some((limit - s.trial.min(limit)).max(1));
+                s.ceiling_sure = true;
+                s.trial = 0;
+            }
+        }
         s.workers > s.want
+    }
+
+    /// Remember what source `i`'s server just showed about its limit, and
+    /// follow what others found out: earlier downloads, or those using it
+    /// at the same time.
+    fn follow_known(&mut self, i: usize, now: f64, opts: &Options) {
+        let s = &mut self.sources[i];
+        let Some(place) = &s.place else { return };
+        if s.refused_at.is_some() && s.trial == 0 && (s.asked == 0 || s.ceiling_sure) {
+            let found = s.ceiling.map(|limit| (limit, s.ceiling_sure));
+            if found != s.noted {
+                s.noted = found;
+                match found {
+                    // Not more than it really served: it may serve others.
+                    Some((limit, sure)) => {
+                        place.learn(limit.min(s.max_streaming), s.streaming, sure)
+                    }
+                    None => place.forget(),
+                }
+            }
+        }
+        let share = place.share();
+        if !opts.auto_connections || share == s.share {
+            return;
+        }
+        if let (Some(new), Some(old)) = (share, s.ceiling) {
+            // The others' connections have to be gone first.
+            if new.connections > old && place.free() < new.connections - old {
+                return;
+            }
+        }
+        let first = s.share.is_none() && s.refused_at.is_none() && s.max_streaming == 0;
+        s.share = share;
+        let Some(share) = share else { return };
+        let limit = share.connections.max(1);
+        if s.ceiling == Some(limit) && s.ceiling_sure == share.sure {
+            return;
+        }
+        // Use all of it: a server that limits connections usually limits
+        // each one's speed too.
+        s.want = if first { s.want.min(limit) } else { limit };
+        s.opening &= s.want < limit;
+        s.ceiling = Some(limit);
+        s.ceiling_sure = share.sure;
+        s.ceiling_known = true;
+        if share.sure {
+            s.told = Some(limit);
+        }
+        s.trial = 0;
+        s.next_trial = 1;
+        s.trials_refused = 0;
+        s.trial_at = now + TRIAL_AFTER;
+        s.tuner = Tuner::new(now);
+        let what = if first {
+            ConnectionNews::Remembered(limit)
+        } else {
+            ConnectionNews::Share(limit)
+        };
+        self.tell(i, now, what, opts);
     }
 
     /// Bring the wanted connections of source `i` up to date with how it
     /// answers: the next wave, more after a refusal, and the return after a
     /// silence. `left` is how many seconds the download still needs.
     fn follow_answers(&mut self, i: usize, now: f64, left: f64, opts: &Options) {
+        self.follow_known(i, now, opts);
         let cap = self.cap(i, opts);
         if self.sources[i]
             .quiet
@@ -872,6 +1016,9 @@ async fn segmented(
     cancel: CancellationToken,
     progress: watch::Sender<Progress>,
 ) -> Result<Outcome> {
+    let Some(room) = wait_for_place(target, size, out, opts, &cancel, &progress).await else {
+        return Ok(Outcome::Paused { resumable: true });
+    };
     let remote = &target.file;
     let part = with_suffix(out, ".part");
     let state_path = with_suffix(out, ".dmstate");
@@ -903,7 +1050,9 @@ async fn segmented(
     }
     for s in sources.iter_mut() {
         s.requested = s.want;
+        s.place = opts.servers.as_ref().and_then(|known| known.enter(&s.url));
     }
+    drop(room);
     let initial: usize = sources.iter().map(|s| s.want).sum();
     if opts.auto_connections {
         for s in sources.iter_mut().filter(|s| s.want > FIRST_WAVE) {
@@ -999,6 +1148,7 @@ async fn segmented(
         let mut b = sh.book.lock().unwrap();
         let mut k = 0;
         for i in 0..b.sources.len() {
+            b.follow_known(i, sh.now(), opts);
             let want = b.sources[i].want;
             b.tell(i, sh.now(), ConnectionNews::Opening(want), opts);
             for _ in 0..want {
@@ -1020,6 +1170,9 @@ async fn segmented(
             _ = tick.tick() => {
                 let rate = speed.update(&sh);
                 control(&sh, &mut workers, rate);
+                if let Some(servers) = &opts.servers {
+                    servers.save();
+                }
                 if sh.book.lock().unwrap().sources.iter().any(|s| s.opening) {
                     tick.reset_after(OPENING_TICK);
                 }
@@ -1547,6 +1700,9 @@ impl<'a> Streaming<'a> {
         let mut b = sh.book.lock().unwrap();
         let s = &mut b.sources[src];
         s.streaming += 1;
+        if let Some(place) = &s.place {
+            place.streaming(true);
+        }
         s.unanswered = 0;
         s.max_streaming = s.max_streaming.max(s.streaming);
         if s.ceiling.is_some_and(|c| s.max_streaming > c) {
@@ -1561,7 +1717,11 @@ impl<'a> Streaming<'a> {
 impl Drop for Streaming<'_> {
     fn drop(&mut self) {
         if let Ok(mut b) = self.sh.book.lock() {
-            b.sources[self.src].streaming -= 1;
+            let s = &mut b.sources[self.src];
+            s.streaming -= 1;
+            if let Some(place) = &s.place {
+                place.streaming(false);
+            }
         }
     }
 }

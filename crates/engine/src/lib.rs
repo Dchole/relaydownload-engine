@@ -48,6 +48,7 @@ mod peek;
 mod probe;
 mod robots;
 mod schedule;
+mod servers;
 mod sources;
 mod state;
 #[cfg(feature = "torrent")]
@@ -73,6 +74,7 @@ pub use peek::{fetch_small, peek, Peek};
 pub use probe::{probe, sanitize_filename, RemoteFile};
 /// The HTTP client library the engine uses, for callers that need its types.
 pub use reqwest;
+pub use servers::{Room, ServerLimits};
 pub use sources::{plan, select_sources, Plan, Rejected, Request, Selection, Target};
 pub use state::adopt as keep_progress_for_new_link;
 #[cfg(feature = "torrent")]

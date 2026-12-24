@@ -59,7 +59,7 @@ use percent_encoding::percent_decode_str;
 use relay_engine::reqwest::Client;
 use relay_engine::{
     download, plan, with_login, Checksum, ClientOptions, Options, Outcome, Progress, Request,
-    SpeedLimit,
+    ServerLimits, SpeedLimit,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -69,6 +69,10 @@ use tokio::runtime::Handle;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
+
+/// The file in the data folder with the connection limits of servers. The
+/// command line uses the same one.
+pub const SERVERS: &str = "servers.json";
 
 /// Cheap to clone; all clones drive the same list.
 #[derive(Clone)]
@@ -86,6 +90,8 @@ struct Inner {
     queue_done: watch::Sender<u64>,
     /// Shared by every web and video download.
     limit: Arc<SpeedLimit>,
+    /// The connection limits of servers, kept from one download to the next.
+    servers: Arc<ServerLimits>,
     /// Each named queue's own, within `limit`.
     queue_limits: Mutex<HashMap<u32, Arc<SpeedLimit>>>,
     /// Where passwords are kept, if not in the settings file.
@@ -320,6 +326,7 @@ impl Manager {
                 rt,
                 data_dir: data_dir.to_owned(),
                 limit,
+                servers: ServerLimits::open(&data_dir.join(SERVERS)),
                 queue_limits: Mutex::new(HashMap::new()),
                 vault,
                 queue_done: watch::channel(0).0,
@@ -2464,6 +2471,19 @@ async fn run_http_once(m: &Manager, id: JobId, cancel: &CancellationToken) -> En
         Ok(c) => c,
         Err(e) => return Ended::Failed(e),
     };
+    // Not while others use all the connections the server takes: it might
+    // refuse, or block us for it.
+    let servers = &m.inner.servers;
+    let first = request.urls.first().cloned().unwrap_or_default();
+    if servers.full(&first) {
+        m.edit(id, |j| {
+            j.live.detail = "Waiting for other downloads from this server".into()
+        });
+    }
+    let room = tokio::select! {
+        room = servers.make_room(&first) => room,
+        _ = cancel.cancelled() => return Ended::Stopped,
+    };
     let plan = tokio::select! {
         r = plan(&client, &request) => match r {
             Ok(p) => p,
@@ -2542,9 +2562,11 @@ async fn run_http_once(m: &Manager, id: JobId, cancel: &CancellationToken) -> En
         max_connections: settings.max_connections.max(1),
         read_timeout: timeout,
         limit: Some(m.limit_for(job.queue)),
+        servers: Some(m.inner.servers.clone()),
         ..Options::default()
     };
     let (tx, rx) = watch::channel(Progress::default());
+    drop(room);
     let mut task = {
         let (target, cancel) = (plan.target, cancel.clone());
         let path = path.clone();

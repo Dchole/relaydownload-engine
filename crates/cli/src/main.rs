@@ -11,8 +11,8 @@ mod ui;
 use clap::Parser;
 use relay_engine::{
     build_client_with, download, is_torrent, plan, with_credentials, BrowserContext, Checksum,
-    ClientOptions, ConnectionNews, Error, Event, Options, Outcome, Progress, Request, SourceStatus,
-    SpeedLimit, Target,
+    ClientOptions, ConnectionNews, Error, Event, Options, Outcome, Progress, Request, ServerLimits,
+    SourceStatus, SpeedLimit, Target,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -715,6 +715,7 @@ async fn download_file(
         max_connections: args.max_connections.max(1),
         read_timeout: timeout,
         events: Some(events_tx),
+        servers: known_servers(),
         limit: args.limit.map(|r| Arc::new(SpeedLimit::new(r.into()))),
         ..Options::default()
     };
@@ -928,6 +929,15 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
     }
 }
 
+/// The connection limits that earlier downloads found, in the data folder:
+/// the app uses the same ones.
+fn known_servers() -> Option<Arc<ServerLimits>> {
+    static KNOWN: OnceLock<Option<Arc<ServerLimits>>> = OnceLock::new();
+    KNOWN
+        .get_or_init(|| Some(ServerLimits::open(&relay_ipc::servers_file()?)))
+        .clone()
+}
+
 /// What happened to a server's connections, for `--verbose`.
 fn connection_news(url: &str, at: Duration, receiving: usize, what: &ConnectionNews) -> String {
     let count = |n: usize| match n {
@@ -935,6 +945,10 @@ fn connection_news(url: &str, at: Duration, receiving: usize, what: &ConnectionN
         n => format!("{n} connections"),
     };
     let what = match what {
+        ConnectionNews::Remembered(n) => {
+            format!("takes at most {} (known from before)", count(*n))
+        }
+        ConnectionNews::Share(n) => format!("{} for this download", count(*n)),
         ConnectionNews::Opening(n) => format!("opening {}", count(*n)),
         ConnectionNews::Refused(code) => format!("refused a connection (HTTP {code})"),
         ConnectionNews::TryingMore(n) => format!("trying {n} more"),

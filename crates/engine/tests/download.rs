@@ -2,7 +2,8 @@ mod common;
 
 use common::{serve, test_data, ServerOptions};
 use relay_engine::{
-    build_client, download, probe, ConnectionNews, Event, Options, Outcome, Progress, Target,
+    build_client, download, probe, ConnectionNews, Event, Options, Outcome, Progress, ServerLimits,
+    Target,
 };
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -36,7 +37,12 @@ async fn fetch(
     cancel: CancellationToken,
 ) -> Outcome {
     let client = build_client(Duration::from_secs(5)).unwrap();
+    let room = match &opts.servers {
+        Some(servers) => Some(servers.make_room(url).await),
+        None => None,
+    };
     let remote = probe(&client, url).await.unwrap();
+    drop(room);
     let (tx, _rx) = watch::channel(Progress::default());
     download(&client, &Target::new(remote), out, opts, cancel, tx)
         .await
@@ -439,4 +445,156 @@ async fn a_strict_server_is_not_asked_again_and_again() {
     assert_eq!(what[0], ConnectionNews::Opening(4));
     assert_eq!(what[1], ConnectionNews::Refused(429));
     assert_eq!(what[2], ConnectionNews::TryingMore(1));
+}
+
+/// Options that use and update `servers`.
+fn remembering(servers: &Arc<ServerLimits>) -> Options {
+    Options {
+        auto_connections: true,
+        read_timeout: Duration::from_secs(5),
+        servers: Some(servers.clone()),
+        ..options(16)
+    }
+}
+
+/// What a server's limit is only has to be found out once: later downloads,
+/// also several at the same time, are never refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_servers_limit_is_remembered() {
+    let data = Arc::new(test_data(30 << 20, 41));
+    let strict = |data: &Arc<Vec<u8>>| {
+        let opts = ServerOptions {
+            rate: Some(1 << 20),
+            max_conns: Some(3),
+            refuse_with: Some("429 Too Many Requests"),
+            ..Default::default()
+        };
+        serve(data.clone(), opts)
+    };
+    let srv = strict(&data).await;
+    let dir = temp_dir("remembered");
+    let file = dir.join("servers.json");
+    let get = |name: &str, servers: &Arc<ServerLimits>| {
+        let (out, opts) = (dir.join(name), remembering(servers));
+        let (url, data) = (srv.url.clone(), data.clone());
+        async move {
+            let outcome = fetch(&url, &out, &opts, CancellationToken::new()).await;
+            assert!(matches!(outcome, Outcome::Completed(_)), "got {outcome:?}");
+            assert_eq!(std::fs::read(&out).unwrap(), *data);
+        }
+    };
+    let first = ServerLimits::open(&file);
+    assert_eq!(first.get(&srv.url), None);
+    get("first", &first).await;
+    let refused = srv.stats.refused.load(Ordering::SeqCst);
+    assert!(refused > 0);
+
+    // Another program, later: two downloads at once share the three.
+    let later = ServerLimits::open(&file);
+    assert_eq!(later.get(&srv.url), Some(3));
+    let started = std::time::Instant::now();
+    tokio::join!(get("second", &later), async {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        get("third", &later).await;
+    });
+    let took = started.elapsed();
+    assert_eq!(srv.stats.refused.load(Ordering::SeqCst), refused);
+    // With 3 connections all the time, 60 MB take 20 seconds.
+    assert!(took < Duration::from_secs(26), "took {took:?}");
+    assert_eq!(later.get(&srv.url), Some(3));
+}
+
+/// A download that finds all connections taken waits for its turn, and can
+/// be paused meanwhile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_downloads_than_connections_take_turns() {
+    let data = Arc::new(test_data(6 << 20, 42));
+    let opts = ServerOptions {
+        rate: Some(1 << 20),
+        max_conns: Some(1),
+        refuse_with: Some("429 Too Many Requests"),
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), opts).await;
+    let dir = temp_dir("turns");
+    let file = dir.join("servers.json");
+    let host = srv.url.split('/').nth(2).unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let known =
+        format!(r#"{{"{host}": {{"limit": 1, "sure": true, "found": {now}, "times": 1}}}}"#);
+    std::fs::write(&file, known).unwrap();
+    let servers = ServerLimits::open(&file);
+    let opts = remembering(&servers);
+    let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+    let pause = CancellationToken::new();
+    // It is known already what is there: only the downloads themselves wait.
+    let client = build_client(Duration::from_secs(5)).unwrap();
+    let target = Target::new(probe(&client, &srv.url).await.unwrap());
+    let start = |out: &std::path::Path, cancel| {
+        let (client, target, opts) = (client.clone(), target.clone(), opts.clone());
+        let (out, tx) = (out.to_owned(), watch::channel(Progress::default()).0);
+        async move { download(&client, &target, &out, &opts, cancel, tx).await }
+    };
+    let (first, second, paused) = tokio::join!(
+        start(&a, CancellationToken::new()),
+        async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            start(&b, CancellationToken::new()).await
+        },
+        async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            let stop = pause.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                stop.cancel();
+            });
+            start(&c, pause).await
+        },
+    );
+    for (outcome, out) in [(first, &a), (second, &b)] {
+        assert!(
+            matches!(outcome, Ok(Outcome::Completed(_))),
+            "got {outcome:?}"
+        );
+        assert_eq!(std::fs::read(out).unwrap(), *data);
+    }
+    assert!(
+        matches!(paused, Ok(Outcome::Paused { resumable: true })),
+        "got {paused:?}"
+    );
+    assert!(!c.exists());
+    assert_eq!(srv.stats.refused.load(Ordering::SeqCst), 0);
+}
+
+/// A server that stops answering soon after a refusal: the next download
+/// stays under the limit, though this one never got to be certain of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_block_after_a_refusal_is_remembered() {
+    let data = Arc::new(test_data(40 << 20, 43));
+    let opts = ServerOptions {
+        rate: Some(1 << 20),
+        max_conns: Some(3),
+        refuse_with: Some("429 Too Many Requests"),
+        block_after_refusals: 1,
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), opts).await;
+    let servers = ServerLimits::in_memory();
+    let out = temp_dir("blocked").join("out.bin");
+    let (opts, stop) = (remembering(&servers), CancellationToken::new());
+    let (outcome, ()) = tokio::join!(fetch(&srv.url, &out, &opts, stop.clone()), async {
+        for _ in 0..200 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if servers.get(&srv.url).is_some() {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_secs(12)).await;
+        stop.cancel();
+    });
+    assert!(matches!(outcome, Outcome::Paused { .. }), "got {outcome:?}");
+    assert_eq!(servers.get(&srv.url), Some(3));
 }

@@ -329,6 +329,15 @@ pub fn data_dir() -> Option<PathBuf> {
     ))
 }
 
+/// The file in a data folder with what is known about servers' connection
+/// limits, shared by the app and the command line.
+pub const SERVERS: &str = "servers.json";
+
+/// That file in the app's data folder.
+pub fn servers_file() -> Option<PathBuf> {
+    Some(data_dir()?.join(SERVERS))
+}
+
 /// Move `old` to `new` if only `old` exists; the folder to use.
 fn move_old_data(old: &Path, new: PathBuf) -> PathBuf {
     if !new.exists() && old.is_dir() && std::fs::rename(old, &new).is_err() {
