@@ -43,7 +43,7 @@ const USEFUL_BEFORE_CUT: u64 = 1024 * 1024;
 /// ("too many requests"): many limit how often requests come, so retrying
 /// each on its own clock only keeps the server saying no.
 const MIN_REQUEST_GAP: Duration = Duration::from_millis(250);
-const MAX_REQUEST_GAP: Duration = Duration::from_secs(2);
+const MAX_REQUEST_GAP: Duration = Duration::from_secs(16);
 /// Damaged pieces blamed on a source before it is dropped. A piece made of
 /// data from several sources spreads the blame over all of them, so a good
 /// source that shares pieces with a bad one is not dropped with it.
@@ -56,6 +56,10 @@ const OPENING_TICK: Duration = Duration::from_millis(40);
 /// many, and so on: a server that limits connections may block an address
 /// after a few refusals, and a program can't tell its limit beforehand.
 const FIRST_WAVE: usize = 4;
+/// From this size on, a server's first connections ask for all the missing
+/// data after their place. Some of what is on its way when they stop earlier is
+/// wasted, which would be much of a small file.
+const LARGE: u64 = 1024 * 1024;
 /// Seconds to wait for the last of a wave before opening the next.
 const WAVE_WAIT: f64 = 0.5;
 /// Seconds without any answer, not even a refusal, before the next wave is
@@ -76,6 +80,11 @@ const TRIAL_LEFT_FEW: f64 = 3.0;
 const TRIALS_MAX: u32 = 4;
 /// No such trial when the download needs only this many seconds more.
 const TRIAL_LEFT: f64 = 6.0;
+/// With a server that answered 429, a part that has a connection already is
+/// divided only this many seconds later, and if it needs this many more:
+/// some limit how many requests they get, too.
+const SPLIT_AFTER: f64 = 3.0;
+const SPLIT_LEFT: f64 = 2.0;
 /// A server that goes silent within this many seconds of a refusal did so
 /// because of it, so it is asked for no more than it served.
 const BLOCKED_WITHIN: f64 = 30.0;
@@ -457,6 +466,8 @@ struct Src {
     told: Option<usize>,
     /// When it last refused a connection.
     refused_at: Option<f64>,
+    /// It answered 429, so it may limit how many requests it gets.
+    counts_requests: bool,
     /// Where limits are remembered, what was last noted there, and the last
     /// share of the server's connections that came from there.
     place: Option<Place>,
@@ -507,6 +518,7 @@ impl Src {
     /// them out more. A burst of refusals counts once, as one reply would.
     fn too_fast(&mut self, sent: Instant) {
         let now = Instant::now();
+        self.counts_requests = true;
         if self.gap_raised.is_none_or(|t| sent >= t) {
             self.request_gap = (self.request_gap * 2).clamp(MIN_REQUEST_GAP, MAX_REQUEST_GAP);
             self.gap_raised = Some(now);
@@ -548,6 +560,7 @@ impl Src {
             ceiling_known: false,
             told: None,
             refused_at: None,
+            counts_requests: false,
             place: None,
             noted: None,
             share: None,
@@ -676,7 +689,14 @@ impl Book {
         let rates: Vec<f64> = self.sources.iter().map(|s| s.conn_rate).collect();
         // Splitting a segment costs a request, which a server that says
         // they come too fast would rather not get.
-        let split = self.sources[*src].request_gap.is_zero() || self.sources[*src].trial > 0;
+        let s = &self.sources[*src];
+        let split = match s.refused_at {
+            _ if s.trial > 0 => Some(0.0),
+            Some(refused) if s.counts_requests && s.ceiling.is_some() => {
+                (now - refused >= SPLIT_AFTER).then_some(SPLIT_LEFT)
+            }
+            _ => s.request_gap.is_zero().then_some(0.0),
+        };
         let rate = |i: usize| rates.get(i).copied().unwrap_or(0.0);
         let seg = self.schedule.claim_by(worker, *src, rate, split, now)?;
         if self.schedule.get(seg).avoid.contains(src) {
@@ -1472,6 +1492,8 @@ enum Fetched {
     /// Wait this long before trying again. Others are working, so the
     /// segment goes back meanwhile: it isn't held up by a waiting connection.
     Backoff(Duration),
+    /// The same, before it even asked: it isn't its turn for a request.
+    NotYet(Duration),
 }
 
 /// Data arrived lately, so other connections are working.
@@ -1529,7 +1551,7 @@ async fn worker(id: usize, mut src: usize, delay: Duration, sh: Arc<Shared>) {
         sh.book.lock().unwrap().schedule.release(seg);
         match result {
             Ok(Fetched::Done) => {}
-            Ok(Fetched::Backoff(delay)) => {
+            Ok(Fetched::Backoff(delay) | Fetched::NotYet(delay)) => {
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {}
                     _ = sh.stop.cancelled() => {}
@@ -1562,6 +1584,10 @@ async fn fetch_with_retries(
         let before = sh.book.lock().unwrap().schedule.get(seg).pos;
         let mut sent = Instant::now();
         let err = match fetch(sh, seg, *src, attempt, &mut sent).await {
+            Ok(Fetched::NotYet(delay)) => {
+                *streak = attempt;
+                return Ok(Fetched::NotYet(delay));
+            }
             Ok(f) => {
                 // Healthy again only once a request ends cleanly: a source
                 // that sends a little and then cuts off every time is broken.
@@ -1657,9 +1683,10 @@ async fn fetch_with_retries(
             return Ok(Fetched::GaveUp);
         }
         let delay = if busy {
+            // Twice as long each time: each refusal may bring a block nearer.
             // Spread out, so the retries don't arrive as another burst.
             let jitter = (seg as u64 * 97 + attempt as u64 * 31) % 400;
-            Duration::from_millis(500 * attempt.min(20) as u64 + jitter)
+            Duration::from_millis((500 << (attempt - 1).min(5)) + jitter)
         } else if attempt == 1 {
             Duration::from_millis(200)
         } else {
@@ -1779,16 +1806,6 @@ async fn fetch(
     attempt: u32,
     sent: &mut Instant,
 ) -> Result<Fetched> {
-    let (start, end, url) = {
-        let mut b = sh.book.lock().unwrap();
-        let s = b.schedule.get_mut(seg);
-        s.source = Some(src);
-        let (pos, end) = (s.pos, s.end);
-        (pos, end, b.sources[src].url.clone())
-    };
-    if start >= end {
-        return Ok(Fetched::Done);
-    }
     loop {
         let wait = {
             let mut b = sh.book.lock().unwrap();
@@ -1801,17 +1818,45 @@ async fn fetch(
         if wait.is_zero() {
             break;
         }
+        if others_deliver(sh) {
+            // Don't hold the segment: one that is running may get to it.
+            return Ok(Fetched::NotYet(wait));
+        }
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
             _ = sh.stop.cancelled() => return Ok(Fetched::Done),
         }
     }
+    let (start, reach, url) = {
+        let mut b = sh.book.lock().unwrap();
+        let sg = b.schedule.get_mut(seg);
+        sg.source = Some(src);
+        let (start, end) = (sg.pos, sg.end);
+        if start >= end {
+            return Ok(Fetched::Done);
+        }
+        // Ask for more than the segment when what follows may stay free: the
+        // connections after this one may be refused, or were already.
+        let s = &b.sources[src];
+        let first = sh.size >= LARGE
+            && !s.ceiling_sure
+            && s.want <= FIRST_WAVE
+            && (s.opening || (s.max_streaming == 0 && s.refused_at.is_none()));
+        let reach = if first {
+            b.schedule.missing_end(seg)
+        } else if s.ceiling.is_some() {
+            b.schedule.stretch_end(seg, src)
+        } else {
+            end
+        };
+        (start, reach, s.url.clone())
+    };
     *sent = Instant::now();
     let asked = Asked::start(sh, src);
     let request = sh
         .client
         .get(&url)
-        .header(header::RANGE, format!("bytes={}-{}", start, end - 1))
+        .header(header::RANGE, format!("bytes={}-{}", start, reach - 1))
         .send();
     let Some(resp) = unless_idle(sh, seg, attempt, request).await? else {
         return Ok(Fetched::Done);
@@ -1874,25 +1919,34 @@ async fn fetch(
                 sources,
                 ..
             } = &mut *b;
-            let sg = schedule.get_mut(seg);
-            // The tail may have been handed to another connection meanwhile.
-            let n = (chunk.len() as u64).min(sg.remaining());
-            let pos = sg.pos;
             let mut complete = Vec::new();
-            if n > 0 {
-                write_at(&sh.file, &chunk[..n as usize], pos)?;
-                sh.data_arrived();
-                sg.pos += n;
-                sh.done.fetch_add(n, Ordering::Relaxed);
-                sh.fetched.fetch_add(n, Ordering::Relaxed);
-                sources[src].bytes += n;
-                if let Some(pb) = pieces {
-                    complete = pb.wrote(pos, pos + n, sh.size, src);
+            let mut rest = &chunk[..];
+            let sg = loop {
+                let sg = schedule.get_mut(seg);
+                // The tail may have been handed to another connection
+                // meanwhile.
+                let n = (rest.len() as u64).min(sg.remaining());
+                let pos = sg.pos;
+                if n > 0 {
+                    write_at(&sh.file, &rest[..n as usize], pos)?;
+                    sh.data_arrived();
+                    sg.pos += n;
+                    sh.done.fetch_add(n, Ordering::Relaxed);
+                    sh.fetched.fetch_add(n, Ordering::Relaxed);
+                    sources[src].bytes += n;
+                    if let Some(pb) = pieces {
+                        complete.extend(pb.wrote(pos, pos + n, sh.size, src));
+                    }
+                    rest = &rest[n as usize..];
                 }
-            }
+                // On into what follows, if no other connection has it.
+                if schedule.get(seg).remaining() > 0 || !schedule.run_on(seg, src, reach) {
+                    break schedule.get(seg);
+                }
+            };
             // Others took over the rest of what was asked for, so this closes
             // the connection. A server at its limit may need a moment for it.
-            let limited = sg.end < end && sources[src].ceiling.is_some();
+            let limited = sg.end < reach && sources[src].ceiling.is_some();
             (sg.remaining() == 0, limited, complete)
         };
         for i in complete {

@@ -48,6 +48,9 @@ pub struct ServerOptions {
     /// many refusals nobody gets an answer any more (0: never).
     pub refuse_with: Option<&'static str>,
     pub block_after_refusals: usize,
+    /// Let through only this many requests after the probe; the others get
+    /// 429, and `block_after_refusals` holds for them too.
+    pub max_requests: Option<usize>,
     /// Answer 429 to this many requests after the probe, like a server that
     /// limits how fast requests may come.
     pub too_many_first: usize,
@@ -102,6 +105,7 @@ pub struct Stats {
     pub too_many: AtomicUsize,
     /// Requests refused with 429 because of `min_request_gap`.
     pub too_soon: AtomicUsize,
+    let_through: AtomicUsize,
     last_let_through: std::sync::Mutex<Option<std::time::Instant>>,
     /// Requests that carried a `Cookie` header.
     pub with_cookie: AtomicUsize,
@@ -285,20 +289,28 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
         if !hold(&sock, || stats.is_blocked()).await {
             return;
         }
-        if let Some(max) = opts.max_conns {
-            if stats.sending.load(Ordering::SeqCst) >= max {
-                let refused = stats.refused.fetch_add(1, Ordering::SeqCst) + 1;
-                if refused == opts.block_after_refusals {
-                    *stats.blocked_until.lock().unwrap() =
-                        Some(std::time::Instant::now() + Duration::from_secs(3600));
-                }
-                let status = opts.refuse_with.unwrap_or("503 Service Unavailable");
-                let busy = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
-                if sock.write_all(busy.as_bytes()).await.is_err() {
-                    return;
-                }
-                continue;
+        let full = opts
+            .max_conns
+            .is_some_and(|max| stats.sending.load(Ordering::SeqCst) >= max);
+        let spent = opts.max_requests.is_some_and(|max| {
+            request_no > 0 && stats.let_through.fetch_add(1, Ordering::SeqCst) >= max
+        });
+        if full || spent {
+            let refused = stats.refused.fetch_add(1, Ordering::SeqCst) + 1;
+            if refused == opts.block_after_refusals {
+                *stats.blocked_until.lock().unwrap() =
+                    Some(std::time::Instant::now() + Duration::from_secs(3600));
             }
+            let status = match opts.refuse_with {
+                _ if spent => "429 Too Many Requests",
+                Some(status) => status,
+                None => "503 Service Unavailable",
+            };
+            let busy = format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\n\r\n");
+            if sock.write_all(busy.as_bytes()).await.is_err() {
+                return;
+            }
+            continue;
         }
         let (start, end, status) = match range {
             Some((a, b)) if !opts.no_ranges && a <= b => (a, b, "206 Partial Content"),

@@ -457,6 +457,31 @@ fn remembering(servers: &Arc<ServerLimits>) -> Options {
     }
 }
 
+/// A server that lets only a few requests through and blocks whoever keeps
+/// asking: the connections it accepted carry on to the end of the file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_few_requests_are_enough() {
+    for max in [3, 4] {
+        let data = Arc::new(test_data(16 << 20, 44));
+        let opts = ServerOptions {
+            rate: Some(1 << 20),
+            max_requests: Some(max),
+            block_after_refusals: 8,
+            ..Default::default()
+        };
+        let srv = serve(data.clone(), opts).await;
+        let out = temp_dir(&format!("few-requests-{max}")).join("out.bin");
+        let opts = remembering(&ServerLimits::in_memory());
+        let get = fetch(&srv.url, &out, &opts, CancellationToken::new());
+        let outcome = tokio::time::timeout(Duration::from_secs(40), get).await;
+        let outcome = outcome.expect("it got stuck");
+        assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+        assert!(std::fs::read(&out).unwrap() == *data);
+        let refused = srv.stats.refused.load(Ordering::SeqCst);
+        assert!(refused < 8, "refused {refused} times");
+    }
+}
+
 /// What a server's limit is only has to be found out once: later downloads,
 /// also several at the same time, are never refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

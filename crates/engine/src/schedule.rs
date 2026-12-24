@@ -138,12 +138,12 @@ impl Schedule {
     }
 
     /// Give `worker`, which downloads from `source`, something to download:
-    /// the largest unclaimed segment (preferring ones `source` has not sent
-    /// damaged data for) or, if every segment is taken, the second half of the
+    /// an unclaimed segment (preferring ones `source` has not sent damaged
+    /// data for) or, if every segment is taken, the second half of the
     /// largest one.
     #[cfg(test)]
     pub fn claim(&mut self, worker: usize, source: usize) -> Option<usize> {
-        self.claim_by(worker, source, |_| 0.0, true, 0.0)
+        self.claim_by(worker, source, |_| 0.0, Some(0.0), 0.0)
     }
 
     /// [`claim`](Self::claim), knowing how fast one connection to each source
@@ -151,25 +151,17 @@ impl Schedule {
     /// When every segment is taken, the one that would finish last is split
     /// so that both connections finish together: a faster newcomer takes more
     /// than half, and all of it from a connection that is stuck or crawls.
-    /// Without `split`, only a free segment is taken, or one from a connection
-    /// that is stuck or crawls.
+    /// Only one that needs more than `split` seconds, or the rest of one whose
+    /// connection is stuck or crawls; with None, none of the others.
     pub fn claim_by(
         &mut self,
         worker: usize,
         source: usize,
         rate: impl Fn(usize) -> f64,
-        split: bool,
+        split: Option<f64>,
         now: f64,
     ) -> Option<usize> {
-        let free = |clean: bool| {
-            (0..self.segments.len())
-                .filter(|&i| {
-                    let s = &self.segments[i];
-                    s.owner.is_none() && s.remaining() > 0 && !(clean && s.avoid.contains(&source))
-                })
-                .max_by_key(|&i| self.segments[i].remaining())
-        };
-        let free = free(true).or_else(|| free(false));
+        let free = self.free(Some(source)).or_else(|| self.free(None));
         if let Some(i) = free {
             let s = &mut self.segments[i];
             s.owner = Some(worker);
@@ -186,7 +178,8 @@ impl Schedule {
         let (victim, share, _) = (0..self.segments.len())
             .filter_map(|i| {
                 let (share, left) = self.share(&self.segments[i], &rate, mine, answer, now)?;
-                (split || matches!(share, Share::Whole)).then_some((i, share, left))
+                let taken = matches!(share, Share::Whole) || split.is_some_and(|secs| left > secs);
+                taken.then_some((i, share, left))
             })
             .max_by(|a, b| a.2.total_cmp(&b.2))?;
         let v = &mut self.segments[victim];
@@ -209,6 +202,90 @@ impl Schedule {
         v.end = mid; // the victim's connection stops here
         self.segments.push(tail);
         Some(self.segments.len() - 1)
+    }
+
+    /// The free segment to start with, leaving out those that `not_from` sent
+    /// damaged data for. A connection can run on into free segments right
+    /// after its own ([`run_on`](Self::run_on)), so the next one starts far
+    /// from the others: in the middle of the longest stretch that one has
+    /// before it, or at the beginning of a stretch that none leads to.
+    fn free(&self, not_from: Option<usize>) -> Option<usize> {
+        let mut free: Vec<usize> = (0..self.segments.len())
+            .filter(|&i| {
+                let s = &self.segments[i];
+                let bad = not_from.is_some_and(|source| s.avoid.contains(&source));
+                s.owner.is_none() && s.remaining() > 0 && !bad
+            })
+            .collect();
+        free.sort_by_key(|&i| self.segments[i].pos);
+        let seg = |i: usize| &self.segments[i];
+        let mut best: Option<(u64, usize)> = None;
+        for stretch in free.chunk_by(|&a, &b| seg(a).end == seg(b).pos) {
+            let (start, end) = (seg(stretch[0]).pos, seg(stretch[stretch.len() - 1]).end);
+            let mut taken = self.segments.iter().filter(|s| s.owner.is_some());
+            let (first, gain) = match taken.find(|s| s.end == start && s.remaining() > 0) {
+                Some(before) => {
+                    let middle = before.pos + (end - before.pos) / 2;
+                    let far = stretch.iter().min_by_key(|&&i| seg(i).pos.abs_diff(middle));
+                    (*far.unwrap_or(&stretch[0]), end - middle)
+                }
+                None => (stretch[0], end - start),
+            };
+            if best.is_none_or(|(most, _)| gain > most) {
+                best = Some((gain, first));
+            }
+        }
+        best.map(|(_, i)| i)
+    }
+
+    /// Where the free stretch right after segment `id` ends, for a connection
+    /// to `source`: the end of `id` itself when nothing after it is free.
+    pub fn stretch_end(&self, id: usize, source: usize) -> u64 {
+        let mut end = self.segments[id].end;
+        while let Some(i) = self.next_free(end, source) {
+            end = self.segments[i].end;
+        }
+        end
+    }
+
+    /// Where the missing data after segment `id` ends, whoever is getting it.
+    pub fn missing_end(&self, id: usize) -> u64 {
+        let mut end = self.segments[id].end;
+        let next = |pos| {
+            let mut rest = self.segments.iter();
+            rest.find(|s| s.pos == pos && s.remaining() > 0)
+        };
+        while let Some(s) = next(end) {
+            end = s.end;
+        }
+        end
+    }
+
+    fn next_free(&self, pos: u64, source: usize) -> Option<usize> {
+        self.segments.iter().position(|s| {
+            s.pos == pos && s.owner.is_none() && s.remaining() > 0 && !s.avoid.contains(&source)
+        })
+    }
+
+    /// Let the connection to `source` that finished segment `id` go on with
+    /// the free one right after it, if that ends by `reach`: data it asked
+    /// for already, so it saves a request. Returns whether it can.
+    pub fn run_on(&mut self, id: usize, source: usize, reach: u64) -> bool {
+        let next = self.next_free(self.segments[id].end, source);
+        let Some(next) = next.filter(|&i| i != id && self.segments[i].end <= reach) else {
+            return false;
+        };
+        let next = &mut self.segments[next];
+        let (end, avoid) = (next.end, std::mem::take(&mut next.avoid));
+        next.pos = end;
+        let s = &mut self.segments[id];
+        s.end = end;
+        for source in avoid {
+            if !s.avoid.contains(&source) {
+                s.avoid.push(source);
+            }
+        }
+        true
     }
 
     /// How many seconds `source` usually takes to answer (0: not known yet).
@@ -436,8 +513,8 @@ mod tests {
         // Source 0 sends 1 unit/s a connection, source 1 sends 3.
         let rate = |s: usize| if s == 0 { 1.0 } else { 3.0 };
         let mut s = Schedule::split(1000, 1, 10);
-        s.claim_by(0, 0, rate, true, 0.0);
-        let c = s.claim_by(1, 1, rate, true, 0.0).unwrap();
+        s.claim_by(0, 0, rate, Some(0.0), 0.0);
+        let c = s.claim_by(1, 1, rate, Some(0.0), 0.0).unwrap();
         // The slow one keeps a quarter, so both finish together.
         assert_eq!(s.get(0).end, 250);
         assert_eq!((s.get(c).pos, s.get(c).end), (250, 1000));
@@ -449,9 +526,9 @@ mod tests {
         let mut s = Schedule::split(1000, 2, 10);
         let a = s.claim(0, 0).unwrap();
         let b = s.claim(1, 0).unwrap();
-        assert!(s.claim_by(2, 0, |_| 0.0, false, 0.0).is_none());
+        assert!(s.claim_by(2, 0, |_| 0.0, None, 0.0).is_none());
         s.release(a);
-        assert_eq!(s.claim_by(2, 0, |_| 0.0, false, 0.0), Some(a));
+        assert_eq!(s.claim_by(2, 0, |_| 0.0, None, 0.0), Some(a));
         assert_ne!(a, b);
     }
 
@@ -459,11 +536,11 @@ mod tests {
     fn splits_the_segment_that_would_finish_last() {
         let rate = |s: usize| if s == 0 { 1.0 } else { 4.0 };
         let mut s = Schedule::split(1000, 2, 10);
-        let slow = s.claim_by(0, 0, rate, true, 0.0).unwrap(); // 500 bytes at 1/s: 500 s
-        let fast = s.claim_by(1, 1, rate, true, 0.0).unwrap(); // 500 bytes at 4/s: 125 s
+        let slow = s.claim_by(0, 0, rate, Some(0.0), 0.0).unwrap(); // 500 bytes at 1/s: 500 s
+        let fast = s.claim_by(1, 1, rate, Some(0.0), 0.0).unwrap(); // 500 bytes at 4/s: 125 s
         s.get_mut(slow).pos += 200; // 300 left at 1/s still outlasts 500 at 4/s
         let end = s.get(slow).end;
-        let c = s.claim_by(2, 1, rate, true, 0.0).unwrap();
+        let c = s.claim_by(2, 1, rate, Some(0.0), 0.0).unwrap();
         assert_eq!(s.get(c).end, end, "took from the slow one's segment");
         assert_eq!(
             s.get(fast).remaining(),
@@ -503,23 +580,23 @@ mod tests {
         const MB: u64 = 1_000_000;
         let usual = |_: usize| 1e6;
         let mut s = Schedule::split(4 * MB, 2, 512 * 1024);
-        let a = s.claim_by(0, 0, usual, true, 0.0).unwrap();
-        let b = s.claim_by(1, 0, usual, true, 0.0).unwrap();
+        let a = s.claim_by(0, 0, usual, Some(0.0), 0.0).unwrap();
+        let b = s.claim_by(1, 0, usual, Some(0.0), 0.0).unwrap();
         // `a` sends 1.9 MB and stops; `b` finishes.
         run(&mut s, 0.0, 2.0, &[(a, 950_000), (b, MB)]);
         s.release(b);
-        assert_eq!(s.claim_by(2, 0, usual, true, 2.0), None, "nearly done");
+        assert_eq!(s.claim_by(2, 0, usual, Some(0.0), 2.0), None, "nearly done");
         run(&mut s, 2.0, 5.0, &[]);
         assert_eq!(s.claimable(0, usual, 5.0), 1);
-        let c = s.claim_by(2, 0, usual, true, 5.0).unwrap();
+        let c = s.claim_by(2, 0, usual, Some(0.0), 5.0).unwrap();
         assert_eq!(s.get(a).remaining(), 0);
         assert_eq!(s.get(c).remaining(), 100_000);
         // The newcomer isn't stuck itself just because it waits for an answer,
         // and gets longer than the first one did.
         run(&mut s, 5.0, 8.0, &[]);
-        assert_eq!(s.claim_by(3, 0, usual, true, 8.0), None);
+        assert_eq!(s.claim_by(3, 0, usual, Some(0.0), 8.0), None);
         run(&mut s, 8.0, 10.0, &[]);
-        assert!(s.claim_by(3, 0, usual, true, 10.0).is_some());
+        assert!(s.claim_by(3, 0, usual, Some(0.0), 10.0).is_some());
     }
 
     #[test]
@@ -528,25 +605,25 @@ mod tests {
         let usual = |_| 1e6;
         // Connections 0 and 1 are answered after 3 seconds.
         let mut s = Schedule::split(40 * MB, 4, 100_000);
-        let a = s.claim_by(0, 0, usual, true, 0.0).unwrap();
-        let b = s.claim_by(1, 0, usual, true, 0.0).unwrap();
+        let a = s.claim_by(0, 0, usual, Some(0.0), 0.0).unwrap();
+        let b = s.claim_by(1, 0, usual, Some(0.0), 0.0).unwrap();
         s.measure(0.1);
         s.get_mut(a).pos += 100_000;
         s.get_mut(b).pos += 100_000;
         s.measure(3.0);
         // 2 and 3 have been waiting for 2.9: no reason to take their parts.
-        s.claim_by(2, 0, usual, true, 3.0).unwrap();
-        s.claim_by(3, 0, usual, true, 3.0).unwrap();
+        s.claim_by(2, 0, usual, Some(0.0), 3.0).unwrap();
+        s.claim_by(3, 0, usual, Some(0.0), 3.0).unwrap();
         s.get_mut(a).pos = s.get(a).end;
         s.get_mut(b).pos = s.get(b).end;
-        let c = s.claim_by(4, 0, usual, true, 5.9).unwrap();
+        let c = s.claim_by(4, 0, usual, Some(0.0), 5.9).unwrap();
         // The other one works alone for 3 seconds: 6.5 of 10 MB stay with it.
         assert_eq!(s.get(c).remaining(), 3_500_000);
         // Nor is there a point in splitting what is done in under 3 seconds.
         let mut s = Schedule::split(2 * MB, 1, 100_000);
         s.answers = vec![3.0];
-        s.claim_by(0, 0, usual, true, 0.0).unwrap();
-        assert_eq!(s.claim_by(1, 0, usual, true, 0.0), None);
+        s.claim_by(0, 0, usual, Some(0.0), 0.0).unwrap();
+        assert_eq!(s.claim_by(1, 0, usual, Some(0.0), 0.0), None);
         assert_eq!(s.claimable(0, usual, 0.0), 0);
     }
 
@@ -554,7 +631,7 @@ mod tests {
     fn a_small_segment_that_takes_long_gets_a_new_connection() {
         // 600 KB left at 8 KB/s, and no connection was ever faster.
         let mut s = Schedule::split(600_000, 1, 512 * 1024);
-        s.claim_by(0, 0, |_| 8e3, true, 0.0).unwrap();
+        s.claim_by(0, 0, |_| 8e3, Some(0.0), 0.0).unwrap();
         assert_eq!(s.claimable(0, |_| 8e3, 0.0), 1);
         assert_eq!(s.claimable(0, |_| 1e6, 0.0), 0, "soon done");
     }
@@ -564,12 +641,12 @@ mod tests {
         const MB: u64 = 1_000_000;
         let usual = |_: usize| 1e6;
         let mut s = Schedule::split(8 * MB, 2, 512 * 1024);
-        let a = s.claim_by(0, 0, usual, true, 0.0).unwrap();
-        let b = s.claim_by(1, 0, usual, true, 0.0).unwrap();
+        let a = s.claim_by(0, 0, usual, Some(0.0), 0.0).unwrap();
+        let b = s.claim_by(1, 0, usual, Some(0.0), 0.0).unwrap();
         run(&mut s, 0.0, 2.0, &[(a, 8_000), (b, MB)]);
-        s.claim_by(2, 0, usual, false, 2.0).unwrap();
+        s.claim_by(2, 0, usual, None, 2.0).unwrap();
         assert_eq!(s.get(a).remaining(), 0);
-        assert_eq!(s.claim_by(3, 0, usual, false, 2.0), None, "b is fine");
+        assert_eq!(s.claim_by(3, 0, usual, None, 2.0), None, "b is fine");
     }
 
     #[test]
@@ -577,21 +654,21 @@ mod tests {
         const MB: u64 = 1_000_000;
         let usual = |_: usize| 1e6;
         let mut s = Schedule::split(6 * MB, 2, 512 * 1024);
-        let a = s.claim_by(0, 0, usual, true, 0.0).unwrap();
-        let b = s.claim_by(1, 0, usual, true, 0.0).unwrap();
+        let a = s.claim_by(0, 0, usual, Some(0.0), 0.0).unwrap();
+        let b = s.claim_by(1, 0, usual, Some(0.0), 0.0).unwrap();
         run(&mut s, 0.0, 2.0, &[(a, 8_000), (b, MB)]);
         // Too slow to be worth keeping even a small part of it.
         let end = s.get(a).end;
-        let c = s.claim_by(2, 0, usual, true, 2.0).unwrap();
+        let c = s.claim_by(2, 0, usual, Some(0.0), 2.0).unwrap();
         assert_eq!(s.get(a).remaining(), 0);
         assert_eq!(s.get(c).end, end);
         assert_eq!(s.get(b).remaining(), MB, "a normal one keeps its work");
         // One at half speed shares: it keeps a third.
         let mut s = Schedule::split(3 * MB, 1, 512 * 1024);
-        let a = s.claim_by(0, 0, usual, true, 0.0).unwrap();
+        let a = s.claim_by(0, 0, usual, Some(0.0), 0.0).unwrap();
         run(&mut s, 0.0, 2.0, &[(a, MB / 2)]);
         s.answers.clear(); // as if the new one started at once
-        s.claim_by(1, 0, usual, true, 2.0).unwrap();
+        s.claim_by(1, 0, usual, Some(0.0), 2.0).unwrap();
         let kept = s.get(a).remaining();
         assert!((600_000..740_000).contains(&kept), "kept {kept}");
     }
@@ -633,5 +710,45 @@ mod tests {
             3,
             "two halves big enough to split, plus the 0..100 tail"
         );
+    }
+
+    #[test]
+    fn a_connection_runs_on_into_free_segments() {
+        let mut s = Schedule::split(1600, 16, 1);
+        let a = s.claim(0, 0).unwrap();
+        assert_eq!(s.get(a).pos, 0);
+        // The next one starts in the middle of what lies before the first.
+        let b = s.claim(1, 0).unwrap();
+        assert_eq!(s.get(b).pos, 800);
+        assert_eq!(s.stretch_end(a, 0), 800);
+        assert_eq!(s.stretch_end(b, 0), 1600);
+        assert_eq!(s.missing_end(a), 1600);
+        s.get_mut(a).pos = 100;
+        assert!(!s.run_on(a, 0, 150), "past what it asked for");
+        assert!(s.run_on(a, 0, 1600));
+        assert_eq!((s.get(a).pos, s.get(a).end), (100, 200));
+        for _ in 0..6 {
+            s.get_mut(a).pos = s.get(a).end;
+            assert!(s.run_on(a, 0, 1600));
+        }
+        s.get_mut(a).pos = 800;
+        assert!(!s.run_on(a, 0, 1600), "the other connection has the next");
+        s.get_mut(a).pos = 750;
+        s.get_mut(b).pos = 850;
+        let mut ranges = s.remaining_ranges();
+        ranges.sort();
+        assert_eq!(ranges[..3], [(750, 800), (850, 900), (900, 1000)]);
+    }
+
+    #[test]
+    fn a_connection_does_not_run_on_into_what_its_source_damaged() {
+        let mut s = Schedule::split(100, 1, 1);
+        let a = s.claim(0, 0).unwrap();
+        s.get_mut(a).pos = 100;
+        s.add(100, 200, vec![0]);
+        assert_eq!(s.stretch_end(a, 0), 100);
+        assert!(!s.run_on(a, 0, 200));
+        assert!(s.run_on(a, 1, 200));
+        assert_eq!(s.get(a).avoid, [0]);
     }
 }

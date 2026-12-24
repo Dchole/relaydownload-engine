@@ -28,6 +28,10 @@ place in the `.part` file. When one finishes, it takes over some of the part tha
 last, divided by how fast the two are. From a connection that is stuck or crawls it takes
 everything, so the end isn't held up by one slow connection.
 
+The first connections ask for all the missing data after their place, and stop where another one
+started. If the server refuses the others, they carry on without a new request. Files under 1 MiB
+are asked for part by part, because stopping early wastes some data.
+
 Connections use HTTP/1.1, also where a server offers HTTP/2. HTTP/2 would carry all parts over a
 single connection, and then a limit on that connection's speed would slow down the whole file.
 
@@ -42,9 +46,11 @@ Some servers limit connections or requests:
 
 - **HTTP 503** ("busy"): the server gets no more connections than it has accepted at once.
 - **HTTP 429** ("too many requests"): the same at first, and new requests are spaced out, from a
-  quarter of a second to two seconds apart. Three seconds later one more connection is tried. If
-  it's accepted, more follow. If it's refused, that number is the server's limit, and Relay doesn't
-  ask again. A server that takes only one or two gets a few more tries, further and further apart.
+  quarter of a second to 16 seconds apart: some servers count requests, and block an address that
+  keeps asking. Meanwhile the connections it accepted run on into the parts that are left. Three
+  seconds later one more connection is tried. If it's accepted, more follow. If it's refused, that
+  number is the server's limit, and Relay doesn't ask again. A server that takes only one or two
+  gets a few more tries, further and further apart.
 - **New connections aren't answered:** after three in a row, no more are opened for a while.
 - **The server goes silent altogether:** one connection keeps trying. When the server answers again,
   the number starts from one, and stays at half of what it was or less.
