@@ -57,11 +57,22 @@ const OPENING_TICK: Duration = Duration::from_millis(40);
 const FIRST_WAVE: usize = 4;
 /// Seconds to wait for the last of a wave before opening the next.
 const WAVE_WAIT: f64 = 0.5;
+/// Seconds without any answer, not even a refusal, before the next wave is
+/// opened regardless: some servers just take long to answer.
+const SLOW_ANSWER: f64 = 1.0;
 /// The most connections for a server that went silent on us.
 const WARY_MAX: usize = 8;
 /// Seconds after a refusal (HTTP 429) before one more connection is tried,
 /// to learn whether it was about their number or about how fast they came.
 const TRIAL_AFTER: f64 = 3.0;
+/// With fewer connections than this, one refused trial proves little: the
+/// next ones follow after pauses twice as long each time. There is much to
+/// gain too, so the first one comes sooner, and closer to the end…
+const FEW: usize = 3;
+const TRIAL_AFTER_FEW: f64 = 1.0;
+const TRIAL_LEFT_FEW: f64 = 3.0;
+/// …until this many were refused.
+const TRIALS_MAX: u32 = 4;
 /// No such trial when the download needs only this many seconds more.
 const TRIAL_LEFT: f64 = 6.0;
 /// A connection silent for this long is replaced while others receive data
@@ -352,10 +363,15 @@ struct Src {
     /// It is certain: one more connection by itself was refused too, or the
     /// server says it is full (503).
     ceiling_sure: bool,
+    /// The limit the user was told about.
+    told: Option<usize>,
+    /// Requests sent and not answered yet.
+    asked: usize,
     /// Extra connections being tried above an uncertain limit (0: none), how
     /// many to try next, and when.
     trial: usize,
     next_trial: usize,
+    trials_refused: u32,
     trial_at: f64,
     /// Connections currently receiving data, and the most there have been.
     streaming: usize,
@@ -401,13 +417,15 @@ impl Src {
         self.last_request = Some(self.last_request.map_or(now, |t| t.max(now)));
     }
 
-    /// A request was let through: the gap can shrink again, but not to
-    /// nothing while more connections are being tried after a refusal.
+    /// A request was let through: the gap can shrink again. Only a little,
+    /// and not to nothing, while more connections are being tried after a
+    /// refusal: half the gap would often be too fast again.
     fn accepted(&mut self) {
-        self.request_gap /= 2;
-        if self.ceiling.is_some() && !self.ceiling_sure {
-            self.request_gap = self.request_gap.max(MIN_REQUEST_GAP);
+        if self.trial > 0 {
+            self.request_gap = self.request_gap.mul_f64(0.85).max(MIN_REQUEST_GAP);
+            return;
         }
+        self.request_gap /= 2;
         if self.request_gap < MIN_REQUEST_GAP / 4 {
             self.request_gap = Duration::ZERO;
         }
@@ -430,8 +448,11 @@ impl Src {
             unanswered: 0,
             ceiling: None,
             ceiling_sure: false,
+            told: None,
+            asked: 0,
             trial: 0,
             next_trial: 1,
+            trials_refused: 0,
             trial_at: 0.0,
             streaming: 0,
             max_streaming: 0,
@@ -582,28 +603,29 @@ impl Book {
 
     /// A 429/503 reply from source `i`. Its limit is at least the number of
     /// connections it has served at once; a refusal below that is a busy
-    /// moment, not a limit. 429 may also be about how fast requests come, so
+    /// moment, not a limit. Requests still on their way may well be accepted:
+    /// they count until they are refused too. 429 may also be about how fast requests come, so
     /// that limit is tried again later, carefully (`follow_answers`).
     /// Returns whether this connection should stand down.
     fn on_busy(&mut self, i: usize, code: u16, now: f64, opts: &Options) -> bool {
         let s = &mut self.sources[i];
-        let limit = s.max_streaming.max(1);
-        let alone = s.trial == 1 && s.streaming >= limit;
-        if (code == 503 || alone) && !(s.ceiling_sure && s.ceiling == Some(limit)) {
+        let limit = s.max_streaming.max(s.streaming + s.asked).max(1);
+        if s.trial == 1 && s.streaming >= s.max_streaming.max(1) {
+            s.trials_refused += 1;
+        }
+        if code == 503 || s.trials_refused >= if limit < FEW { TRIALS_MAX } else { 1 } {
             s.ceiling_sure = true;
-            emit(
-                opts,
-                Event::ConnectionLimit {
-                    url: s.url.clone(),
-                    limit,
-                },
-            );
         }
         s.ceiling = Some(limit);
         s.opening = false;
         s.trial = 0;
         s.next_trial = 1;
-        s.trial_at = now + TRIAL_AFTER;
+        let after = if limit < FEW {
+            TRIAL_AFTER_FEW
+        } else {
+            TRIAL_AFTER
+        };
+        s.trial_at = now + after * f64::from(1u32 << s.trials_refused.min(TRIALS_MAX));
         self.fit_to_ceiling(i, opts);
         let s = &self.sources[i];
         s.workers > s.want
@@ -622,14 +644,21 @@ impl Book {
                 return; // not answered yet
             }
             s.next_trial = s.trial * 2;
+            s.trials_refused = 0;
             s.trial = 0;
             s.trial_at = now;
         }
+        let enough = if limit < FEW {
+            TRIAL_LEFT_FEW
+        } else {
+            TRIAL_LEFT
+        };
         if limit >= room {
             s.ceiling = None; // it was only about their pace
             s.tuner = Tuner::new(now);
-        } else if now >= s.trial_at && s.streaming >= limit && left > TRIAL_LEFT {
+        } else if now >= s.trial_at && s.streaming >= limit && left > enough {
             s.trial = s.next_trial.min(room - limit);
+            s.request_gap = s.request_gap.max(MIN_REQUEST_GAP);
             s.ceiling = Some(limit + s.trial);
             s.want = limit + s.trial;
         }
@@ -672,12 +701,19 @@ impl Book {
     fn follow_answers(&mut self, i: usize, now: f64, left: f64, opts: &Options) {
         let cap = self.cap(i, opts);
         let s = &mut self.sources[i];
+        if let Some(limit) = s.ceiling.filter(|_| s.ceiling_sure && s.asked == 0) {
+            if s.told != Some(limit) {
+                s.told = Some(limit);
+                let url = s.url.clone();
+                emit(opts, Event::ConnectionLimit { url, limit });
+            }
+        }
         if let Some(q) = s.quiet.filter(|q| s.bytes > q.bytes) {
             s.quiet = None;
-            if !q.outage && opts.auto_connections {
+            if !q.outage && opts.auto_connections && s.peak > FIRST_WAVE {
                 // It may have blocked us for opening too many. By now some
                 // have given up, so count from the most there were.
-                s.wary = (s.peak.min(s.wary) / 2).clamp(1, WARY_MAX);
+                s.wary = (s.peak.min(s.wary) / 2).clamp(FIRST_WAVE, WARY_MAX);
             }
             if opts.auto_connections {
                 s.tuner = Tuner::new(now); // find the right number afresh
@@ -687,7 +723,8 @@ impl Book {
         }
         if s.opening {
             let answered = s.max_streaming >= s.want
-                || (s.max_streaming * 2 >= s.want && now >= s.wave_at + WAVE_WAIT);
+                || (s.max_streaming * 2 >= s.want && now >= s.wave_at + WAVE_WAIT)
+                || (s.max_streaming == 0 && now >= s.wave_at + SLOW_ANSWER);
             if s.failures > 0 || s.unanswered > 0 || !s.request_gap.is_zero() {
                 s.opening = false; // let the tuner find out carefully
             } else if answered {
@@ -1050,12 +1087,14 @@ fn control(sh: &Arc<Shared>, workers: &mut JoinSet<()>, speed: f64) {
             s.rate_bytes = s.bytes;
             s.rate_at = now;
         }
-        if !opts.auto_connections || s.quiet.is_some() {
+        if !opts.auto_connections || s.quiet.is_some() || s.opening {
             continue;
         }
         let cap = b.cap(i, opts);
+        let answer = b.schedule.answer(i);
         let s = &mut b.sources[i];
         s.want = s.want.min(cap);
+        s.tuner.set_answer(answer);
         s.tuner.set_server_limit(s.ceiling == Some(cap));
         if let Some(c) = s.tuner.step(now, s.bytes, s.want, cap, remaining, speed) {
             emit(
@@ -1386,6 +1425,27 @@ async fn fetch_with_retries(
     }
 }
 
+/// Counts a request as sent and not answered while it lives.
+struct Asked<'a> {
+    sh: &'a Shared,
+    src: usize,
+}
+
+impl<'a> Asked<'a> {
+    fn start(sh: &'a Shared, src: usize) -> Self {
+        sh.book.lock().unwrap().sources[src].asked += 1;
+        Asked { sh, src }
+    }
+}
+
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut b) = self.sh.book.lock() {
+            b.sources[self.src].asked -= 1;
+        }
+    }
+}
+
 /// Counts a connection as receiving data from a source while it lives.
 struct Streaming<'a> {
     sh: &'a Shared,
@@ -1480,6 +1540,7 @@ async fn fetch(sh: &Shared, seg: usize, src: usize, attempt: u32) -> Result<Fetc
         }
     }
     let sent = Instant::now();
+    let asked = Asked::start(sh, src);
     let request = sh
         .client
         .get(&url)
@@ -1511,6 +1572,7 @@ async fn fetch(sh: &Shared, seg: usize, src: usize, attempt: u32) -> Result<Fetc
     }
 
     let _streaming = Streaming::start(sh, src);
+    drop(asked);
     let mut body = resp.bytes_stream();
     loop {
         let Some(next) = unless_idle(sh, seg, attempt, body.next()).await? else {
@@ -1708,6 +1770,35 @@ async fn single_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that refuses a request in the middle of a download.
+    fn refused() -> Src {
+        let mut s = Src::new("http://localhost/".into());
+        s.too_fast(Instant::now());
+        s.ceiling = Some(8);
+        assert_eq!(s.request_gap, MIN_REQUEST_GAP);
+        s
+    }
+
+    #[test]
+    fn the_pause_between_requests_fades_after_a_refusal() {
+        // It once stayed for good, and dozens of small parts queued up for it.
+        let mut s = refused();
+        for _ in 0..4 {
+            s.accepted();
+        }
+        assert!(s.request_gap.is_zero(), "{:?}", s.request_gap);
+    }
+
+    #[test]
+    fn the_pause_stays_while_more_connections_are_tried() {
+        let mut s = refused();
+        s.trial = 2;
+        for _ in 0..4 {
+            s.accepted();
+        }
+        assert_eq!(s.request_gap, MIN_REQUEST_GAP);
+    }
 
     #[test]
     fn requests_go_at_once_until_a_server_says_too_fast() {

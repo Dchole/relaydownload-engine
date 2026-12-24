@@ -44,7 +44,7 @@ Some servers limit connections or requests:
 - **HTTP 429** ("too many requests"): the same at first, and new requests are spaced out, from a
   quarter of a second to two seconds apart. Three seconds later one more connection is tried. If
   it's accepted, more follow. If it's refused, that number is the server's limit, and Relay doesn't
-  ask again.
+  ask again. A server that takes only one or two gets a few more tries, further and further apart.
 - **New connections aren't answered:** after three in a row, no more are opened for a while.
 - **The server goes silent altogether:** one connection keeps trying. When the server answers again,
   the number starts from one, and stays at half of what it was or less.

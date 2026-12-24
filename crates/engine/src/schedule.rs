@@ -9,6 +9,9 @@
 const STEAL_SECS: f64 = 0.5;
 /// …into parts no smaller than this.
 const MIN_PART: u64 = 64 * 1024;
+/// A small segment that needs more than this many seconds is worth opening a
+/// new connection for all the same.
+const LONG_SECS: f64 = 5.0;
 /// What a new request costs before its data flows, in seconds.
 const REQUEST_SECS: f64 = 0.5;
 /// How often a connection's own speed is worked out, in seconds.
@@ -17,6 +20,11 @@ const RATE_WINDOW: f64 = 0.5;
 /// answered its request for that long, counts as stuck. Doubled each time its
 /// part changes hands, so a server that is just slow to answer gets there.
 const STUCK_SECS: f64 = 2.0;
+/// An answer that takes this many times as long as the server's usual one
+/// isn't just slow.
+const LATE: f64 = 2.0;
+/// The longest an answer can count as usual, in seconds.
+const SLOWEST_ANSWER: f64 = 10.0;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Segment {
@@ -39,6 +47,8 @@ struct Pace {
     mark: Option<(u64, f64)>,
     /// When it last moved, or was given to its connection.
     moved: f64,
+    /// It has moved since it was given to its connection.
+    answered: bool,
     /// How often the rest was taken from a connection that was stuck or far
     /// slower than the others.
     handed_over: u32,
@@ -51,8 +61,13 @@ impl Segment {
 
     /// Its connection's speed: its own once measured, 0 when it's stuck,
     /// `usual` (the source's average) before that. None when unknown.
-    fn rate(&self, usual: f64, now: f64) -> Option<f64> {
-        let patience = STUCK_SECS * f64::from(1u32 << self.pace.handed_over.min(6));
+    /// `answer` is how many seconds the source usually takes to answer.
+    fn rate(&self, usual: f64, answer: f64, now: f64) -> Option<f64> {
+        let patience = if self.pace.answered {
+            STUCK_SECS
+        } else {
+            STUCK_SECS.max(answer * LATE)
+        } * f64::from(1u32 << self.pace.handed_over.min(6));
         if usual > 0.0 && now - self.pace.moved > patience {
             return Some(0.0);
         }
@@ -73,6 +88,9 @@ pub struct Schedule {
     segments: Vec<Segment>,
     /// Never split a segment into halves smaller than this.
     min_split: u64,
+    /// How long each source takes to answer a request, in seconds, smoothed
+    /// (0: not known yet).
+    answers: Vec<f64>,
 }
 
 impl Schedule {
@@ -94,6 +112,7 @@ impl Schedule {
         Schedule {
             segments,
             min_split,
+            answers: Vec::new(),
         }
     }
 
@@ -114,6 +133,7 @@ impl Schedule {
         Schedule {
             segments,
             min_split,
+            answers: Vec::new(),
         }
     }
 
@@ -131,7 +151,8 @@ impl Schedule {
     /// When every segment is taken, the one that would finish last is split
     /// so that both connections finish together: a faster newcomer takes more
     /// than half, and all of it from a connection that is stuck or crawls.
-    /// Without `split`, only a free segment is taken.
+    /// Without `split`, only a free segment is taken, or one from a connection
+    /// that is stuck or crawls.
     pub fn claim_by(
         &mut self,
         worker: usize,
@@ -160,14 +181,12 @@ impl Schedule {
             };
             return Some(i);
         }
-        if !split {
-            return None;
-        }
         let mine = Some(rate(source)).filter(|r| *r > 0.0);
+        let answer = self.answer(source);
         let (victim, share, _) = (0..self.segments.len())
             .filter_map(|i| {
-                let (share, left) = self.share(&self.segments[i], &rate, mine, now)?;
-                Some((i, share, left))
+                let (share, left) = self.share(&self.segments[i], &rate, mine, answer, now)?;
+                (split || matches!(share, Share::Whole)).then_some((i, share, left))
             })
             .max_by(|a, b| a.2.total_cmp(&b.2))?;
         let v = &mut self.segments[victim];
@@ -192,40 +211,51 @@ impl Schedule {
         Some(self.segments.len() - 1)
     }
 
-    /// Whether a new connection of speed `mine` should get some of `s`, which
-    /// has a connection already, and how many seconds that one still needs.
+    /// How many seconds `source` usually takes to answer (0: not known yet).
+    pub fn answer(&self, source: usize) -> f64 {
+        self.answers.get(source).copied().unwrap_or(0.0)
+    }
+
+    /// Whether a new connection of speed `mine`, whose data starts to come
+    /// after `answer` seconds, should get some of `s`, which has a connection
+    /// already, and how many seconds that one still needs.
     fn share(
         &self,
         s: &Segment,
         rate: &impl Fn(usize) -> f64,
         mine: Option<f64>,
+        answer: f64,
         now: f64,
     ) -> Option<(Share, f64)> {
         let rem = s.remaining();
         if rem == 0 {
             return None;
         }
-        let known = s.source.and_then(|src| s.rate(rate(src), now));
+        let known = s
+            .source
+            .and_then(|src| s.rate(rate(src), self.answer(src), now));
         let Some(theirs) = known else {
             // Speeds unknown: halves, if they're big enough.
             return (rem >= 2 * self.min_split).then_some((Share::Split(rem / 2), rem as f64));
         };
         let left = rem as f64 / theirs.max(1.0);
-        if left < STEAL_SECS {
-            return None;
+        if left < STEAL_SECS.max(answer) {
+            return None; // done before a new connection gets going
         }
         let part = MIN_PART.min(self.min_split);
         let Some(mine) = mine else {
             return (rem >= 2 * part).then_some((Share::Split(rem / 2), left));
         };
-        // The share the victim keeps, in proportion to the two speeds.
-        let keep = (rem as f64 * theirs / (theirs + mine)) as u64;
+        // The share the victim keeps so that both finish together: in
+        // proportion to the two speeds, and what it gets done meanwhile.
+        let keep = ((rem as f64 + mine * answer) * theirs / (theirs + mine)) as u64;
+        let keep = keep.min(rem);
         if keep >= part && rem - keep >= part {
             return Some((Share::Split(keep), left));
         }
         // Too little to share. Take it all if that is much sooner, more
         // clearly so each time it changes hands.
-        let alone = REQUEST_SECS + rem as f64 / mine;
+        let alone = REQUEST_SECS.max(answer) + rem as f64 / mine;
         let times = f64::from(2u32 << s.pace.handed_over.min(6));
         if left > times * alone {
             return Some((Share::Whole, left));
@@ -244,6 +274,20 @@ impl Schedule {
                 continue;
             };
             if s.pos > pos {
+                if let Some(src) = s.source.filter(|_| !s.pace.answered) {
+                    let took = (now - s.pace.moved).clamp(0.0, SLOWEST_ANSWER);
+                    if self.answers.len() <= src {
+                        self.answers.resize(src + 1, 0.0);
+                    }
+                    let usual = &mut self.answers[src];
+                    *usual = if *usual > 0.0 {
+                        // One that hung for long says little about the rest.
+                        0.7 * *usual + 0.3 * took.min(2.0 * *usual + 0.5)
+                    } else {
+                        took
+                    };
+                }
+                s.pace.answered = true;
                 s.pace.moved = now;
             }
             if now - at < RATE_WINDOW {
@@ -287,13 +331,19 @@ impl Schedule {
     /// free segments, plus segments that have some to give away.
     pub fn claimable(&self, source: usize, rate: impl Fn(usize) -> f64, now: f64) -> usize {
         let mine = Some(rate(source)).filter(|r| *r > 0.0);
+        let answer = self.answer(source);
         self.segments
             .iter()
             .filter(|s| {
                 s.remaining() > 0
                     && (s.owner.is_none()
-                        || s.remaining() >= 2 * self.min_split
-                        || matches!(self.share(s, &rate, mine, now), Some((Share::Whole, _))))
+                        || match self.share(s, &rate, mine, answer, now) {
+                            Some((Share::Whole, _)) => true,
+                            Some((Share::Split(_), left)) => {
+                                s.remaining() >= 2 * self.min_split || left > LONG_SECS
+                            }
+                            None => false,
+                        })
             })
             .count()
     }
@@ -473,6 +523,56 @@ mod tests {
     }
 
     #[test]
+    fn a_server_that_is_slow_to_answer_is_not_taken_for_a_stuck_one() {
+        const MB: u64 = 1_000_000;
+        let usual = |_| 1e6;
+        // Connections 0 and 1 are answered after 3 seconds.
+        let mut s = Schedule::split(40 * MB, 4, 100_000);
+        let a = s.claim_by(0, 0, usual, true, 0.0).unwrap();
+        let b = s.claim_by(1, 0, usual, true, 0.0).unwrap();
+        s.measure(0.1);
+        s.get_mut(a).pos += 100_000;
+        s.get_mut(b).pos += 100_000;
+        s.measure(3.0);
+        // 2 and 3 have been waiting for 2.9: no reason to take their parts.
+        s.claim_by(2, 0, usual, true, 3.0).unwrap();
+        s.claim_by(3, 0, usual, true, 3.0).unwrap();
+        s.get_mut(a).pos = s.get(a).end;
+        s.get_mut(b).pos = s.get(b).end;
+        let c = s.claim_by(4, 0, usual, true, 5.9).unwrap();
+        // The other one works alone for 3 seconds: 6.5 of 10 MB stay with it.
+        assert_eq!(s.get(c).remaining(), 3_500_000);
+        // Nor is there a point in splitting what is done in under 3 seconds.
+        let mut s = Schedule::split(2 * MB, 1, 100_000);
+        s.answers = vec![3.0];
+        s.claim_by(0, 0, usual, true, 0.0).unwrap();
+        assert_eq!(s.claim_by(1, 0, usual, true, 0.0), None);
+        assert_eq!(s.claimable(0, usual, 0.0), 0);
+    }
+
+    #[test]
+    fn a_small_segment_that_takes_long_gets_a_new_connection() {
+        // 600 KB left at 8 KB/s, and no connection was ever faster.
+        let mut s = Schedule::split(600_000, 1, 512 * 1024);
+        s.claim_by(0, 0, |_| 8e3, true, 0.0).unwrap();
+        assert_eq!(s.claimable(0, |_| 8e3, 0.0), 1);
+        assert_eq!(s.claimable(0, |_| 1e6, 0.0), 0, "soon done");
+    }
+
+    #[test]
+    fn a_crawling_connection_loses_its_work_even_when_nothing_is_split() {
+        const MB: u64 = 1_000_000;
+        let usual = |_: usize| 1e6;
+        let mut s = Schedule::split(8 * MB, 2, 512 * 1024);
+        let a = s.claim_by(0, 0, usual, true, 0.0).unwrap();
+        let b = s.claim_by(1, 0, usual, true, 0.0).unwrap();
+        run(&mut s, 0.0, 2.0, &[(a, 8_000), (b, MB)]);
+        s.claim_by(2, 0, usual, false, 2.0).unwrap();
+        assert_eq!(s.get(a).remaining(), 0);
+        assert_eq!(s.claim_by(3, 0, usual, false, 2.0), None, "b is fine");
+    }
+
+    #[test]
     fn a_crawling_connection_loses_its_work_but_a_normal_one_does_not() {
         const MB: u64 = 1_000_000;
         let usual = |_: usize| 1e6;
@@ -490,6 +590,7 @@ mod tests {
         let mut s = Schedule::split(3 * MB, 1, 512 * 1024);
         let a = s.claim_by(0, 0, usual, true, 0.0).unwrap();
         run(&mut s, 0.0, 2.0, &[(a, MB / 2)]);
+        s.answers.clear(); // as if the new one started at once
         s.claim_by(1, 0, usual, true, 2.0).unwrap();
         let kept = s.get(a).remaining();
         assert!((600_000..740_000).contains(&kept), "kept {kept}");

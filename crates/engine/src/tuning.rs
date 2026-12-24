@@ -64,6 +64,8 @@ pub struct Tuner {
     /// The server said how many connections it takes (it refused more), and
     /// the source is held to that.
     at_server_limit: bool,
+    /// Seconds to let new or closed connections settle.
+    settle: f64,
 }
 
 impl Tuner {
@@ -78,7 +80,14 @@ impl Tuner {
             sample_bytes: 0,
             next_probe: 0.0,
             at_server_limit: false,
+            settle: SETTLE,
         }
+    }
+
+    /// The server takes `answer` seconds to answer a request: new connections
+    /// can't be judged before that.
+    pub fn set_answer(&mut self, answer: f64) {
+        self.settle = SETTLE.max(answer * 1.5);
     }
 
     /// The server doesn't answer more than `want` connections: stay there, and
@@ -113,7 +122,8 @@ impl Tuner {
         speed: f64,
     ) -> Option<Change> {
         let Some(sample_t) = self.sample_t else {
-            if now - self.changed >= SETTLE {
+            // Before the first byte nobody knows how long answers take.
+            if bytes > 0 && now - self.changed >= self.settle {
                 self.sample_t = Some(now);
                 self.sample_bytes = bytes;
             }
@@ -130,11 +140,17 @@ impl Tuner {
         let rate = bytes.saturating_sub(self.sample_bytes) as f64 / (now - sample_t);
         self.sample_t = Some(now);
         self.sample_bytes = bytes;
+        let nearly_done = (remaining as f64) < speed * FREEZE;
+        if rate == 0.0 && !nearly_done {
+            // Nothing at all came: that says nothing about the number of
+            // connections (and next to a best of 0 any number looks fine).
+            return None;
+        }
         let best = self.best_rate.unwrap_or(0.0);
         let mut new = cur;
         let mut why = "";
         let short = (remaining as f64) < speed * TRIAL_LEFT;
-        if (remaining as f64) < speed * FREEZE {
+        if nearly_done {
             if !self.trial {
                 return None;
             }
@@ -329,6 +345,38 @@ mod tests {
         for i in 1..200 {
             bytes += 600_000;
             let step = t.step(i as f64 * 0.1, bytes, 6, 6, u64::MAX / 2, 6e6);
+            assert!(step.is_none(), "{step:?}");
+        }
+    }
+
+    #[test]
+    fn a_moment_without_data_decides_nothing() {
+        // The answers are in, but the first data takes 3 seconds to come.
+        let mut t = Tuner::new(0.0);
+        let mut bytes = 0;
+        for i in 1..30 {
+            let step = t.step(i as f64 * 0.1, bytes, 16, 16, u64::MAX / 2, 0.0);
+            assert!(step.is_none(), "{step:?}");
+        }
+        // It comes at 1 MB/s a connection, and every one of them is needed.
+        let mut conns = 16;
+        for i in 30..150 {
+            bytes += conns as u64 * 100_000;
+            let speed = conns as f64 * 1e6;
+            if let Some(c) = t.step(i as f64 * 0.1, bytes, conns, 16, u64::MAX / 2, speed) {
+                assert!(c.rate > 0.0, "{c:?}");
+                conns = c.to;
+            }
+        }
+        assert_eq!(conns, 16);
+    }
+
+    #[test]
+    fn waits_for_a_server_that_is_slow_to_answer() {
+        let mut t = Tuner::new(0.0);
+        t.set_answer(3.0);
+        for i in 1..45 {
+            let step = t.step(i as f64 * 0.1, i * 100_000, 16, 16, u64::MAX / 2, 1e6);
             assert!(step.is_none(), "{step:?}");
         }
     }
