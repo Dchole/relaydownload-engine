@@ -371,6 +371,7 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
         } else {
             body.len()
         };
+        let mut next = tokio::time::Instant::now();
         for (i, chunk) in body[..limit].chunks(16 * 1024).enumerate() {
             let silent = opts
                 .silent_request
@@ -387,7 +388,12 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
                 _ => opts.rate,
             };
             if let Some(rate) = rate {
-                tokio::time::sleep(Duration::from_secs_f64(chunk.len() as f64 / rate as f64)).await;
+                // By the clock: each sleep may take longer than asked, up to
+                // twice as long on Windows. After a pause it doesn't catch up.
+                let now = tokio::time::Instant::now();
+                next = next.max(now - Duration::from_millis(50))
+                    + Duration::from_secs_f64(chunk.len() as f64 / rate as f64);
+                tokio::time::sleep_until(next).await;
             }
         }
         if cut {

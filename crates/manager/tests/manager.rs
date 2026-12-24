@@ -296,8 +296,9 @@ async fn failures_are_reported_and_can_be_retried() {
     let job = wait_for(&m, id, 30, |j| j.retry_at.is_some()).await;
     assert_eq!(job.status, Status::Queued);
     assert_eq!(job.retries, 1);
+    // Windows takes a few seconds to find that nothing listens.
     let wait = job.retry_at.unwrap() - job.added;
-    assert!((59..=61).contains(&wait), "{wait}");
+    assert!((59..=75).contains(&wait), "{wait}");
     assert!(job.error.is_some());
     m.resume(id);
     let job = wait_for(&m, id, 30, |j| j.retries == 2 && j.retry_at.is_some()).await;

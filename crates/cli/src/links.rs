@@ -37,10 +37,7 @@ pub fn read_list(path: &Path) -> anyhow::Result<Vec<String>> {
 /// Windows PowerShell's `>` writes.
 fn text(bytes: &[u8]) -> String {
     let utf16 = |unit: fn([u8; 2]) -> u16| {
-        let units: Vec<u16> = bytes[2..]
-            .chunks_exact(2)
-            .map(|b| unit([b[0], b[1]]))
-            .collect();
+        let units: Vec<u16> = bytes[2..].as_chunks().0.iter().map(|b| unit(*b)).collect();
         String::from_utf16_lossy(&units)
     };
     match bytes {

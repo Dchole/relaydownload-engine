@@ -664,26 +664,29 @@ impl Book {
     /// Find `worker` something to do: a segment, and the source to fetch it
     /// from. The worker moves to another source if its own was dropped or
     /// already sent damaged data for the range.
-    fn claim(&mut self, worker: usize, mut src: usize, now: f64) -> Option<(usize, usize)> {
-        if !self.alive(src) {
+    ///
+    /// `src` is where the worker is counted, so it changes with a move even
+    /// when there is nothing to do.
+    fn claim(&mut self, worker: usize, src: &mut usize, now: f64) -> Option<usize> {
+        if !self.alive(*src) {
             if let Some(alt) = self.best_source(&[]) {
-                src = self.move_worker(src, alt);
+                *src = self.move_worker(*src, alt);
             }
         }
         let rates: Vec<f64> = self.sources.iter().map(|s| s.conn_rate).collect();
         // Splitting a segment costs a request, which a server that says
         // they come too fast would rather not get.
-        let split = self.sources[src].request_gap.is_zero() || self.sources[src].trial > 0;
+        let split = self.sources[*src].request_gap.is_zero() || self.sources[*src].trial > 0;
         let rate = |i: usize| rates.get(i).copied().unwrap_or(0.0);
-        let seg = self.schedule.claim_by(worker, src, rate, split, now)?;
-        if self.schedule.get(seg).avoid.contains(&src) {
+        let seg = self.schedule.claim_by(worker, *src, rate, split, now)?;
+        if self.schedule.get(seg).avoid.contains(src) {
             let avoid = self.schedule.get(seg).avoid.clone();
             // If every source is suspect, try this one again anyway.
             if let Some(alt) = self.best_source(&avoid) {
-                src = self.move_worker(src, alt);
+                *src = self.move_worker(*src, alt);
             }
         }
-        Some((seg, src))
+        Some(seg)
     }
 
     /// Most connections source `i` may have right now.
@@ -1507,12 +1510,11 @@ async fn worker(id: usize, mut src: usize, delay: Duration, sh: Arc<Shared>) {
                 counted = false;
                 break;
             }
-            b.claim(id, src, sh.now())
+            b.claim(id, &mut src, sh.now())
         };
-        let Some((seg, s)) = claimed else {
+        let Some(seg) = claimed else {
             break;
         };
-        src = s;
         sh.active.fetch_add(1, Ordering::Relaxed);
         let result = fetch_with_retries(&sh, seg, &mut src, &mut streak).await;
         sh.active.fetch_sub(1, Ordering::Relaxed);
@@ -2035,6 +2037,24 @@ mod tests {
         s.ceiling = Some(8);
         assert_eq!(s.request_gap, MIN_REQUEST_GAP);
         s
+    }
+
+    #[test]
+    fn a_connection_that_moves_is_counted_in_one_place() {
+        // It left a dropped source, but there was nothing to do for it.
+        let mut dropped = Src::new("http://a/".into());
+        dropped.dropped = Some("broken".into());
+        dropped.workers = 1;
+        let mut b = Book {
+            schedule: Schedule::from_ranges([], 1),
+            pieces: None,
+            sources: vec![dropped, Src::new("http://b/".into())],
+            next_worker: 1,
+        };
+        let mut src = 0;
+        assert_eq!(b.claim(0, &mut src, 0.0), None);
+        assert_eq!(src, 1);
+        assert_eq!((b.sources[0].workers, b.sources[1].workers), (0, 1));
     }
 
     #[test]

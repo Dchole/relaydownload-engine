@@ -30,8 +30,20 @@ pub fn find_app() -> Option<PathBuf> {
     if cfg!(target_os = "macos") {
         places.push("/Applications/Relay.app/Contents/MacOS".into());
     }
+    // Where its installer for Windows puts it.
+    if cfg!(windows) {
+        if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
+            places.push(PathBuf::from(dir).join("Programs").join("Relay"));
+        }
+    }
     if let Some(path) = std::env::var_os("PATH") {
-        places.extend(std::env::split_paths(&path));
+        for dir in std::env::split_paths(&path) {
+            // The command alone is on the path, in a folder within the app's.
+            let app = dir.parent().filter(|_| dir.ends_with("bin"));
+            let app = app.map(PathBuf::from);
+            places.push(dir);
+            places.extend(app);
+        }
     }
     places
         .into_iter()

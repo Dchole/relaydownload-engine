@@ -534,8 +534,26 @@ impl Format {
         let has_video = match vc {
             Some("none") => false,
             Some(_) => true,
-            // Sound alone says so; else a height means a picture.
-            None => ac.is_none_or(|a| a == "none") || height.is_some(),
+            // Sound alone says so, or is in a file that is only for sound;
+            // else a height means a picture.
+            None => {
+                height.is_some()
+                    || match ac {
+                        Some(a) => a == "none",
+                        None => !matches!(
+                            ext.as_str(),
+                            "m4a"
+                                | "mp3"
+                                | "aac"
+                                | "ogg"
+                                | "oga"
+                                | "opus"
+                                | "flac"
+                                | "wav"
+                                | "weba"
+                        ),
+                    }
+            }
         };
         let has_sound = match ac {
             Some("none") => false,
@@ -1180,6 +1198,11 @@ mod tests {
             .map(|v| (v.id.as_str(), v.has_audio))
             .collect();
         assert_eq!(ids, [("hls-851", false), ("h264-1200k", true)]);
+
+        // YouTube: sound in a file for sound, with nothing else said.
+        let sound = json!({"format_id": "773", "ext": "m4a", "audio_channels": 6});
+        let sound = Format::read(&sound).unwrap();
+        assert!(!sound.is_video() && sound.has_audio());
     }
 
     #[test]

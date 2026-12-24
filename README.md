@@ -64,7 +64,7 @@ Two programs are optional, and used when they're on your path:
 
 ```bash
 # a file
-relay https://example.com/file.zip
+relay https://nodejs.org/dist/v22.11.0/node-v22.11.0.tar.gz
 
 # several files, into a folder
 relay -d ~/Downloads https://example.com/one.zip https://example.com/two.zip
@@ -171,8 +171,14 @@ covers both, with torrents, videos and web pages.
   sharing after the download until as much is uploaded as was downloaded, unless you add
   `--no-seed`.
 - **Not supported:** FTP, and videos protected with DRM.
-- **If the build fails on `aws-lc`**, the library used for HTTPS, build with `ring` instead. That
-  build has no torrents:
+- **If the build fails on `aws-lc`**, the library used for HTTPS, try again with fewer steps at a
+  time. On Windows this gets past the error `C1056`:
+
+  ```bash
+  cargo install --locked --git https://github.com/Dchole/relaydownload-engine relay-cli -j 4
+  ```
+
+  If it still fails, use `ring` in its place. That build has no torrents:
 
   ```bash
   cargo install --locked --git https://github.com/Dchole/relaydownload-engine relay-cli --no-default-features --features ring
@@ -194,7 +200,7 @@ cd relaydownload-engine
 ```
 
 `check.sh` runs the formatter, the linter, the tests and a release build. The tests need no
-internet connection.
+internet connection. On Windows, run it in Git Bash, from a folder with a short path.
 
 ## The Relay app
 
