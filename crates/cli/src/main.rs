@@ -11,8 +11,8 @@ mod ui;
 use clap::Parser;
 use relay_engine::{
     build_client_with, download, is_torrent, plan, with_credentials, BrowserContext, Checksum,
-    ClientOptions, Error, Event, Options, Outcome, Progress, Request, SourceStatus, SpeedLimit,
-    Target,
+    ClientOptions, ConnectionNews, Error, Event, Options, Outcome, Progress, Request, SourceStatus,
+    SpeedLimit, Target,
 };
 use std::collections::HashSet;
 use std::future::Future;
@@ -211,7 +211,7 @@ struct Args {
     /// Don't use mirrors the server advertises
     #[arg(long, help_heading = RARE, hide_short_help = true)]
     no_discover: bool,
-    /// Also show how the number of connections is found
+    /// Also show what the connections do: opened, refused, failed
     #[arg(short, long, help_heading = RARE, hide_short_help = true)]
     verbose: bool,
     /// Colours: auto, always or never
@@ -740,8 +740,16 @@ async fn download_file(
                     "{} refused a connection; using at most {limit}",
                     host(&url)
                 )),
+                Event::Connections {
+                    url,
+                    at,
+                    receiving,
+                    what,
+                } if verbose => ui::note(paint(DIM, connection_news(&url, at, receiving, &what))),
+                Event::Connections { .. } => {}
                 Event::Tuned {
                     url,
+                    at,
                     from,
                     to,
                     speed,
@@ -749,7 +757,8 @@ async fn download_file(
                 } if verbose => ui::note(paint(
                     DIM,
                     format!(
-                        "  {}: {from} -> {to} connections ({} at {from}; {reason})",
+                        "  {:6.2}s  {}: {from} -> {to} connections ({} at {from}; {reason})",
+                        at.as_secs_f64(),
                         host(&url),
                         ui::speed(speed)
                     ),
@@ -917,6 +926,29 @@ fn plural<'a>(n: usize, one: &'a str, many: &'a str) -> &'a str {
     } else {
         many
     }
+}
+
+/// What happened to a server's connections, for `--verbose`.
+fn connection_news(url: &str, at: Duration, receiving: usize, what: &ConnectionNews) -> String {
+    let count = |n: usize| match n {
+        1 => "1 connection".to_owned(),
+        n => format!("{n} connections"),
+    };
+    let what = match what {
+        ConnectionNews::Opening(n) => format!("opening {}", count(*n)),
+        ConnectionNews::Refused(code) => format!("refused a connection (HTTP {code})"),
+        ConnectionNews::TryingMore(n) => format!("trying {n} more"),
+        ConnectionNews::MoreAccepted => "accepted".into(),
+        ConnectionNews::Unanswered(after) => format!("no answer after {:.1}s", after.as_secs_f64()),
+        ConnectionNews::Failed(why) => format!("a connection failed: {why}"),
+        ConnectionNews::AllSilent => "nothing arrives any more; one connection keeps trying".into(),
+        ConnectionNews::Back => "data arrives again".into(),
+    };
+    format!(
+        "  {:6.2}s  {}: {what} ({receiving} receiving)",
+        at.as_secs_f64(),
+        host(url)
+    )
 }
 
 /// The host of a URL, for short messages: "mirror.example.org".

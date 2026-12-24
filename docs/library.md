@@ -48,7 +48,7 @@ cargo run --release -p relay-engine --example download -- https://example.com/fi
 | `max_per_source`, `max_connections` | 16, 32 | the most to one server, and in all |
 | `limit` | none | an `Arc<SpeedLimit>`; downloads that share one share its speed |
 | `patience` | 5 minutes | how long to wait for the network before failing |
-| `events` | none | where to send news, such as a dropped mirror |
+| `events` | none | where to send news, such as a dropped mirror or a refused connection |
 
 ### Proxies, logins and browsers
 

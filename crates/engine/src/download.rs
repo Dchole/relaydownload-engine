@@ -153,15 +153,50 @@ pub enum Event {
     SourceDropped { url: String, reason: String },
     /// A source refused connections (HTTP 429/503); it gets at most `limit`.
     ConnectionLimit { url: String, limit: usize },
+    /// What happened to a source's connections, in detail: to find out why
+    /// a server is slow or stops answering.
+    Connections {
+        url: String,
+        /// Since the download started.
+        at: Duration,
+        /// Connections receiving data at that moment.
+        receiving: usize,
+        what: ConnectionNews,
+    },
     /// Automatic tuning changed a source's connection count.
     Tuned {
         url: String,
+        /// Since the download started.
+        at: Duration,
         from: usize,
         to: usize,
         /// Bytes/s from this source at `from` connections.
         speed: f64,
         reason: &'static str,
     },
+}
+
+/// See [`Event::Connections`].
+#[derive(Debug, Clone, PartialEq)]
+pub enum ConnectionNews {
+    /// Up to this many are opened, at the start or because the server
+    /// accepted the ones before.
+    Opening(usize),
+    /// The server refused one, with this HTTP status (429 or 503).
+    Refused(u16),
+    /// Some time after a refusal, this many more are tried.
+    TryingMore(usize),
+    /// The server accepted those.
+    MoreAccepted,
+    /// The server left one without any answer for this long.
+    Unanswered(Duration),
+    /// One failed, for this reason: it was cut off, fell silent, or couldn't
+    /// be made.
+    Failed(String),
+    /// Nothing arrives any more: a single one keeps trying.
+    AllSilent,
+    /// Data arrives again after that.
+    Back,
 }
 
 /// How one source is doing.
@@ -260,6 +295,7 @@ fn emit(opts: &Options, mut event: Event) {
             }
             Event::SourceDropped { url, .. }
             | Event::ConnectionLimit { url, .. }
+            | Event::Connections { url, .. }
             | Event::Tuned { url, .. } => *url = redact(url),
         }
         let _ = tx.send(event);
@@ -499,6 +535,22 @@ struct Book {
 }
 
 impl Book {
+    /// Tell what happened to source `i`'s connections.
+    fn tell(&self, i: usize, now: f64, what: ConnectionNews, opts: &Options) {
+        if opts.events.is_some() {
+            let s = &self.sources[i];
+            emit(
+                opts,
+                Event::Connections {
+                    url: s.url.clone(),
+                    at: Duration::from_secs_f64(now),
+                    receiving: s.streaming,
+                    what,
+                },
+            );
+        }
+    }
+
     fn alive(&self, i: usize) -> bool {
         self.sources[i].dropped.is_none()
     }
@@ -608,6 +660,7 @@ impl Book {
     /// that limit is tried again later, carefully (`follow_answers`).
     /// Returns whether this connection should stand down.
     fn on_busy(&mut self, i: usize, code: u16, now: f64, opts: &Options) -> bool {
+        self.tell(i, now, ConnectionNews::Refused(code), opts);
         let s = &mut self.sources[i];
         let limit = s.max_streaming.max(s.streaming + s.asked).max(1);
         if s.trial == 1 && s.streaming >= s.max_streaming.max(1) {
@@ -647,7 +700,9 @@ impl Book {
             s.trials_refused = 0;
             s.trial = 0;
             s.trial_at = now;
+            self.tell(i, now, ConnectionNews::MoreAccepted, opts);
         }
+        let s = &mut self.sources[i];
         let enough = if limit < FEW {
             TRIAL_LEFT_FEW
         } else {
@@ -661,6 +716,8 @@ impl Book {
             s.request_gap = s.request_gap.max(MIN_REQUEST_GAP);
             s.ceiling = Some(limit + s.trial);
             s.want = limit + s.trial;
+            let more = s.trial;
+            self.tell(i, now, ConnectionNews::TryingMore(more), opts);
         }
     }
 
@@ -682,7 +739,10 @@ impl Book {
 
     /// Nothing arrives any more: one connection keeps trying source `i`, and
     /// the others hang up. Returns whether this one should.
-    fn go_quiet(&mut self, i: usize, err: &Error) -> bool {
+    fn go_quiet(&mut self, i: usize, err: &Error, now: f64, opts: &Options) -> bool {
+        if self.sources[i].quiet.is_none() {
+            self.tell(i, now, ConnectionNews::AllSilent, opts);
+        }
         let s = &mut self.sources[i];
         let outage = matches!(err, Error::Http(e) if e.is_connect() && !e.is_timeout());
         let q = s.quiet.get_or_insert(Quiet {
@@ -700,6 +760,12 @@ impl Book {
     /// silence. `left` is how many seconds the download still needs.
     fn follow_answers(&mut self, i: usize, now: f64, left: f64, opts: &Options) {
         let cap = self.cap(i, opts);
+        if self.sources[i]
+            .quiet
+            .is_some_and(|q| self.sources[i].bytes > q.bytes)
+        {
+            self.tell(i, now, ConnectionNews::Back, opts);
+        }
         let s = &mut self.sources[i];
         if let Some(limit) = s.ceiling.filter(|_| s.ceiling_sure && s.asked == 0) {
             if s.told != Some(limit) {
@@ -728,13 +794,18 @@ impl Book {
             if s.failures > 0 || s.unanswered > 0 || !s.request_gap.is_zero() {
                 s.opening = false; // let the tuner find out carefully
             } else if answered {
+                let before = s.want;
                 s.want = (s.want * 2).min(s.requested).min(cap).max(s.want);
                 s.wave_at = now;
                 s.opening = s.want < s.requested.min(cap);
                 s.tuner = Tuner::new(now);
+                let want = s.want;
+                if want > before {
+                    self.tell(i, now, ConnectionNews::Opening(want), opts);
+                }
             }
         }
-        if s.quiet.is_none() {
+        if self.sources[i].quiet.is_none() {
             self.try_more(i, now, left, opts);
         }
     }
@@ -928,7 +999,9 @@ async fn segmented(
         let mut b = sh.book.lock().unwrap();
         let mut k = 0;
         for i in 0..b.sources.len() {
-            for _ in 0..b.sources[i].want {
+            let want = b.sources[i].want;
+            b.tell(i, sh.now(), ConnectionNews::Opening(want), opts);
+            for _ in 0..want {
                 spawn_worker(&sh, &mut b, &mut workers, i, opts.connect_stagger * k);
                 k += 1;
             }
@@ -1101,6 +1174,7 @@ fn control(sh: &Arc<Shared>, workers: &mut JoinSet<()>, speed: f64) {
                 opts,
                 Event::Tuned {
                     url: s.url.clone(),
+                    at: Duration::from_secs_f64(now),
                     from: s.want,
                     to: c.to,
                     speed: c.rate,
@@ -1323,7 +1397,8 @@ async fn fetch_with_retries(
     let mut attempt = std::mem::take(streak);
     loop {
         let before = sh.book.lock().unwrap().schedule.get(seg).pos;
-        let err = match fetch(sh, seg, *src, attempt).await {
+        let mut sent = Instant::now();
+        let err = match fetch(sh, seg, *src, attempt, &mut sent).await {
             Ok(f) => {
                 // Healthy again only once a request ends cleanly: a source
                 // that sends a little and then cuts off every time is broken.
@@ -1339,6 +1414,21 @@ async fn fetch_with_retries(
         // A connection that delivered plenty before it was cut (servers and
         // proxies that close long transfers) worked: carry on at once.
         let delivered = sh.book.lock().unwrap().schedule.get(seg).pos - before;
+        if !matches!(err, Error::Busy(_)) {
+            let what = match &err {
+                Error::Timeout if delivered == 0 => ConnectionNews::Unanswered(sent.elapsed()),
+                Error::Http(e) if e.is_timeout() && delivered == 0 => {
+                    ConnectionNews::Unanswered(sent.elapsed())
+                }
+                Error::ClosedEarly => ConnectionNews::Failed("cut off".into()),
+                Error::Http(e) if !e.is_connect() && !e.is_timeout() && e.status().is_none() => {
+                    ConnectionNews::Failed("cut off".into())
+                }
+                _ => ConnectionNews::Failed(err.brief()),
+            };
+            let b = sh.book.lock().unwrap();
+            b.tell(*src, sh.now(), what, &sh.opts);
+        }
         if transient && delivered >= USEFUL_BEFORE_CUT {
             attempt = 0;
             continue;
@@ -1362,7 +1452,7 @@ async fn fetch_with_retries(
         if transient && !busy {
             let mut b = sh.book.lock().unwrap();
             let surplus = if !others_deliver(sh) {
-                b.go_quiet(*src, &err)
+                b.go_quiet(*src, &err, sh.now(), &sh.opts)
             } else {
                 unanswered && b.on_unanswered(*src, sh.now(), &sh.opts)
             };
@@ -1510,8 +1600,15 @@ async fn unless_idle<T>(
 /// Fetch what is left of segment `seg` from source `src` and write it into
 /// place. Returns early (Ok) if another connection takes over the rest, the
 /// source is dropped, or this connection is surplus.
-/// `attempt` is how many requests in a row failed before this one.
-async fn fetch(sh: &Shared, seg: usize, src: usize, attempt: u32) -> Result<Fetched> {
+/// `attempt` is how many requests in a row failed before this one, and `sent`
+/// is set to when this one goes out.
+async fn fetch(
+    sh: &Shared,
+    seg: usize,
+    src: usize,
+    attempt: u32,
+    sent: &mut Instant,
+) -> Result<Fetched> {
     let (start, end, url) = {
         let mut b = sh.book.lock().unwrap();
         let s = b.schedule.get_mut(seg);
@@ -1539,7 +1636,7 @@ async fn fetch(sh: &Shared, seg: usize, src: usize, attempt: u32) -> Result<Fetc
             _ = sh.stop.cancelled() => return Ok(Fetched::Done),
         }
     }
-    let sent = Instant::now();
+    *sent = Instant::now();
     let asked = Asked::start(sh, src);
     let request = sh
         .client
@@ -1552,7 +1649,7 @@ async fn fetch(sh: &Shared, seg: usize, src: usize, attempt: u32) -> Result<Fetc
     let resp = resp?;
     let status = resp.status();
     if status == StatusCode::TOO_MANY_REQUESTS {
-        sh.book.lock().unwrap().sources[src].too_fast(sent);
+        sh.book.lock().unwrap().sources[src].too_fast(*sent);
     } else {
         sh.book.lock().unwrap().sources[src].accepted();
     }

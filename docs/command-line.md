@@ -270,5 +270,5 @@ $ relay resume --all
 | `-t`, `--timeout SECONDS` | the longest wait for data before a connection is tried again (30) |
 | `-m`, `--metalink FILE` | read mirrors and hashes from this Metalink, whatever its name |
 | `--no-discover` | don't use mirrors the server lists |
-| `-v`, `--verbose` | show how the number of connections is found |
+| `-v`, `--verbose` | show what the connections do: opened, refused, failed, and how their number is found |
 | `--color WHEN` | `auto`, `always` or `never` |

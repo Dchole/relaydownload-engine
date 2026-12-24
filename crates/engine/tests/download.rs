@@ -1,7 +1,9 @@
 mod common;
 
 use common::{serve, test_data, ServerOptions};
-use relay_engine::{build_client, download, probe, Options, Outcome, Progress, Target};
+use relay_engine::{
+    build_client, download, probe, ConnectionNews, Event, Options, Outcome, Progress, Target,
+};
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -401,9 +403,40 @@ async fn a_strict_server_is_not_asked_again_and_again() {
         ..Default::default()
     };
     let srv = serve(data.clone(), opts).await;
-    let took = tuned("strict", &data, &srv.url, Duration::from_secs(5)).await;
+    let out = temp_dir("strict").join("out.bin");
+    let (tx, mut news) = tokio::sync::mpsc::unbounded_channel();
+    let opts = Options {
+        auto_connections: true,
+        read_timeout: Duration::from_secs(5),
+        events: Some(tx),
+        ..options(16)
+    };
+    let started = std::time::Instant::now();
+    let outcome = fetch(&srv.url, &out, &opts, CancellationToken::new()).await;
+    let took = started.elapsed();
+    assert!(matches!(outcome, Outcome::Completed(_)), "got {outcome:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
     let refused = srv.stats.refused.load(Ordering::SeqCst);
     assert!((1..=3).contains(&refused), "{refused} refused");
     // 10 seconds with 3 connections all the time.
     assert!(took < Duration::from_secs(15), "took {took:?}");
+
+    // It tells what it did, in order.
+    drop(opts);
+    let mut told = Vec::new();
+    while let Some(event) = news.recv().await {
+        if let Event::Connections { at, what, .. } = event {
+            told.push((at, what));
+        }
+    }
+    assert!(told.is_sorted_by_key(|(at, _)| *at), "{told:?}");
+    let what: Vec<_> = told.into_iter().map(|(_, what)| what).collect();
+    let refusals = what
+        .iter()
+        .filter(|w| **w == ConnectionNews::Refused(429))
+        .count();
+    assert_eq!(refusals, refused, "{what:?}");
+    assert_eq!(what[0], ConnectionNews::Opening(4));
+    assert_eq!(what[1], ConnectionNews::Refused(429));
+    assert_eq!(what[2], ConnectionNews::TryingMore(1));
 }
