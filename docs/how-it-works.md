@@ -24,8 +24,9 @@ over.
 ## Connections
 
 The file is split into parts, one for each connection. Each connection writes straight into its
-place in the `.part` file. When one finishes, it takes over some of the part that would finish
-last, divided by how fast the two are. From a connection that is stuck or crawls it takes
+place in the `.part` file. When one finishes, it takes over some of the part that would finish last,
+divided by how fast the two are. The other connection keeps going until the server accepts the new
+request, so nothing is lost if it's refused. From a connection that is stuck or crawls it takes
 everything, so the end isn't held up by one slow connection.
 
 The first connections ask for all the missing data after their place, and stop where another one
@@ -58,6 +59,7 @@ Some servers limit connections or requests:
 Relay remembers the limits it finds, so that later downloads don't run into them:
 
 - The next download from that server starts with that many connections and isn't refused.
+- If the server limits requests too, each connection makes just one: running parts aren't divided.
 - Downloads from one server at the same time share its connections. When all are taken, the next
   download waits for one.
 - A limit is trusted for a day, and for a week once it was found again. After that Relay finds out

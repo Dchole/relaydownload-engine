@@ -85,6 +85,9 @@ const TRIAL_LEFT: f64 = 6.0;
 /// some limit how many requests they get, too.
 const SPLIT_AFTER: f64 = 3.0;
 const SPLIT_LEFT: f64 = 2.0;
+/// So many refusals below what it served before show that it does. Then no
+/// part is divided any more.
+const RATIONED: u32 = 2;
 /// A server that goes silent within this many seconds of a refusal did so
 /// because of it, so it is asked for no more than it served.
 const BLOCKED_WITHIN: f64 = 30.0;
@@ -468,6 +471,9 @@ struct Src {
     refused_at: Option<f64>,
     /// It answered 429, so it may limit how many requests it gets.
     counts_requests: bool,
+    /// Refusals (429) with fewer connections than it served before: it does
+    /// limit requests.
+    refused_below: u32,
     /// Where limits are remembered, what was last noted there, and the last
     /// share of the server's connections that came from there.
     place: Option<Place>,
@@ -561,6 +567,7 @@ impl Src {
             told: None,
             refused_at: None,
             counts_requests: false,
+            refused_below: 0,
             place: None,
             noted: None,
             share: None,
@@ -691,6 +698,7 @@ impl Book {
         // they come too fast would rather not get.
         let s = &self.sources[*src];
         let split = match s.refused_at {
+            _ if s.refused_below >= RATIONED => None,
             _ if s.trial > 0 => Some(0.0),
             Some(refused) if s.counts_requests && s.ceiling.is_some() => {
                 (now - refused >= SPLIT_AFTER).then_some(SPLIT_LEFT)
@@ -764,6 +772,9 @@ impl Book {
             s.ceiling_sure = false;
         }
         s.refused_at = Some(now);
+        if code == 429 && s.streaming + s.asked < s.max_streaming {
+            s.refused_below += 1;
+        }
         if (code == 503 && !known) || s.trials_refused >= if limit < FEW { TRIALS_MAX } else { 1 } {
             s.ceiling_sure = true;
         }
@@ -881,6 +892,9 @@ impl Book {
                 }
             }
         }
+        if s.refused_below >= RATIONED {
+            place.counts_requests();
+        }
         let share = place.share();
         if !opts.auto_connections || share == s.share {
             return;
@@ -894,6 +908,9 @@ impl Book {
         let first = s.share.is_none() && s.refused_at.is_none() && s.max_streaming == 0;
         s.share = share;
         let Some(share) = share else { return };
+        if share.rationed {
+            s.refused_below = RATIONED;
+        }
         let limit = share.connections.max(1);
         if s.ceiling == Some(limit) && s.ceiling_sure == share.sure {
             return;
@@ -1838,11 +1855,14 @@ async fn fetch(
         // Ask for more than the segment when what follows may stay free: the
         // connections after this one may be refused, or were already.
         let s = &b.sources[src];
-        let first = sh.size >= LARGE
-            && !s.ceiling_sure
-            && s.want <= FIRST_WAVE
-            && (s.opening || (s.max_streaming == 0 && s.refused_at.is_none()));
-        let reach = if first {
+        let first = if s.ceiling_known {
+            s.max_streaming < s.want
+        } else {
+            !s.ceiling_sure
+                && s.want <= FIRST_WAVE
+                && (s.opening || (s.max_streaming == 0 && s.refused_at.is_none()))
+        };
+        let reach = if sh.size >= LARGE && (first || s.refused_below >= RATIONED) {
             b.schedule.missing_end(seg)
         } else if s.ceiling.is_some() {
             b.schedule.stretch_end(seg, src)
@@ -1883,6 +1903,13 @@ async fn fetch(
         return Err(Error::WrongRange);
     }
 
+    {
+        let mut b = sh.book.lock().unwrap();
+        if b.schedule.get(seg).remaining() == 0 {
+            return Ok(Fetched::Done); // the one before it got there first
+        }
+        b.schedule.accept(seg);
+    }
     let _streaming = Streaming::start(sh, src);
     drop(asked);
     let mut body = resp.bytes_stream();

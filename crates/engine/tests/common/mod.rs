@@ -51,6 +51,8 @@ pub struct ServerOptions {
     /// Let through only this many requests after the probe; the others get
     /// 429, and `block_after_refusals` holds for them too.
     pub max_requests: Option<usize>,
+    /// A `max_requests` refusal takes this long to arrive.
+    pub refuse_after: Duration,
     /// Answer 429 to this many requests after the probe, like a server that
     /// limits how fast requests may come.
     pub too_many_first: usize,
@@ -119,6 +121,13 @@ pub struct Stats {
 }
 
 impl Stats {
+    /// Start counting anew for `max_requests` and its refusals.
+    pub fn allow_again(&self) {
+        self.requests.store(0, Ordering::SeqCst);
+        self.let_through.store(0, Ordering::SeqCst);
+        self.refused.store(0, Ordering::SeqCst);
+    }
+
     fn is_blocked(&self) -> bool {
         let until = *self.blocked_until.lock().unwrap();
         until.is_some_and(|t| std::time::Instant::now() < t)
@@ -296,6 +305,7 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
             request_no > 0 && stats.let_through.fetch_add(1, Ordering::SeqCst) >= max
         });
         if full || spent {
+            tokio::time::sleep(opts.refuse_after).await;
             let refused = stats.refused.fetch_add(1, Ordering::SeqCst) + 1;
             if refused == opts.block_after_refusals {
                 *stats.blocked_until.lock().unwrap() =

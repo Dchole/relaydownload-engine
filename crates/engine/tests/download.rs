@@ -482,6 +482,39 @@ async fn a_few_requests_are_enough() {
     }
 }
 
+/// The same with a limit that is known from before. A connection doesn't give
+/// up data it asked for already before the request of the one that takes over
+/// is accepted, and once it's clear that the server counts requests, it gets
+/// just one for each connection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_known_limit_needs_few_requests() {
+    let data = Arc::new(test_data(12 << 20, 45));
+    let servers = ServerLimits::in_memory();
+    let strict = ServerOptions {
+        rate: Some(1 << 20),
+        max_requests: Some(3),
+        refuse_after: Duration::from_millis(300),
+        block_after_refusals: 8,
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), strict).await;
+    for round in 0..3 {
+        srv.stats.allow_again();
+        let out = temp_dir(&format!("known-limit-{round}")).join("out.bin");
+        let opts = remembering(&servers);
+        let get = fetch(&srv.url, &out, &opts, CancellationToken::new());
+        let outcome = tokio::time::timeout(Duration::from_secs(30), get).await;
+        let outcome = outcome.expect("it got stuck");
+        assert!(matches!(outcome, Outcome::Completed { .. }), "{outcome:?}");
+        assert!(std::fs::read(&out).unwrap() == *data);
+        assert_eq!(servers.get(&srv.url), Some(3));
+        let refused = srv.stats.refused.load(Ordering::SeqCst);
+        println!("round {round}: refused {refused} times");
+        assert!(refused < 8, "refused {refused} times");
+    }
+    assert_eq!(srv.stats.refused.load(Ordering::SeqCst), 0);
+}
+
 /// What a server's limit is only has to be found out once: later downloads,
 /// also several at the same time, are never refused.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

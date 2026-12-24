@@ -33,6 +33,8 @@ pub struct Segment {
     pub owner: Option<usize>,
     /// The source the owner downloads it from.
     pub source: Option<usize>,
+    /// The server agreed to send it to the owner.
+    accepted: bool,
     /// Sources that already sent damaged data for this range.
     pub avoid: Vec<usize>,
     pace: Pace,
@@ -105,6 +107,7 @@ impl Schedule {
                 end: (start + step).min(size),
                 owner: None,
                 source: None,
+                accepted: false,
                 avoid: Vec::new(),
                 pace: Pace::default(),
             })
@@ -126,6 +129,7 @@ impl Schedule {
                 end,
                 owner: None,
                 source: None,
+                accepted: false,
                 avoid: Vec::new(),
                 pace: Pace::default(),
             })
@@ -166,6 +170,7 @@ impl Schedule {
             let s = &mut self.segments[i];
             s.owner = Some(worker);
             s.source = Some(source);
+            s.accepted = false;
             s.pace = Pace {
                 moved: now,
                 handed_over: s.pace.handed_over,
@@ -192,6 +197,7 @@ impl Schedule {
             end: v.end,
             owner: Some(worker),
             source: Some(source),
+            accepted: false,
             avoid: v.avoid.clone(),
             pace: Pace {
                 moved: now,
@@ -261,17 +267,32 @@ impl Schedule {
         end
     }
 
+    /// The server agreed to send segment `id` to the connection that has it.
+    pub fn accept(&mut self, id: usize) {
+        self.segments[id].accepted = true;
+    }
+
     fn next_free(&self, pos: u64, source: usize) -> Option<usize> {
+        self.next(pos, source, |s| s.owner.is_none())
+    }
+
+    fn next(&self, pos: u64, source: usize, fits: impl Fn(&Segment) -> bool) -> Option<usize> {
         self.segments.iter().position(|s| {
-            s.pos == pos && s.owner.is_none() && s.remaining() > 0 && !s.avoid.contains(&source)
+            s.pos == pos && s.remaining() > 0 && !s.avoid.contains(&source) && fits(s)
         })
     }
 
     /// Let the connection to `source` that finished segment `id` go on with
-    /// the free one right after it, if that ends by `reach`: data it asked
-    /// for already, so it saves a request. Returns whether it can.
+    /// the one right after it, if that ends by `reach`: data it asked for
+    /// already, so it saves a request. That one is free, or was given to
+    /// another connection whose request has no answer yet and may be refused.
+    /// Returns whether it can.
     pub fn run_on(&mut self, id: usize, source: usize, reach: u64) -> bool {
-        let next = self.next_free(self.segments[id].end, source);
+        // What was taken from a connection that is too slow stays taken.
+        let unanswered = |s: &Segment| !s.accepted && s.pace.handed_over == 0;
+        let next = self.next(self.segments[id].end, source, |s| {
+            s.owner.is_none() || unanswered(s)
+        });
         let Some(next) = next.filter(|&i| i != id && self.segments[i].end <= reach) else {
             return false;
         };
@@ -398,6 +419,7 @@ impl Schedule {
                 end,
                 owner: None,
                 source: None,
+                accepted: false,
                 avoid,
                 pace: Pace::default(),
             });
@@ -427,6 +449,7 @@ impl Schedule {
 
     pub fn release(&mut self, id: usize) {
         self.segments[id].owner = None;
+        self.segments[id].accepted = false;
     }
 
     pub fn get(&self, id: usize) -> &Segment {
@@ -499,6 +522,7 @@ mod tests {
                 end: 1000,
                 owner: Some(2),
                 source: Some(0),
+                accepted: false,
                 avoid: vec![],
                 pace: Pace::default(),
             }
@@ -732,12 +756,31 @@ mod tests {
             assert!(s.run_on(a, 0, 1600));
         }
         s.get_mut(a).pos = 800;
+        s.accept(b);
         assert!(!s.run_on(a, 0, 1600), "the other connection has the next");
         s.get_mut(a).pos = 750;
         s.get_mut(b).pos = 850;
         let mut ranges = s.remaining_ranges();
         ranges.sort();
         assert_eq!(ranges[..3], [(750, 800), (850, 900), (900, 1000)]);
+    }
+
+    #[test]
+    fn a_connection_keeps_what_it_asked_for_until_another_gets_it() {
+        let mut s = Schedule::split(1000, 1, 1);
+        let a = s.claim(0, 0).unwrap();
+        s.accept(a);
+        let b = s.claim(1, 0).unwrap();
+        assert_eq!((s.get(a).end, s.get(b).pos), (500, 500));
+        // The answer isn't there yet when the first one gets to the split.
+        s.get_mut(a).pos = 500;
+        assert!(s.run_on(a, 0, 1000));
+        assert_eq!((s.get(a).end, s.get(b).remaining()), (1000, 0));
+        // Once it's accepted, it stays with the new one.
+        let c = s.claim(2, 0).unwrap();
+        s.accept(c);
+        s.get_mut(a).pos = s.get(a).end;
+        assert!(!s.run_on(a, 0, 1000));
     }
 
     #[test]

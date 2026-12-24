@@ -60,6 +60,9 @@ struct Known {
     /// When it was found, in seconds since 1970, and how many times.
     found: u64,
     times: u32,
+    /// It limits how many requests it gets, too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    rationed: bool,
 }
 
 /// The downloads using a server at this moment.
@@ -98,6 +101,8 @@ pub(crate) struct Share {
     /// 0: others use all of them.
     pub connections: usize,
     pub sure: bool,
+    /// The server limits how many requests it gets, too.
+    pub rationed: bool,
 }
 
 impl Known {
@@ -251,6 +256,7 @@ impl ServerLimits {
             sure,
             found: now,
             times,
+            rationed: before.is_some_and(|k| k.rationed && k.trusted(now)),
         };
         inner.known.insert(server.to_owned(), known);
         inner.unsaved.insert(server.to_owned());
@@ -270,6 +276,7 @@ impl ServerLimits {
         Some(Share {
             connections,
             sure: known.sure,
+            rationed: known.rationed,
         })
     }
 }
@@ -309,6 +316,17 @@ impl Place {
         let others = all.saturating_sub(streaming);
         self.limits
             .learn(&self.server, own + others, sure, seconds());
+    }
+
+    /// The server limits requests, not only connections. Its limit has to be
+    /// known already.
+    pub fn counts_requests(&self) {
+        let mut inner = self.limits.inner.lock().unwrap();
+        if let Some(known) = inner.known.get_mut(&self.server) {
+            if !std::mem::replace(&mut known.rationed, true) {
+                inner.unsaved.insert(self.server.clone());
+            }
+        }
     }
 
     /// The server has no limit after all.
@@ -401,6 +419,7 @@ mod tests {
         Some(Share {
             connections,
             sure: true,
+            rationed: false,
         })
     }
 
