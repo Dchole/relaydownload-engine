@@ -8,6 +8,7 @@
 //! checked and kept.
 
 use crate::error::{Error, Result};
+use crate::space::{on_disk, Claim};
 use librqbit::{
     AddTorrent, AddTorrentOptions, AddTorrentResponse, ListOnlyResponse, ListenerMode,
     ListenerOptions, ManagedTorrent, Session, SessionOptions, TorrentStats, TorrentStatsState,
@@ -1000,6 +1001,15 @@ async fn run(
         p.state = TorrentState::Checking;
     });
 
+    // Room for what the chosen files don't have on the disk yet.
+    let make_room = |only: &Option<Vec<usize>>| -> Result<Claim> {
+        let chosen = info.files.iter();
+        let chosen = chosen.filter(|f| only.as_ref().is_none_or(|o| o.contains(&f.index)));
+        let need = |f: &TorrentFile| f.size.saturating_sub(on_disk(&info.folder.join(&f.path)));
+        Claim::new(&info.folder, chosen.map(need).sum())
+    };
+    let mut claim = Some(make_room(&only)?);
+
     let mut peers = opts.peers.clone();
     peers.extend(magnet_peers(source));
     peers.extend(list.seen_peers.iter().copied());
@@ -1048,6 +1058,9 @@ async fn run(
     let mut elapsed;
     let mut seeded = false;
     'download: loop {
+        if claim.is_none() {
+            claim = Some(make_room(&only)?); // for the new choice of files
+        }
         {
             let completed = handle.wait_until_completed();
             tokio::pin!(completed);
@@ -1057,6 +1070,9 @@ async fn run(
                     _ = tick.tick() => {
                         let s = handle.stats();
                         check(&s)?;
+                        if let Some(claim) = claim.as_ref().filter(|_| s.live.is_some()) {
+                            claim.missing(s.total_bytes.saturating_sub(s.progress_bytes));
+                        }
                         publish(&s, false);
                     }
                     c = choice_changed(&mut choice_rx) => {
@@ -1065,6 +1081,7 @@ async fn run(
                         let all: HashSet<usize> = info.files.iter().map(|f| f.index).collect();
                         let set = only.as_ref().map_or(all, |o| o.iter().copied().collect());
                         session.update_only_files(&handle, &set).await.map_err(torrent_error)?;
+                        claim = None;
                         // Waiting again: what "completed" means changed.
                         continue 'download;
                     }
@@ -1076,6 +1093,7 @@ async fn run(
             }
         }
         elapsed = started.elapsed();
+        claim = None; // all of it is on the disk
 
         // Seed until the ratio is reached, or until cancelled.
         if let Some(ratio) = opts.seed_ratio {

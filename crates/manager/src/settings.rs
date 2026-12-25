@@ -210,7 +210,7 @@ impl Default for Settings {
             type_folders: BTreeMap::new(),
             max_active: 3,
             connections: None,
-            max_per_server: 16,
+            max_per_server: 32,
             max_connections: 32,
             discover_mirrors: true,
             timeout_secs: 30,

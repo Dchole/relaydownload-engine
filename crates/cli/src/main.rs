@@ -192,8 +192,8 @@ struct Args {
     #[arg(short = 'c', long, default_value = "auto", value_parser = parse_connections,
           value_name = "N|auto", help_heading = RARE, hide_short_help = true)]
     connections: Connections,
-    /// With auto: most connections to one server
-    #[arg(long, default_value_t = 16, value_name = "N", help_heading = RARE,
+    /// With auto: most connections to one server (over 16 only where each one adds speed)
+    #[arg(long, default_value_t = 32, value_name = "N", help_heading = RARE,
           hide_short_help = true)]
     max_per_server: usize,
     /// Most connections in all

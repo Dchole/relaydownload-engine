@@ -18,7 +18,7 @@ ubuntu.iso  █████████████░░░░░░░░░�
 
 ## What it does
 
-- **Files:** splits a file over up to 16 connections to a server and finds the number that works
+- **Files:** splits a file over many connections to a server and finds the number that works
   best while it downloads.
 - **Mirrors:** takes parts of one file from several servers at once, and drops a server that
   fails or sends damaged data.

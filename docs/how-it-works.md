@@ -42,6 +42,9 @@ before. The number is then tuned while downloading:
 - It doubles while that makes the download at least 15% faster.
 - It drops when fewer connections are just as fast, but not below 4.
 - It's tried upwards again every 10 seconds.
+- It goes above 16, up to 32, only where the speed grew almost in proportion until there. Such a
+  server limits the speed of each connection, so more of them help. Elsewhere they wouldn't, and
+  many at once can get an address blocked.
 
 Some servers limit connections or requests:
 
@@ -54,7 +57,8 @@ Some servers limit connections or requests:
   gets a few more tries, further and further apart.
 - **New connections aren't answered:** after three in a row, no more are opened for a while.
 - **The server goes silent altogether:** one connection keeps trying. When the server answers again,
-  the number starts from one, and stays at half of what it was or less.
+  the number starts from 4, and stays at 8 or less. If the silence began right after more
+  connections were opened, that is remembered as the server's limit.
 
 Relay remembers the limits it finds, so that later downloads don't run into them:
 
@@ -73,7 +77,7 @@ used as given.
 A connection that receives nothing for 5 seconds while others do is replaced (10 seconds when
 nothing arrives at all). That time doubles with each try, up to the timeout you set.
 
-By default a server gets at most 16 connections, and a download at most 32 in all.
+By default a server gets at most 32 connections, and so does a download over all its servers.
 
 ## Mirrors
 
@@ -109,6 +113,12 @@ Two files are kept beside the download until it's finished:
 On resuming, the file's size and version tag are compared with the server's. If they have changed,
 the download starts over.
 
+## When the disk is too small
+
+A download starts only if the rest of the file fits on the disk, together with what other running
+downloads of the same program still have to write there. Otherwise it fails at once, and says how
+much is needed and how much is free. For video streams the size isn't known beforehand.
+
 ## When the network fails
 
 A connection that drops, times out or meets a busy server (HTTP 5xx, 408 or 429) tries again
@@ -120,6 +130,13 @@ When nothing arrives at all, the download waits up to 5 minutes for the network
 disk, fail it at once.
 
 The download list (`relay-manager`) then tries again by itself, after 1, 5 and 15 minutes.
+
+## When the list is damaged
+
+The list and the settings (`relay-manager`) are written to a new file that then replaces the old
+one. A second copy of each is made at most once a minute. If a power cut or a failing disk damages
+the first, the copy takes its place, and `Manager::damaged` tells. The damaged file is kept, with
+`.bad` after its name.
 
 ## When a link expires
 

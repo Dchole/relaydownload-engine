@@ -1,7 +1,11 @@
 //! Automatic connection tuning for one source.
 //!
 //! - **ramp**: double the connections while each doubling adds at least 15%
-//!   speed; when one doesn't, go back to the last level that paid off.
+//!   speed; when one doesn't, go back to the last level that paid off. Past
+//!   the usual most (`usual`) only by half each time, and only when the speed
+//!   grew almost in proportion until there: the server limits each
+//!   connection's speed, so more of them help. Elsewhere they wouldn't, and
+//!   some servers block an address that opens many.
 //! - **trim**: try 25% fewer, down to 4; keep the cut while speed stays within 5%. Skipped
 //!   when the last doubling nearly doubled the speed: every connection is
 //!   pulling its weight, and a trial with fewer would only lose time.
@@ -17,8 +21,9 @@ const RAMP_WINDOW: f64 = 0.5;
 /// Seconds measured per trim or steady decision (5-10% differences).
 const WINDOW: f64 = 1.0;
 const RAMP_GAIN: f64 = 0.15;
-/// A doubling at least this much faster scaled almost in proportion.
-const LINEAR_GAIN: f64 = 1.6;
+/// Speed that grew by at least this share of what the connections did grew
+/// almost in proportion (a doubling: 1.6 times as fast).
+const LINEAR: f64 = 0.8;
 const TRIM_KEEP: f64 = 0.95;
 const PROBE_GAIN: f64 = 0.10;
 /// Trimming stops here: fewer save next to nothing, and a download on a single
@@ -57,6 +62,13 @@ pub struct Tuner {
     trial: bool,
     best_rate: Option<f64>,
     best_want: usize,
+    /// Most connections without proof that more help.
+    usual: usize,
+    /// The speed grew in proportion up to that many.
+    proven: bool,
+    /// Connections and speed just before, for the first comparison. Measured
+    /// too shortly to go back to it.
+    before: Option<(usize, f64)>,
     changed: f64,
     sample_t: Option<f64>,
     sample_bytes: u64,
@@ -69,12 +81,15 @@ pub struct Tuner {
 }
 
 impl Tuner {
-    pub fn new(now: f64) -> Self {
+    pub fn new(now: f64, usual: usize) -> Self {
         Tuner {
             phase: Phase::Ramp,
             trial: false,
             best_rate: None,
             best_want: 1,
+            usual,
+            proven: false,
+            before: None,
             changed: now,
             sample_t: None,
             sample_bytes: 0,
@@ -82,6 +97,11 @@ impl Tuner {
             at_server_limit: false,
             settle: SETTLE,
         }
+    }
+
+    /// It was `rate` (bytes/s) with only `want` connections, just before.
+    pub fn compare_with(&mut self, want: usize, rate: f64) {
+        self.before = Some((want, rate));
     }
 
     /// The server takes `answer` seconds to answer a request: new connections
@@ -147,6 +167,8 @@ impl Tuner {
             return None;
         }
         let best = self.best_rate.unwrap_or(0.0);
+        let most = |proven: bool| if proven { cap } else { cap.min(self.usual) };
+        let top = most(self.proven);
         let mut new = cur;
         let mut why = "";
         let short = (remaining as f64) < speed * TRIAL_LEFT;
@@ -163,11 +185,22 @@ impl Tuner {
             match self.phase {
                 Phase::Ramp => {
                     if self.best_rate.is_none() || rate >= best * (1.0 + RAMP_GAIN) {
-                        let linear = self.best_rate.is_some() && rate >= best * LINEAR_GAIN;
+                        let best = self.best_rate.map(|r| (self.best_want, r));
+                        let linear = best.or(self.before.take()).is_some_and(|(n, r)| {
+                            rate >= r * LINEAR * cur as f64 / n.max(1) as f64
+                        });
+                        let proven = self.proven || (linear && cur >= self.usual);
+                        new = if cur >= self.usual {
+                            cur + cur / 2
+                        } else {
+                            cur * 2
+                        }
+                        .min(most(proven))
+                        .max(cur.min(cap));
+                        self.proven = proven;
                         self.best_rate = Some(rate);
                         self.best_want = cur;
-                        new = (cur * 2).min(cap);
-                        why = "faster, doubling";
+                        why = "faster, adding more";
                         if new == cur {
                             if linear {
                                 self.phase = Phase::Steady;
@@ -218,7 +251,7 @@ impl Tuner {
                             self.best_rate = Some(rate);
                             self.best_want = cur;
                             self.phase = Phase::Ramp; // conditions improved: keep climbing
-                            new = (cur * 2).min(cap);
+                            new = (cur * 2).min(top);
                             why = "probe paid off, doubling";
                             if new == cur {
                                 self.phase = Phase::Steady;
@@ -227,8 +260,8 @@ impl Tuner {
                             new = self.best_want.min(cap);
                             why = "probe didn't help, restore";
                         }
-                    } else if now >= self.next_probe && cur < cap && !short {
-                        new = cap.min(cur + (cur / 4).max(1));
+                    } else if now >= self.next_probe && cur < top && !short {
+                        new = top.min(cur + (cur / 4).max(1));
                         self.trial = true;
                         why = "probe for more";
                     } else {
@@ -259,7 +292,7 @@ mod tests {
     /// Drive a tuner against a server whose speed is `speed(connections)`,
     /// with plenty left to download, for `secs` simulated seconds.
     fn simulate(start: usize, cap: usize, secs: f64, speed: impl Fn(usize) -> f64) -> Vec<usize> {
-        let mut t = Tuner::new(0.0);
+        let mut t = Tuner::new(0.0, 16);
         let (mut now, mut bytes, mut conns) = (0.0, 0.0, start);
         let mut seen = vec![conns];
         while now < secs {
@@ -284,6 +317,41 @@ mod tests {
     }
 
     #[test]
+    fn goes_past_the_usual_most_only_with_proof() {
+        // 1 MB/s a connection without end: every connection helps.
+        let seen = simulate(4, 32, 30.0, |n| n as f64 * 1e6);
+        assert_eq!(seen, vec![4, 8, 16, 24, 32], "{seen:?}");
+        // 14 MB/s in all: 16 are faster than 8, but not in proportion.
+        let seen = simulate(4, 32, 60.0, |n| (n.min(12) as f64) * 1e6);
+        assert!(seen.iter().all(|&n| n <= 16), "{seen:?}");
+        // Starting at the usual most, with nothing to compare: stays there.
+        let seen = simulate(16, 32, 60.0, |n| n as f64 * 1e6);
+        assert!(seen.iter().all(|&n| n <= 16), "{seen:?}");
+    }
+
+    #[test]
+    fn a_comparison_just_before_is_proof_but_no_way_back() {
+        let run = |before: f64| {
+            let mut t = Tuner::new(0.0, 16);
+            t.compare_with(8, before);
+            let (mut bytes, mut conns, mut seen) = (0, 16, vec![16]);
+            for i in 1..60 {
+                bytes += conns as u64 * 100_000;
+                let speed = conns as f64 * 1e6;
+                if let Some(c) = t.step(i as f64 * 0.1, bytes, conns, 32, u64::MAX / 2, speed) {
+                    conns = c.to;
+                    seen.push(conns);
+                }
+            }
+            seen
+        };
+        assert_eq!(run(8e6)[..3], [16, 24, 32]);
+        // A burst at first looked twice as fast: not back to 8 because of it.
+        let seen = run(16e6);
+        assert!(!seen.contains(&8) && !seen.contains(&24), "{seen:?}");
+    }
+
+    #[test]
     fn trims_connections_that_add_nothing() {
         // The server's total is fixed: one connection is as fast as many.
         let seen = simulate(16, 32, 30.0, |_| 5e6);
@@ -303,7 +371,7 @@ mod tests {
     fn a_trial_left_running_near_the_end_is_undone() {
         // 16 connections at 1 MB/s each; 40 MB to go, so a trial with fewer
         // may start, but the end comes before it is measured.
-        let mut t = Tuner::new(0.0);
+        let mut t = Tuner::new(0.0, 16);
         let (mut now, mut bytes, mut conns, mut left) = (0.0, 0u64, 16usize, 40_000_000u64);
         let mut seen = vec![conns];
         while left > 0 {
@@ -326,7 +394,7 @@ mod tests {
 
     #[test]
     fn no_trial_when_too_little_is_left() {
-        let mut t = Tuner::new(0.0);
+        let mut t = Tuner::new(0.0, 16);
         let mut bytes = 0;
         for i in 1..60 {
             bytes += 1_600_000;
@@ -339,7 +407,7 @@ mod tests {
     #[test]
     fn uses_all_a_server_allows() {
         // The server took 6 and refused more: no trial with fewer.
-        let mut t = Tuner::new(0.0);
+        let mut t = Tuner::new(0.0, 16);
         t.set_server_limit(true);
         let mut bytes = 0;
         for i in 1..200 {
@@ -352,7 +420,7 @@ mod tests {
     #[test]
     fn a_moment_without_data_decides_nothing() {
         // The answers are in, but the first data takes 3 seconds to come.
-        let mut t = Tuner::new(0.0);
+        let mut t = Tuner::new(0.0, 16);
         let mut bytes = 0;
         for i in 1..30 {
             let step = t.step(i as f64 * 0.1, bytes, 16, 16, u64::MAX / 2, 0.0);
@@ -373,7 +441,7 @@ mod tests {
 
     #[test]
     fn waits_for_a_server_that_is_slow_to_answer() {
-        let mut t = Tuner::new(0.0);
+        let mut t = Tuner::new(0.0, 16);
         t.set_answer(3.0);
         for i in 1..45 {
             let step = t.step(i as f64 * 0.1, i * 100_000, 16, 16, u64::MAX / 2, 1e6);
@@ -390,7 +458,7 @@ mod tests {
 
     #[test]
     fn holds_still_near_the_end() {
-        let mut t = Tuner::new(0.0);
+        let mut t = Tuner::new(0.0, 16);
         let mut bytes = 0;
         for i in 1..50 {
             bytes += 100_000;

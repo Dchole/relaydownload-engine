@@ -28,6 +28,12 @@ zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2
 # (X25519MLKEM768). On 64-bit Windows it builds without NASM thanks to rustls
 # enabling aws-lc's prebuilt assembly. `ring` is a fallback for machines that
 # cannot build aws-lc: --no-default-features --features ring.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1.6", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [features]
 default = ["aws-lc", "torrent"]
 aws-lc = ["rustls/aws-lc-rs", "rustls/prefer-post-quantum"]

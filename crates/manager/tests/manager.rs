@@ -5,7 +5,8 @@ mod common;
 
 use common::{serve, test_data, ServerOptions};
 use relay_manager::{
-    AddRequest, Category, Job, JobId, Kind, Manager, Schedule, Settings, Status, Whereabouts,
+    AddRequest, Category, Damage, Damaged, Job, JobId, Kind, Manager, Schedule, Settings, Status,
+    Whereabouts,
 };
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -243,6 +244,39 @@ async fn downloads_running_at_exit_resume_on_the_next_start() {
     assert!(job.downloaded > 0, "progress was saved");
     let job = wait_for(&m, id, 60, completed).await;
     assert_eq!(std::fs::read(job.path.unwrap()).unwrap(), *data);
+}
+
+/// A list that a power cut damaged comes back from its second copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_damaged_list_is_restored() {
+    let work = temp_dir("damaged");
+    let data = Arc::new(test_data(300_000, 4));
+    let server = serve(data.clone(), ServerOptions::default()).await;
+    let m = open(&work);
+    assert_eq!(m.damaged(), Damaged::default());
+    let id = add(&m, &server.url);
+    wait_for(&m, id, 10, completed).await;
+    let copy = work.join("data/downloads.json.bak");
+    for _ in 0..100 {
+        if copy.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    m.shutdown(Duration::from_secs(5)).await;
+    drop(m);
+
+    std::fs::write(work.join("data/downloads.json"), [0u8; 500]).unwrap();
+    let m = open(&work);
+    assert_eq!(m.damaged().list, Some(Damage::Restored));
+    assert_eq!(m.damaged().settings, None);
+    assert_eq!(
+        m.job(id).unwrap().sources,
+        std::slice::from_ref(&server.url)
+    );
+    m.shutdown(Duration::from_secs(5)).await;
+    drop(m);
+    assert_eq!(open(&work).damaged(), Damaged::default());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

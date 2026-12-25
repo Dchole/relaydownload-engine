@@ -52,6 +52,7 @@ pub const NEEDS_YTDLP: &str = "Videos on this site need yt-dlp and Deno, free he
 const YTDLP_STAMP: &str = "yt-dlp.updated";
 pub use settings::{Queue, Settings, MAIN_QUEUE};
 pub use sort::Category;
+pub use store::{Damage, Damaged};
 pub use vault::Vault;
 
 use meter::Meter;
@@ -83,6 +84,7 @@ pub struct Manager {
 struct Inner {
     rt: Handle,
     data_dir: PathBuf,
+    damaged: Damaged,
     state: Mutex<State>,
     /// Bumped on every change, for front ends to redraw.
     changed: watch::Sender<u64>,
@@ -237,6 +239,8 @@ const RELINKED: &str = "Its link had expired: a new one was found on its page.";
 /// How long a download waits for its new link from the browser
 /// ([`Manager::wait_for_new_link`]).
 const NEW_LINK_WAIT: Duration = Duration::from_secs(10 * 60);
+/// The second copies of the list and settings are written at most this often.
+const BACKUP_EVERY: Duration = Duration::from_secs(60);
 
 /// When to try a download again by itself after its `n`th network failure
 /// (from 0): after 1, 5, then 15 minutes.
@@ -294,7 +298,8 @@ impl Manager {
         vault: Option<Arc<dyn Vault>>,
     ) -> std::io::Result<Manager> {
         std::fs::create_dir_all(data_dir)?;
-        let mut settings = store::load_settings(data_dir).unwrap_or_else(|| Settings {
+        let (settings, settings_damage) = store::load_settings(data_dir);
+        let mut settings = settings.unwrap_or_else(|| Settings {
             download_dir: default_download_dir,
             ..Settings::default()
         });
@@ -302,7 +307,11 @@ impl Manager {
             Some(v) => vault::fill(&mut settings, v.as_ref()),
             None => Default::default(),
         };
-        let (mut jobs, next_id) = store::load_jobs(data_dir);
+        let (mut jobs, next_id, list_damage) = store::load_jobs(data_dir);
+        let damaged = Damaged {
+            list: list_damage,
+            settings: settings_damage,
+        };
         for j in &mut jobs {
             if j.status.is_running() {
                 j.status = Status::Queued; // it was running when we stopped
@@ -325,6 +334,7 @@ impl Manager {
             inner: Arc::new(Inner {
                 rt,
                 data_dir: data_dir.to_owned(),
+                damaged,
                 limit,
                 servers: ServerLimits::open(&data_dir.join(SERVERS)),
                 queue_limits: Mutex::new(HashMap::new()),
@@ -343,8 +353,9 @@ impl Manager {
                     finished_any: false,
                     running: HashMap::new(),
                     vaulted,
-                    // Passwords that moved to the vault leave the file now.
-                    dirty: moved,
+                    // Passwords that moved to the vault leave the file now,
+                    // and a damaged file gets replaced.
+                    dirty: moved || damaged != Damaged::default(),
                     progress_dirty: false,
                     stopping: false,
                     awaiting_link: None,
@@ -426,6 +437,12 @@ impl Manager {
     /// and the settings): for a program showing the choice before adding.
     pub fn chosen(&self, info: &MediaInfo, pick: &MediaPick) -> relay_engine::MediaChoice {
         choose(info, pick, &self.settings())
+    }
+
+    /// Files that couldn't be read at the start: the user should know that
+    /// something may be missing.
+    pub fn damaged(&self) -> Damaged {
+        self.inner.damaged
     }
 
     pub fn settings(&self) -> Settings {
@@ -1753,19 +1770,22 @@ impl Manager {
     /// Write the list and settings now (after any passwords on their way
     /// to the vault).
     pub fn save_now(&self) {
+        self.save();
+    }
+
+    fn save(&self) -> Option<store::Texts> {
         if let Some(w) = &self.inner.vault {
             w.wait();
         }
-        let (jobs, settings) = {
+        let texts = {
             let mut st = self.lock();
             st.dirty = false;
             st.progress_dirty = false;
-            (
-                store::jobs_json(&st.jobs, st.next_id),
-                vault::strip(&st.settings, &st.vaulted),
-            )
+            let settings = vault::strip(&st.settings, &st.vaulted);
+            store::Texts::new(&st.jobs, st.next_id, &settings)?
         };
-        store::save(&self.inner.data_dir, &jobs, &settings);
+        texts.save(&self.inner.data_dir);
+        Some(texts)
     }
 
     fn spawn_saver(&self) {
@@ -1773,6 +1793,10 @@ impl Manager {
         self.inner.rt.spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(1));
             let mut last_progress_save = Instant::now();
+            // What the second copies don't have yet, and when they were
+            // written.
+            let mut newer = None;
+            let mut last_backup: Option<Instant> = None;
             loop {
                 tick.tick().await;
                 let Some(inner) = weak.upgrade() else { break };
@@ -1808,8 +1832,15 @@ impl Manager {
                     && (dirty
                         || (progress && last_progress_save.elapsed() >= Duration::from_secs(5)))
                 {
-                    m.save_now();
+                    newer = m.save();
                     last_progress_save = Instant::now();
+                }
+                if last_backup.is_none_or(|at| at.elapsed() >= BACKUP_EVERY) {
+                    if let Some(texts) = newer.take() {
+                        last_backup = Some(Instant::now());
+                        let dir = m.inner.data_dir.clone();
+                        tokio::task::spawn_blocking(move || texts.back_up(&dir));
+                    }
                 }
             }
         });

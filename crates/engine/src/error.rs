@@ -5,6 +5,14 @@ pub enum Error {
     Http(#[from] reqwest::Error),
     #[error("file error: {0}")]
     Io(#[from] std::io::Error),
+    /// The file doesn't fit on the disk: it needs `needed` more bytes, and of
+    /// the `free` ones, other running downloads still need `promised`.
+    #[error("{}", no_space(*.needed, *.free, *.promised))]
+    NoSpace {
+        needed: u64,
+        free: u64,
+        promised: u64,
+    },
     #[error("server answered HTTP {0}")]
     Status(u16),
     #[error("server is busy or limits connections (HTTP {0})")]
@@ -240,6 +248,17 @@ fn why_no_connection(e: &reqwest::Error) -> NoLink {
         source = cause.source();
     }
     NoLink::Other
+}
+
+fn no_space(needed: u64, free: u64, promised: u64) -> String {
+    use crate::media::bytes;
+    let (needed, has) = (bytes(needed), bytes(free));
+    let mut text = format!("not enough space on the disk: it needs {needed}, and {has} is free");
+    if promised > 0 {
+        let promised = bytes(promised);
+        text += &format!(", of which other downloads still need {promised}");
+    }
+    text
 }
 
 /// A file error in plain words, to follow "can't save the file:".

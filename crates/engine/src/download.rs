@@ -16,6 +16,7 @@ use crate::probe::parse_content_range;
 use crate::schedule::Schedule;
 use crate::servers::{Place, Room, ServerLimits, Share, STILL_COUNTED};
 use crate::sources::Target;
+use crate::space::{on_disk, Claim};
 use crate::state;
 use crate::tuning::Tuner;
 use crate::verify::{hash_range, Pieces};
@@ -65,6 +66,18 @@ const WAVE_WAIT: f64 = 0.5;
 /// Seconds without any answer, not even a refusal, before the next wave is
 /// opened regardless: some servers just take long to answer.
 const SLOW_ANSWER: f64 = 1.0;
+/// Before more than half of the usual most are opened, how fast it is with
+/// those is measured for this many seconds, if at least so much is missing:
+/// when twice as many are twice as fast, still more may help.
+const COMPARE: f64 = 0.25;
+const COMPARE_FROM: u64 = 32 * 1024 * 1024;
+/// It stops early, after this many seconds, when all of the usual ones would
+/// finish the download within so many: too soon for more to help.
+const COMPARE_FIRST: f64 = 0.08;
+const COMPARE_LEFT: f64 = 2.5;
+/// A server that goes silent this many seconds after it got more connections
+/// than ever does so because of them.
+const TOO_MANY_WITHIN: f64 = 2.0;
 /// The most connections for a server that went silent on us.
 const WARY_MAX: usize = 8;
 /// Seconds after a refusal (HTTP 429) before one more connection is tried,
@@ -111,7 +124,8 @@ pub struct Options {
     /// Tune each source's connection count while downloading: more while
     /// that adds speed, fewer while fewer keep the same speed.
     pub auto_connections: bool,
-    /// Most connections to one source when tuning automatically.
+    /// Most connections to one source when tuning automatically. More than
+    /// `connections` are only opened where the speed grows with each one.
     pub max_per_source: usize,
     /// Most connections in total, over all sources.
     pub max_connections: usize,
@@ -150,7 +164,7 @@ impl Default for Options {
         Options {
             connections: 16,
             auto_connections: true,
-            max_per_source: 16,
+            max_per_source: 32,
             max_connections: 32,
             read_timeout: Duration::from_secs(30),
             min_split: 512 * 1024,
@@ -344,6 +358,11 @@ async fn wait_for_place(
     }
 }
 
+fn folder_of(file: &Path) -> &Path {
+    let folder = file.parent().filter(|p| !p.as_os_str().is_empty());
+    folder.unwrap_or(Path::new("."))
+}
+
 pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut s = OsString::from(path.as_os_str());
     s.push(suffix);
@@ -444,6 +463,13 @@ struct Src {
     /// How many it should have.
     want: usize,
     peak: usize,
+    /// When there were more of them than ever before.
+    peak_at: f64,
+    /// The time and the bytes when measuring its speed with half of the usual
+    /// connections began, and what came out: how many there were, and bytes/s.
+    compare_from: Option<(f64, u64)>,
+    comparing: bool,
+    half: Option<(usize, f64)>,
     /// The count to start with, or in fixed mode to keep.
     requested: usize,
     /// Only the first few connections are open; the rest wait for them to be
@@ -546,6 +572,32 @@ impl Src {
         }
     }
 
+    /// Whether its next connections may be opened: before the last of the
+    /// usual ones, how fast it is with half of them is measured, if finding
+    /// out whether still more help is worth it.
+    fn compared(&mut self, now: f64, left: u64, opts: &Options) -> bool {
+        let last = self.want * 2 >= self.requested && opts.max_per_source > self.requested;
+        if !last || self.half.is_some() || self.max_streaming < self.want || left < COMPARE_FROM {
+            return true;
+        }
+        let Some((since, bytes)) = self.compare_from else {
+            if self.bytes > 0 {
+                self.compare_from = Some((now, self.bytes));
+            }
+            return false;
+        };
+        let rate = (self.bytes - bytes) as f64 / (now - since).max(0.001);
+        if now - since >= COMPARE_FIRST && !self.comparing {
+            self.comparing = true; // decided once, or the wait was for nothing
+            return (left as f64) < 2.0 * rate * COMPARE_LEFT;
+        }
+        if now - since < COMPARE {
+            return false;
+        }
+        self.half = (rate > 0.0).then_some((self.want, rate));
+        true
+    }
+
     fn new(url: String) -> Self {
         Src {
             url,
@@ -555,6 +607,10 @@ impl Src {
             workers: 0,
             want: 0,
             peak: 0,
+            peak_at: 0.0,
+            compare_from: None,
+            comparing: false,
+            half: None,
             requested: 0,
             opening: false,
             wave_at: 0.0,
@@ -578,7 +634,7 @@ impl Src {
             trial_at: 0.0,
             streaming: 0,
             max_streaming: 0,
-            tuner: Tuner::new(0.0),
+            tuner: Tuner::new(0.0, usize::MAX),
             conn_rate: 0.0,
             rate_bytes: 0,
             rate_at: 0.0,
@@ -611,6 +667,8 @@ struct Quiet {
     /// Connections couldn't even be tried, or were turned down: the network
     /// here is gone, or the server restarts. It isn't ignoring us.
     outage: bool,
+    /// It began right after more connections than ever were opened.
+    too_many: bool,
 }
 
 struct Book {
@@ -821,7 +879,7 @@ impl Book {
             // It was only about their pace, or as many as were known before.
             s.ceiling = s.share.filter(|s| s.sure).map(|_| limit);
             s.ceiling_sure = s.ceiling.is_some();
-            s.tuner = Tuner::new(now);
+            s.tuner = Tuner::new(now, s.requested);
         } else if now >= s.trial_at && s.streaming >= limit && left > enough {
             s.trial = s.next_trial.min(room - limit);
             s.request_gap = s.request_gap.max(MIN_REQUEST_GAP);
@@ -850,7 +908,8 @@ impl Book {
 
     /// Nothing arrives any more: one connection keeps trying source `i`, and
     /// the others hang up. Returns whether this one should.
-    fn go_quiet(&mut self, i: usize, err: &Error, now: f64, opts: &Options) -> bool {
+    /// `last` is when data arrived last.
+    fn go_quiet(&mut self, i: usize, err: &Error, now: f64, last: f64, opts: &Options) -> bool {
         if self.sources[i].quiet.is_none() {
             self.tell(i, now, ConnectionNews::AllSilent, opts);
         }
@@ -859,6 +918,9 @@ impl Book {
         let q = s.quiet.get_or_insert(Quiet {
             bytes: s.bytes,
             outage,
+            too_many: s.max_streaming > 0
+                && s.peak > FIRST_WAVE
+                && last <= s.peak_at + TOO_MANY_WITHIN,
         });
         q.outage |= outage;
         s.opening = false;
@@ -929,7 +991,7 @@ impl Book {
         s.next_trial = 1;
         s.trials_refused = 0;
         s.trial_at = now + TRIAL_AFTER;
-        s.tuner = Tuner::new(now);
+        s.tuner = Tuner::new(now, s.requested);
         let what = if first {
             ConnectionNews::Remembered(limit)
         } else {
@@ -940,8 +1002,9 @@ impl Book {
 
     /// Bring the wanted connections of source `i` up to date with how it
     /// answers: the next wave, more after a refusal, and the return after a
-    /// silence. `left` is how many seconds the download still needs.
-    fn follow_answers(&mut self, i: usize, now: f64, left: f64, opts: &Options) {
+    /// silence. `left_bytes` are still missing, and `left` is how many
+    /// seconds they take.
+    fn follow_answers(&mut self, i: usize, now: f64, left_bytes: u64, left: f64, opts: &Options) {
         self.follow_known(i, now, opts);
         let cap = self.cap(i, opts);
         if self.sources[i]
@@ -964,9 +1027,28 @@ impl Book {
                 // It may have blocked us for opening too many. By now some
                 // have given up, so count from the most there were.
                 s.wary = (s.peak.min(s.wary) / 2).clamp(FIRST_WAVE, WARY_MAX);
+                if q.too_many {
+                    // It did: next time it gets no more than that at once.
+                    s.ceiling = Some(s.wary);
+                    s.ceiling_sure = true;
+                    s.ceiling_known = false;
+                    s.trial = 0;
+                    s.noted = Some((s.wary, true));
+                    if let Some(place) = &s.place {
+                        place.learn(s.wary, s.streaming, true);
+                    }
+                }
             }
             if opts.auto_connections {
-                s.tuner = Tuner::new(now); // find the right number afresh
+                // Not one by one again: it worked with a few before.
+                let most = s.requested.min(s.wary).min(s.ceiling.unwrap_or(usize::MAX));
+                s.want = FIRST_WAVE.min(most).max(1);
+                s.opening = s.want < most;
+                s.wave_at = now;
+                s.failures = 0;
+                s.unanswered = 0;
+                s.max_streaming = s.streaming;
+                s.tuner = Tuner::new(now, s.requested); // find the right number afresh
             } else {
                 s.want = s.requested.min(s.ceiling.unwrap_or(usize::MAX));
             }
@@ -977,12 +1059,17 @@ impl Book {
                 || (s.max_streaming == 0 && now >= s.wave_at + SLOW_ANSWER);
             if s.failures > 0 || s.unanswered > 0 || !s.request_gap.is_zero() {
                 s.opening = false; // let the tuner find out carefully
+            } else if answered && !s.compared(now, left_bytes, opts) {
+                // Measuring: the next ones come a moment later.
             } else if answered {
                 let before = s.want;
                 s.want = (s.want * 2).min(s.requested).min(cap).max(s.want);
                 s.wave_at = now;
                 s.opening = s.want < s.requested.min(cap);
-                s.tuner = Tuner::new(now);
+                s.tuner = Tuner::new(now, s.requested);
+                if let Some((count, rate)) = s.half {
+                    s.tuner.compare_with(count, rate);
+                }
                 let want = s.want;
                 if want > before {
                     self.tell(i, now, ConnectionNews::Opening(want), opts);
@@ -1026,6 +1113,11 @@ impl Shared {
     fn data_arrived(&self) {
         self.last_data
             .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// When data last arrived, in seconds since the start.
+    fn last_data_at(&self) -> f64 {
+        self.last_data.load(Ordering::Relaxed) as f64 / 1000.0
     }
 
     /// How long since any connection received data.
@@ -1114,6 +1206,13 @@ async fn segmented(
     } else {
         None
     };
+    // What is there already takes no more space: that of an older try is
+    // free again once it's emptied.
+    let still = |missing: u64| missing.min(size.saturating_sub(on_disk(&part)));
+    let missing = saved.as_ref().map_or(size, |s| {
+        s.segments.iter().map(|(from, to)| to - from).sum()
+    });
+    let claim = Claim::new(folder_of(out), still(missing))?;
     let file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -1123,8 +1222,13 @@ async fn segmented(
     let (missing, verified) = match saved {
         Some(saved) => (saved.segments, saved.verified),
         None => {
-            file.set_len(0)?; // discard anything stale, then reserve the full size
-            file.set_len(size)?;
+            claim.take(
+                || {
+                    file.set_len(0)?; // discard anything stale, then reserve the full size
+                    file.set_len(size)
+                },
+                || still(size),
+            )?;
             let missing = Schedule::split(size, initial, opts.min_split).remaining_ranges();
             (missing, vec![false; pieces.map_or(0, Pieces::count)])
         }
@@ -1174,6 +1278,7 @@ async fn segmented(
     let resumed_from = sh.done.load(Ordering::Relaxed);
     let publish = |sh: &Shared| {
         let b = sh.book.lock().unwrap();
+        claim.missing(b.schedule.remaining_bytes());
         let (verified, total) = b.pieces.as_ref().map_or((0, 0), |p| {
             (p.verified.iter().filter(|&&v| v).count(), p.pieces.count())
         });
@@ -1343,7 +1448,7 @@ fn control(sh: &Arc<Shared>, workers: &mut JoinSet<()>, speed: f64) {
         if !b.alive(i) {
             continue;
         }
-        b.follow_answers(i, now, remaining as f64 / speed.max(1.0), opts);
+        b.follow_answers(i, now, remaining, remaining as f64 / speed.max(1.0), opts);
         let s = &mut b.sources[i];
         let dt = now - s.rate_at;
         if dt >= 0.25 && s.streaming * 2 < s.want {
@@ -1408,7 +1513,10 @@ fn spawn_worker(
 ) {
     let s = &mut b.sources[src];
     s.workers += 1;
-    s.peak = s.peak.max(s.workers);
+    if s.workers > s.peak {
+        s.peak = s.workers;
+        s.peak_at = sh.now();
+    }
     let id = b.next_worker;
     b.next_worker += 1;
     let sh = sh.clone();
@@ -1658,7 +1766,7 @@ async fn fetch_with_retries(
         if transient && !busy {
             let mut b = sh.book.lock().unwrap();
             let surplus = if !others_deliver(sh) {
-                b.go_quiet(*src, &err, sh.now(), &sh.opts)
+                b.go_quiet(*src, &err, sh.now(), sh.last_data_at(), &sh.opts)
             } else {
                 unanswered && b.on_unanswered(*src, sh.now(), &sh.opts)
             };
@@ -2016,6 +2124,9 @@ async fn single_stream(
     // probe's size still serves as a progress estimate when there is none.
     let expected = resp.content_length();
     let total = expected.or(remote.size);
+    let claim = expected
+        .map(|size| Claim::new(folder_of(out), size.saturating_sub(on_disk(&part))))
+        .transpose()?;
     let mut file = OpenOptions::new()
         .read(true)
         .write(true)
@@ -2047,6 +2158,9 @@ async fn single_stream(
         }
         done += chunk.len() as u64;
         if last_publish.elapsed() >= Duration::from_millis(200) {
+            if let (Some(claim), Some(size)) = (&claim, expected) {
+                claim.missing(size.saturating_sub(done));
+            }
             progress.send_replace(Progress {
                 downloaded: done,
                 total,

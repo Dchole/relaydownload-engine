@@ -50,6 +50,7 @@ mod robots;
 mod schedule;
 mod servers;
 mod sources;
+mod space;
 mod state;
 #[cfg(feature = "torrent")]
 mod torrent;

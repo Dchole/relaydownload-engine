@@ -2,8 +2,8 @@ mod common;
 
 use common::{serve, test_data, ServerOptions};
 use relay_engine::{
-    build_client, download, probe, ConnectionNews, Event, Options, Outcome, Progress, ServerLimits,
-    Target,
+    build_client, download, probe, ConnectionNews, Error, Event, Options, Outcome, Progress,
+    ServerLimits, Target,
 };
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
@@ -391,9 +391,43 @@ async fn comes_back_with_fewer_connections_after_a_block() {
         ..Default::default()
     };
     let srv = serve(data.clone(), opts).await;
-    let took = tuned("block", &data, &srv.url, Duration::from_secs(1)).await;
-    assert_eq!(srv.stats.blocks.load(Ordering::SeqCst), 1);
-    assert!(took < Duration::from_secs(30), "took {took:?}");
+    let out = temp_dir("block").join("out.bin");
+    let opts = Options {
+        read_timeout: Duration::from_secs(1),
+        ..remembering(&ServerLimits::in_memory())
+    };
+    for _ in 0..2 {
+        let started = std::time::Instant::now();
+        let outcome = fetch(&srv.url, &out, &opts, CancellationToken::new()).await;
+        let took = started.elapsed();
+        assert!(matches!(outcome, Outcome::Completed(_)), "got {outcome:?}");
+        assert!(std::fs::read(&out).unwrap() == *data);
+        std::fs::remove_file(&out).unwrap();
+        assert!(took < Duration::from_secs(20), "took {took:?}");
+        // The second time, it stays under what was too many.
+        assert_eq!(srv.stats.blocks.load(Ordering::SeqCst), 1);
+    }
+}
+
+/// Where the server limits the speed of each connection, more than the usual
+/// 16 are opened.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn more_connections_where_each_one_adds_speed() {
+    let data = Arc::new(test_data(64 << 20, 35));
+    let opts = ServerOptions {
+        rate: Some(1 << 20),
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), opts).await;
+    let out = temp_dir("beyond").join("out.bin");
+    let opts = remembering(&ServerLimits::in_memory());
+    let outcome = fetch(&srv.url, &out, &opts, CancellationToken::new()).await;
+    let Outcome::Completed(summary) = outcome else {
+        panic!("got {outcome:?}");
+    };
+    assert!(std::fs::read(&out).unwrap() == *data);
+    let most = summary.sources[0].peak_connections;
+    assert!(most > 16, "{most} at most");
 }
 
 /// A server that takes 3 downloads at once, answers 429 to more, and stops
@@ -445,6 +479,49 @@ async fn a_strict_server_is_not_asked_again_and_again() {
     assert_eq!(what[0], ConnectionNews::Opening(4));
     assert_eq!(what[1], ConnectionNews::Refused(429));
     assert_eq!(what[2], ConnectionNews::TryingMore(1));
+}
+
+/// A file that can't fit is refused before anything is downloaded, and
+/// leaves nothing behind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_too_big_for_the_disk_is_refused_at_once() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/huge.bin", listener.local_addr().unwrap());
+    let size = 1u64 << 60;
+    tokio::spawn(async move {
+        while let Ok((mut c, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut request = [0; 4096];
+                let _ = c.read(&mut request).await;
+                let head = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-0/{size}\r\n\
+                     Content-Length: 1\r\nETag: \"a\"\r\nConnection: close\r\n\r\nx"
+                );
+                let _ = c.write_all(head.as_bytes()).await;
+            });
+        }
+    });
+    let dir = temp_dir("too-big");
+    let client = build_client(Duration::from_secs(5)).unwrap();
+    let target = Target::new(probe(&client, &url).await.unwrap());
+    let (tx, _rx) = watch::channel(Progress::default());
+    let got = download(
+        &client,
+        &target,
+        &dir.join("huge.bin"),
+        &options(4),
+        CancellationToken::new(),
+        tx,
+    )
+    .await;
+    let e = got.unwrap_err();
+    assert!(
+        matches!(e, Error::NoSpace { needed, .. } if needed == size),
+        "{e:?}"
+    );
+    assert!(!e.is_transient());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
 }
 
 /// Options that use and update `servers`.
