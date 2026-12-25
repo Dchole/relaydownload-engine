@@ -504,7 +504,7 @@ impl View {
 
     fn show(&mut self, p: &MediaProgress) {
         let now = Instant::now();
-        let speed = self.rate.update(now, p.downloaded);
+        let speed = self.rate.update(now, p.downloaded, p.resumed_from);
         let frac = p.fraction();
         let mut parts = Vec::new();
         match p.stage {

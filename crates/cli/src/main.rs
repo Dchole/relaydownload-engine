@@ -855,7 +855,9 @@ impl ProgressView {
     }
 
     fn show(&mut self, p: &Progress) {
-        let speed = self.rate.update(Instant::now(), p.downloaded);
+        let speed = self
+            .rate
+            .update(Instant::now(), p.downloaded, p.resumed_from);
         let total = p.total.filter(|&t| t > 0);
         let frac = total.map(|t| p.downloaded as f64 / t as f64);
         let mut parts = Vec::new();

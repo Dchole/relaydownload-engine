@@ -298,13 +298,14 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
         if !hold(&sock, || stats.is_blocked()).await {
             return;
         }
-        let full = opts
-            .max_conns
-            .is_some_and(|max| stats.sending.load(Ordering::SeqCst) >= max);
+        // Taken at once: requests that come together mustn't all find it free.
+        let most = opts.max_conns.unwrap_or(usize::MAX);
+        let sending = Sending::start(&stats.sending, most);
         let spent = opts.max_requests.is_some_and(|max| {
             request_no > 0 && stats.let_through.fetch_add(1, Ordering::SeqCst) >= max
         });
-        if full || spent {
+        if sending.is_none() || spent {
+            drop(sending);
             tokio::time::sleep(opts.refuse_after).await;
             let refused = stats.refused.fetch_add(1, Ordering::SeqCst) + 1;
             if refused == opts.block_after_refusals {
@@ -386,8 +387,6 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
                 body.to_mut()[at - start] ^= 0xff;
             }
         }
-        stats.sending.fetch_add(1, Ordering::SeqCst);
-        let _sending = Sending(&stats.sending);
         let limit = if cut {
             opts.cut_after.min(body.len())
         } else {
@@ -426,6 +425,15 @@ async fn handle(mut sock: TcpStream, data: Arc<Vec<u8>>, opts: ServerOptions, st
 
 /// Counts a response as being sent until dropped.
 struct Sending<'a>(&'a AtomicUsize);
+
+impl<'a> Sending<'a> {
+    /// None when there are `most` already.
+    fn start(sending: &'a AtomicUsize, most: usize) -> Option<Self> {
+        let one_more = |n| (n < most).then_some(n + 1);
+        let taken = sending.fetch_update(Ordering::SeqCst, Ordering::SeqCst, one_more);
+        taken.is_ok().then(|| Sending(sending))
+    }
+}
 
 impl Drop for Sending<'_> {
     fn drop(&mut self) {

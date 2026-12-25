@@ -264,18 +264,20 @@ pub struct Rate {
 impl Rate {
     const WINDOW: Duration = Duration::from_secs(5);
 
-    /// `total` is the byte count so far; returns bytes per second.
-    pub fn update(&mut self, now: Instant, total: u64) -> f64 {
+    /// `total` is the byte count so far, `before` how much of it was there
+    /// when this session started; returns bytes per second.
+    pub fn update(&mut self, now: Instant, total: u64, before: u64) -> f64 {
+        let total = total.saturating_sub(before);
         self.samples.push_back((now, total));
         while self.samples.len() > 2 && now - self.samples[0].0 > Self::WINDOW {
             self.samples.pop_front();
         }
-        let (then, before) = self.samples[0];
+        let (then, first) = self.samples[0];
         let secs = (now - then).as_secs_f64();
         if secs < 0.2 {
             return 0.0;
         }
-        total.saturating_sub(before) as f64 / secs
+        total.saturating_sub(first) as f64 / secs
     }
 }
 
@@ -587,16 +589,31 @@ mod tests {
     fn speed_follows_the_last_seconds() {
         let mut r = Rate::default();
         let t = Instant::now();
-        assert_eq!(r.update(t, 0), 0.0);
+        assert_eq!(r.update(t, 0, 0), 0.0);
         // 1 MB/s for 10 s, then 4 MB/s: after 5 s at the new speed, that's all it shows.
         for s in 1..=10 {
-            r.update(t + Duration::from_secs(s), s * 1_000_000);
+            r.update(t + Duration::from_secs(s), s * 1_000_000, 0);
         }
         let mut speed = 0.0;
         for s in 1..=6 {
-            speed = r.update(t + Duration::from_secs(10 + s), 10_000_000 + s * 4_000_000);
+            speed = r.update(
+                t + Duration::from_secs(10 + s),
+                10_000_000 + s * 4_000_000,
+                0,
+            );
         }
         assert!((speed - 4_000_000.0).abs() < 1.0, "{speed}");
+    }
+
+    #[test]
+    fn speed_leaves_out_what_was_there_before() {
+        // Resuming at 500 MB once showed hundreds of MB/s, and "1s left".
+        let mut r = Rate::default();
+        let t = Instant::now();
+        r.update(t, 0, 0); // before it knows what is there
+        let later = t + Duration::from_secs(1);
+        let speed = r.update(later, 502_000_000, 500_000_000);
+        assert!((speed - 2_000_000.0).abs() < 1.0, "{speed}");
     }
 
     #[test]
