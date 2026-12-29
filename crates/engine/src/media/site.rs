@@ -1068,6 +1068,72 @@ fn saved_part(dir: &Path, name: &str, id: &str) -> Option<PathBuf> {
         .map(|e| e.path())
 }
 
+/// The files an unfinished download to `out` has made in its folder:
+/// "{name}.part-{id}.{ext}" and yt-dlp's own beside it (".part", ".ytdl",
+/// ".part-Frag7", ".part-Frag7.part"). They're told from someone's own
+/// "Film.part-2.mp4" by the format: one of `ids`, or one that has files
+/// only yt-dlp makes.
+pub fn site_pieces(out: &Path, ids: &[String]) -> Vec<PathBuf> {
+    let (Some(dir), Some(name)) = (out.parent(), out.file_name()) else {
+        return Vec::new();
+    };
+    let start = format!("{}.part-", name.to_string_lossy());
+    let dir = if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    // What follows "{name}.part-", and the file.
+    let near: Vec<(String, PathBuf)> = entries
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            Some((name.strip_prefix(&start)?.to_owned(), e.path()))
+        })
+        .collect();
+    let mut ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    ids.extend(near.iter().filter_map(|(rest, _)| fragment_of(rest)));
+    near.iter()
+        .filter(|(rest, _)| ids.iter().any(|id| is_piece(rest, id)))
+        .map(|(_, path)| path.clone())
+        .collect()
+}
+
+/// The format in "{id}.{ext}.ytdl" or "{id}.{ext}.part-Frag7(.part)", names
+/// that only yt-dlp gives.
+fn fragment_of(rest: &str) -> Option<&str> {
+    let track = match rest.strip_suffix(".ytdl") {
+        Some(track) => track,
+        None => {
+            let whole = rest.strip_suffix(".part").unwrap_or(rest);
+            let (track, n) = whole.rsplit_once(".part-Frag")?;
+            if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            track
+        }
+    };
+    let (id, ext) = track.rsplit_once('.')?;
+    (!id.is_empty() && !ext.is_empty()).then_some(id)
+}
+
+/// Whether what follows "{name}.part-" is format `id`'s track, whole or
+/// not, or a fragment of it.
+fn is_piece(rest: &str, id: &str) -> bool {
+    if fragment_of(rest) == Some(id) {
+        return true;
+    }
+    let track = rest.strip_suffix(".part").unwrap_or(rest);
+    track
+        .strip_prefix(id)
+        .and_then(|r| r.strip_prefix('.'))
+        .is_some_and(|ext| !ext.is_empty() && ext.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
 /// Stop yt-dlp and what it started, so the files it was writing are left
 /// as they are for the next run to continue.
 async fn stop(child: &mut tokio::process::Child) {
@@ -1311,6 +1377,45 @@ mod tests {
             saved_part(&dir, name, "140-14"),
             Some(dir.join(format!("{name}.part-140-14.m4a")))
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pieces_told_from_other_files() {
+        let dir = std::env::temp_dir().join(format!("relay-pieces-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ours = [
+            "Film.part-137.mp4",
+            "Film.part-137.mp4.part",
+            "Film.part-140-1.m4a.part-Frag0",
+            "Film.part-140-1.m4a.part-Frag12.part",
+            "Film.part-140-1.m4a.ytdl",
+            // Another quality, tried before: known by its fragment.
+            "Film.part-248.webm",
+            "Film.part-248.webm.part",
+            "Film.part-248.webm.part-Frag3",
+        ];
+        let others = [
+            "Film.part-1.mp4",
+            "Film.part-137.mp4.bak",
+            "Film.part-1370.mp4.part",
+            "Film.part-2.mp4.part",
+            "Film.part-3.mp4.part-Fragment",
+            "Film.part-two.notes",
+            "Film 2.part-137.mp4",
+            "Film.mp4",
+        ];
+        for f in ours.iter().chain(&others) {
+            std::fs::write(dir.join(f), b"x").unwrap();
+        }
+        let mut found: Vec<String> = site_pieces(&dir.join("Film"), &["137".into()])
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+        assert_eq!(found, ours);
+        assert!(site_pieces(&dir.join("gone/Film"), &["137".into()]).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

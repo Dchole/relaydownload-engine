@@ -118,6 +118,10 @@ pub struct Job {
     /// A video stream's chosen quality and sound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media: Option<MediaPick>,
+    /// The formats of a site's video that were begun (yt-dlp's ids), to
+    /// know their pieces on the disk by.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) begun: Vec<String>,
     /// A picture standing for it, from [`AddRequest::image`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,

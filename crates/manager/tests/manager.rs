@@ -1116,6 +1116,15 @@ for f in formats:
     ext = "m4a" if f == "140" else "mp4"
     path = template.replace("%(format_id)s", f).replace("%(ext)s", ext).replace("%%", "%")
     size = 2000 if f == "140" else 3000
+    if os.path.exists(__file__ + ".slow"):
+        # In pieces, as from YouTube, and never done.
+        for end in [".part", ".ytdl", ".part-Frag1", ".part-Frag12.part"]:
+            open(path + end, "wb").write(b"x" * 100)
+        if f != formats[-1]:
+            open(path, "wb").write(b"x" * 100)
+            continue
+        print(f"RELAY|{f}|downloading|{size // 2}|{size}|NA", flush=True)
+        import time; time.sleep(60)
     print(f"RELAY|{f}|downloading|{size // 2}|{size}|NA", flush=True)
     with open(path, "wb") as out:
         out.write(b"\0\0\0\x18ftypisom" + bytes([ord(f[0])]) * (size - 12))
@@ -1269,6 +1278,135 @@ async fn videos_on_sites_go_through_ytdlp() {
     assert_eq!(std::fs::metadata(&path).unwrap().len(), 2000);
     let log = std::fs::read_to_string(work.join("yt-dlp.log")).unwrap();
     assert!(log.contains("ENCODING utf-8"));
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unfinished_video_is_deleted_with_all_its_pieces() {
+    use std::os::unix::fs::PermissionsExt;
+    let work = temp_dir("pieces");
+    let m = open(&work);
+    let fake = work.join("yt-dlp");
+    std::fs::write(&fake, FAKE_YTDLP).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    m.set_settings(Settings {
+        ytdlp: Some(fake.clone()),
+        ffmpeg: Some(work.join("no-ffmpeg")),
+        ..m.settings()
+    })
+    .unwrap();
+    std::fs::create_dir_all(m.tools_dir()).unwrap();
+    std::fs::write(m.tools_dir().join(relay_manager::DENO), "").unwrap();
+    let slow = work.join("yt-dlp.slow");
+    std::fs::write(&slow, "").unwrap();
+
+    let dir = work.join("downloads/Video");
+    let names = || {
+        let mut v: Vec<String> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    };
+    // The user's own files, with names much like the pieces'.
+    let own = [
+        "A Talk Part 1-2 (2).part-18.mp4.part",
+        "A Talk Part 1-2.part-2.mp4",
+        "A Talk Part 1-2.part-two.notes.part",
+        "A Talk Part 1-2.srt",
+    ];
+    std::fs::create_dir_all(&dir).unwrap();
+    for f in own {
+        std::fs::write(dir.join(f), b"mine").unwrap();
+    }
+    let video = || {
+        m.add(AddRequest {
+            sources: vec!["https://www.youtube.com/watch?v=abc".into()],
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let has_pieces = |j: &Job| j.status == Status::Downloading && j.downloaded > 0;
+    let all_gone = || async {
+        for _ in 0..100 {
+            if names() == own {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        panic!("left behind: {:?}", names());
+    };
+
+    // Paused first.
+    let id = video();
+    wait_for(&m, id, 30, has_pieces).await;
+    assert_eq!(names().len(), own.len() + 4);
+    m.pause(id);
+    wait_for(&m, id, 30, |j| j.status == Status::Paused).await;
+    m.remove(id, true);
+    all_gone().await;
+
+    // While it runs.
+    let id = video();
+    wait_for(&m, id, 30, has_pieces).await;
+    m.remove(id, true);
+    all_gone().await;
+
+    // One fetched again after its file was deleted.
+    std::fs::remove_file(&slow).unwrap();
+    let id = video();
+    let job = wait_for(&m, id, 30, completed).await;
+    std::fs::remove_file(job.path.unwrap()).unwrap();
+    std::fs::write(&slow, "").unwrap();
+    m.download_again(id);
+    wait_for(&m, id, 30, has_pieces).await;
+    m.pause(id);
+    wait_for(&m, id, 30, |j| j.status == Status::Paused).await;
+    m.remove(id, true);
+    all_gone().await;
+
+    // Only taken off the list: the pieces stay, as asked.
+    let id = video();
+    wait_for(&m, id, 30, has_pieces).await;
+    m.remove(id, false);
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(names().len(), own.len() + 4);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_that_cannot_be_deleted_yet_is_tried_again() {
+    let work = temp_dir("busy");
+    let server = serve(Arc::new(test_data(300_000, 5)), ServerOptions::default()).await;
+    let m = open(&work);
+    let dir = work.join("downloads");
+    let id = add(&m, &server.url);
+    wait_for(&m, id, 30, completed).await;
+    // A folder stands in for a file that another program holds open: it
+    // can't be deleted as a file.
+    let busy = dir.join("file.bin.dmstate");
+    std::fs::create_dir(&busy).unwrap();
+    m.remove(id, true);
+    assert!(!dir.join("file.bin").exists());
+
+    // Until it's gone, the name isn't given to another download, whose
+    // files would then be deleted.
+    let id = add(&m, &server.url);
+    let next = wait_for(&m, id, 30, completed).await;
+    assert_eq!(next.name.as_deref(), Some("file (2).bin"));
+
+    std::fs::remove_dir(&busy).unwrap();
+    std::fs::write(&busy, b"x").unwrap();
+    for _ in 0..50 {
+        if !busy.exists() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(!busy.exists());
+    assert!(next.path.unwrap().exists());
 }
 
 /// A server for `data` whose link can be made to expire (403) at will.

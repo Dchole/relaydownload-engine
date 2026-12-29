@@ -175,6 +175,9 @@ struct State {
     /// A download whose next link from the browser, whatever its name, is
     /// taken as its new link, and since when.
     awaiting_link: Option<(JobId, Instant)>,
+    /// Where removed downloads' files are still being deleted: not a place
+    /// for a new download yet.
+    deleting: Vec<PathBuf>,
 }
 
 struct Running {
@@ -359,6 +362,7 @@ impl Manager {
                     progress_dirty: false,
                     stopping: false,
                     awaiting_link: None,
+                    deleting: Vec::new(),
                 }),
                 changed: watch::channel(0).0,
             }),
@@ -1143,6 +1147,7 @@ impl Manager {
                 files: Vec::new(),
                 torrent_files: req.torrent_files,
                 torrent: None,
+                begun: Vec::new(),
                 media: (kind == Kind::Media).then(|| req.media.unwrap_or_default()),
                 image: req.image.filter(|i| usable_image(i)),
                 status: if req.paused {
@@ -1601,10 +1606,34 @@ impl Manager {
             }
         };
         if let (Some(job), true) = (doomed, delete_files) {
-            delete_files_of(&job);
+            self.delete_files_of(&job);
         }
         self.notify();
         self.schedule();
+    }
+
+    /// Delete a removed download's files. One that can't be yet (on Windows,
+    /// while a virus scanner or the program that wrote it has it open) is
+    /// tried again for a while.
+    fn delete_files_of(&self, job: &Job) {
+        if delete_files_of(job) {
+            return;
+        }
+        let Some(path) = job.path.clone() else { return };
+        self.lock().deleting.push(path.clone());
+        let (manager, job) = (self.clone(), job.clone());
+        std::thread::spawn(move || {
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(250));
+                if delete_files_of(&job) {
+                    break;
+                }
+            }
+            let mut st = manager.lock();
+            if let Some(i) = st.deleting.iter().position(|p| *p == path) {
+                st.deleting.swap_remove(i);
+            }
+        });
     }
 
     /// Remove every finished download from the list (files stay).
@@ -2039,7 +2068,7 @@ impl Manager {
             }
         };
         if let Some(job) = doomed {
-            delete_files_of(&job);
+            self.delete_files_of(&job);
         }
         self.mark_finished();
         self.notify();
@@ -2256,47 +2285,54 @@ pub struct Moved {
     pub left_behind: bool,
 }
 
-fn delete_files_of(job: &Job) {
-    match job.kind {
-        Kind::Http => {
-            if let Some(p) = &job.path {
-                for f in [
-                    p.clone(),
-                    with_suffix(p, ".part"),
-                    with_suffix(p, ".dmstate"),
-                ] {
-                    let _ = std::fs::remove_file(f);
-                }
-            }
+/// Delete a download's files, unfinished ones too; false if one of them is
+/// still there.
+fn delete_files_of(job: &Job) -> bool {
+    let delete = |f: &Path| match std::fs::remove_file(f) {
+        Ok(()) => true,
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    };
+    let mut gone = true;
+    if let Some(p) = &job.path {
+        let endings: &[&str] = match job.kind {
+            Kind::Http => &[".part", ".dmstate"],
+            Kind::Media => &[
+                ".video.part",
+                ".video2.part",
+                ".audio.part",
+                ".media.dmstate",
+            ],
+            Kind::Torrent => &[],
+        };
+        // A torrent's is a folder, which may have other files in it.
+        if job.kind != Kind::Torrent {
+            gone &= delete(p);
         }
-        Kind::Media => {
-            if let Some(p) = &job.path {
-                for f in [
-                    p.clone(),
-                    with_suffix(p, ".video.part"),
-                    with_suffix(p, ".audio.part"),
-                    with_suffix(p, ".media.dmstate"),
-                ] {
-                    let _ = std::fs::remove_file(f);
-                }
-            }
-            for f in &job.files {
-                let _ = std::fs::remove_file(f);
-            }
+        for e in endings {
+            gone &= delete(&with_suffix(p, e));
         }
-        Kind::Torrent => {
-            for f in &job.files {
-                let _ = std::fs::remove_file(f);
-                let mut dir = f.parent();
-                while let Some(d) = dir {
-                    if d == job.dir || !d.starts_with(&job.dir) || std::fs::remove_dir(d).is_err() {
-                        break;
-                    }
-                    dir = d.parent();
-                }
+        if job.kind == Kind::Media && job.status != Status::Completed {
+            for f in relay_engine::media::site_pieces(p, &job.begun) {
+                gone &= delete(&f);
             }
         }
     }
+    if job.kind == Kind::Http {
+        return gone;
+    }
+    for f in &job.files {
+        gone &= delete(f);
+        if job.kind == Kind::Torrent {
+            let mut dir = f.parent();
+            while let Some(d) = dir {
+                if d == job.dir || !d.starts_with(&job.dir) || std::fs::remove_dir(d).is_err() {
+                    break;
+                }
+                dir = d.parent();
+            }
+        }
+    }
+    gone
 }
 
 /// A web download. If its link has expired, a new one from the page it
@@ -2540,6 +2576,7 @@ async fn run_http_once(m: &Manager, id: JobId, cancel: &CancellationToken) -> En
             .iter()
             .filter(|j| j.id != id)
             .filter_map(|j| j.path.clone())
+            .chain(st.deleting.iter().cloned())
             .collect();
         let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) else {
             return Ended::Stopped;
@@ -2708,6 +2745,7 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
             .iter()
             .filter(|j| j.id != id)
             .filter_map(|j| j.path.clone())
+            .chain(st.deleting.iter().cloned())
             .collect();
         let Some(j) = st.jobs.iter_mut().find(|j| j.id == id) else {
             return Ended::Stopped;
@@ -2739,6 +2777,13 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
             .path
             .get_or_insert_with(|| unique_path(&j.dir, &stem, &taken))
             .clone();
+        if site {
+            for f in [&choice.video, &choice.audio].into_iter().flatten() {
+                if !j.begun.contains(f) {
+                    j.begun.push(f.clone());
+                }
+            }
+        }
         j.total = (!info.live).then(|| info.estimate(&choice)).flatten();
         j.live.notes = describe(&info, &choice);
         j.live.detail.clear();
@@ -2817,6 +2862,10 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
     match result {
         Ok(Ok(MediaOutcome::Completed(s))) => {
             m.edit(id, |j| {
+                // Pieces of a quality it was begun in and then not finished.
+                for f in relay_engine::media::site_pieces(&out, &std::mem::take(&mut j.begun)) {
+                    let _ = std::fs::remove_file(f);
+                }
                 j.name = s.path.file_name().map(|n| n.to_string_lossy().into_owned());
                 j.path = Some(s.path.clone());
                 j.files = s.other_files.clone();

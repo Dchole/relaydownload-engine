@@ -21,7 +21,7 @@ pub use output::find_ffmpeg;
 pub use output::Joined;
 pub use site::{
     download_site, find_deno, find_ytdlp, get_deno, get_ytdlp, is_current_ytdlp, site_info,
-    update_ytdlp, ytdlp_version, SiteOptions, DENO, YTDLP,
+    site_pieces, update_ytdlp, ytdlp_version, SiteOptions, DENO, YTDLP,
 };
 
 use crate::error::{Error, Result};
