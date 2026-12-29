@@ -132,7 +132,7 @@ exceptions: they read the disk, which can take a few seconds.
 
 `Settings` has the number of downloads at once, the speed limit, the hours downloads may run, the
 proxy, logins and torrent settings. By default files are sorted into folders by type, such as
-`Archives`: `sort_by_type` turns that off.
+`Compressed`: `sort_by_type` turns that off.
 
 ## Features
 

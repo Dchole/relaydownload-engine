@@ -1,5 +1,5 @@
 //! Sorting downloads into folders by type: Video, Music, Documents,
-//! Archives and Programs inside the download folder (each can be moved
+//! Compressed and Programs inside the download folder (each can be moved
 //! elsewhere in the settings); anything else stays in the download folder.
 
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,7 @@ impl Category {
             Category::Video => "Video",
             Category::Music => "Music",
             Category::Documents => "Documents",
-            Category::Archives => "Archives",
+            Category::Archives => "Compressed",
             Category::Programs => "Programs",
             Category::Other => "Other",
         }
