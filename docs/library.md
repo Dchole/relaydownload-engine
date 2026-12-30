@@ -71,6 +71,7 @@ asks for a login, use `with_credentials` on the link.
 | read a video stream's qualities | `media_info` |
 | read a video on a site's page, with yt-dlp | `media::site_info` |
 | download a video | `download_media` |
+| read a file while it downloads | `Early`, in `Options::early` |
 | find the files on a web page | `inspect` |
 | find the files on a whole site | `grab` |
 
@@ -123,6 +124,7 @@ exceptions: they read the disk, which can take a few seconds.
 | change the settings | `settings`, `set_settings` |
 | use named queues | `add_queue`, `move_to_queue`, `start_queue`, `stop_queue` |
 | give an expired download a new link | `use_new_link` |
+| play a video or sound that is still downloading | `play` |
 | find a finished file that was moved or renamed | `find_file`, `file_is_at` |
 | move finished files | `move_file` |
 | find the files on a page or a site | `inspect`, `grab` |

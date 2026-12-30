@@ -23,6 +23,21 @@ const STUCK_SECS: f64 = 2.0;
 /// An answer that takes this many times as long as the server's usual one
 /// isn't just slow.
 const LATE: f64 = 2.0;
+/// When data is waited for: a connection that gets there within this many
+/// seconds is left to it…
+const SOON_SECS: f64 = 0.7;
+/// …one that is there has this many seconds of work to itself before the
+/// next takes over, which gets this much more, and so on…
+const STEP_SECS: f64 = 0.6;
+/// …up to this many…
+const AHEAD_SECS: f64 = 3.0;
+/// …but at least and at most this much.
+const MIN_AHEAD: u64 = 192 * 1024;
+const MAX_AHEAD: u64 = 16 * 1024 * 1024;
+/// Finished connections stay near for this long after data was waited for.
+const WATCHED_SECS: f64 = 3.0;
+/// No help is needed further ahead than this.
+const FAR_AHEAD: u64 = 128 * 1024 * 1024;
 /// The longest an answer can count as usual, in seconds.
 const SLOWEST_ANSWER: f64 = 10.0;
 
@@ -93,6 +108,10 @@ pub struct Schedule {
     /// How long each source takes to answer a request, in seconds, smoothed
     /// (0: not known yet).
     answers: Vec<f64>,
+    /// Where the free segment starts that goes to the next connection.
+    first: Option<u64>,
+    /// Data was waited for from here on, and when.
+    watched: Option<(u64, f64)>,
 }
 
 impl Schedule {
@@ -116,6 +135,8 @@ impl Schedule {
             segments,
             min_split,
             answers: Vec::new(),
+            first: None,
+            watched: None,
         }
     }
 
@@ -138,6 +159,8 @@ impl Schedule {
             segments,
             min_split,
             answers: Vec::new(),
+            first: None,
+            watched: None,
         }
     }
 
@@ -165,7 +188,21 @@ impl Schedule {
         split: Option<f64>,
         now: f64,
     ) -> Option<usize> {
-        let free = self.free(Some(source)).or_else(|| self.free(None));
+        if self
+            .first
+            .is_none_or(|p| self.next_free(p, source).is_none())
+        {
+            // Stay where someone watches, instead of going back far away.
+            let watched = self.watched.filter(|w| now - w.1 < WATCHED_SECS);
+            self.first = watched.and_then(|w| self.make_room(w.0));
+        }
+        let first = self.first.and_then(|pos| self.next_free(pos, source));
+        if first.is_some() {
+            self.first = None;
+        }
+        let free = first
+            .or_else(|| self.free(Some(source)))
+            .or_else(|| self.free(None));
         if let Some(i) = free {
             let s = &mut self.segments[i];
             s.owner = Some(worker);
@@ -267,6 +304,94 @@ impl Schedule {
         end
     }
 
+    /// How many bytes from `pos` on aren't missing, up to `size`.
+    pub fn ready(&self, pos: u64, size: u64) -> u64 {
+        let missing = self.segments.iter().filter(|s| s.remaining() > 0);
+        let next = missing.filter(|s| s.end > pos).map(|s| s.pos).min();
+        next.unwrap_or(size).max(pos) - pos
+    }
+
+    /// Someone waits for the data at `pos` and what follows (a video is
+    /// played while it downloads): have it fetched next, by the connection
+    /// that works furthest from there. One that already fetches it gets help
+    /// just ahead instead. Asked again while that isn't enough, this brings
+    /// one connection after another to where the data is needed.
+    pub fn fetch_first(&mut self, pos: u64, now: f64) {
+        self.watched = Some((pos, now));
+        let at = |s: &Segment| s.pos <= pos && pos < s.end && s.remaining() > 0;
+        if self.segments.iter().any(|s| {
+            let asked = !s.accepted && now - s.pace.moved < STUCK_SECS;
+            s.owner.is_some() && s.pos == pos && at(s) && asked
+        }) {
+            return; // on its way
+        }
+        let Some(start) = self.make_room(pos) else {
+            return;
+        };
+        self.first = Some(start);
+        // The one to do it: whoever works furthest from there. What is
+        // before it was skipped, so that is needed last of all.
+        let far = |s: &Segment| match s.pos.checked_sub(pos) {
+            Some(d) => d,
+            None => u64::MAX - s.pos,
+        };
+        let busy = self.segments.iter_mut();
+        let busy = busy.filter(|s| s.owner.is_some() && s.remaining() > 0 && !at(s));
+        let Some(s) = busy.max_by_key(|s| far(s)) else {
+            return;
+        };
+        if far(s) <= start - pos {
+            return; // all of them are where the data is needed
+        }
+        let (pos, end, avoid) = (s.pos, s.end, s.avoid.clone());
+        s.end = pos; // its connection stops here, and asks for new work
+        self.add(pos, end, avoid);
+    }
+
+    /// The next piece to fetch for someone who waits at `pos`: where a free
+    /// segment starts, made by cutting one where needed. Goes along what's
+    /// missing from there on, to where nobody is working yet.
+    fn make_room(&mut self, pos: u64) -> Option<u64> {
+        let mut from = pos;
+        let mut secs: f64 = 0.0;
+        while from <= pos + FAR_AHEAD {
+            let missing = self.segments.iter().enumerate();
+            let missing = missing.filter(|(_, s)| s.remaining() > 0 && s.end > from);
+            let (i, s) = missing.min_by_key(|(_, s)| s.pos)?;
+            from = from.max(s.pos);
+            if s.owner.is_none() {
+                if s.pos < from {
+                    self.cut(i, from);
+                }
+                return Some(from);
+            }
+            let rate = s.pace.rate.unwrap_or(0.0);
+            if from - s.pos > (rate * SOON_SECS) as u64 {
+                self.cut(i, from);
+                return Some(from);
+            }
+            // This one's own piece ends where the next connection starts. The
+            // first are short, so there is soon something to go on with.
+            secs = (secs + STEP_SECS).min(AHEAD_SECS);
+            let piece = |secs: f64| ((rate * secs) as u64).clamp(MIN_AHEAD, MAX_AHEAD);
+            if s.end > from + piece(AHEAD_SECS) + MIN_AHEAD {
+                let own = from + piece(secs);
+                self.cut(i, own);
+                return Some(own);
+            }
+            from = s.end;
+        }
+        None
+    }
+
+    /// Make the part of segment `i` from `pos` on one of its own, free.
+    fn cut(&mut self, i: usize, pos: u64) {
+        let s = &mut self.segments[i];
+        let (end, avoid) = (s.end, s.avoid.clone());
+        s.end = pos;
+        self.add(pos, end, avoid);
+    }
+
     /// The server agreed to send segment `id` to the connection that has it.
     pub fn accept(&mut self, id: usize) {
         self.segments[id].accepted = true;
@@ -288,6 +413,11 @@ impl Schedule {
     /// another connection whose request has no answer yet and may be refused.
     /// Returns whether it can.
     pub fn run_on(&mut self, id: usize, source: usize, reach: u64) -> bool {
+        // Unless data is waited for elsewhere: this connection is to get it.
+        let first = self.first.filter(|&pos| pos != self.segments[id].end);
+        if first.is_some_and(|pos| self.next_free(pos, source).is_some()) {
+            return false;
+        }
         // What was taken from a connection that is too slow stays taken.
         let unanswered = |s: &Segment| !s.accepted && s.pace.handed_over == 0;
         let next = self.next(self.segments[id].end, source, |s| {
@@ -793,5 +923,110 @@ mod tests {
         assert!(!s.run_on(a, 0, 200));
         assert!(s.run_on(a, 1, 200));
         assert_eq!(s.get(a).avoid, [0]);
+    }
+
+    #[test]
+    fn says_how_much_is_ready() {
+        let mut s = Schedule::from_ranges([(100, 200), (300, 400)], 1);
+        assert_eq!(s.ready(0, 1000), 100);
+        assert_eq!(s.ready(100, 1000), 0);
+        assert_eq!(s.ready(150, 1000), 0);
+        assert_eq!(s.ready(250, 1000), 50);
+        assert_eq!(s.ready(400, 1000), 600);
+        s.claim(0, 0);
+        s.get_mut(0).pos = 150;
+        assert_eq!(s.ready(120, 1000), 30);
+    }
+
+    const MB: u64 = 1024 * 1024;
+
+    /// Every byte of 0..size that isn't done is in exactly one segment.
+    fn assert_no_overlap(s: &Schedule) {
+        let mut ranges = s.remaining_ranges();
+        ranges.sort();
+        for w in ranges.windows(2) {
+            assert!(w[0].1 <= w[1].0, "overlap: {w:?}");
+        }
+    }
+
+    #[test]
+    fn data_waited_for_is_fetched_next_by_the_furthest_connection() {
+        let mut s = Schedule::split(400 * MB, 4, MB);
+        for w in 0..4 {
+            s.claim(w, 0);
+        }
+        // The end of the file, where a video may keep its index.
+        let tail = 400 * MB - 1000;
+        s.fetch_first(tail, 10.0);
+        // The first one is furthest from there: it asks for work again.
+        let idle = s.segments[0].owner.unwrap();
+        assert_eq!(s.segments[0].remaining(), 0);
+        assert!(!s.run_on(0, 0, 400 * MB), "back to what it left");
+        s.release(0);
+        let got = s.claim_by(idle, 0, |_| 0.0, None, 10.0).unwrap();
+        assert_eq!((s.get(got).pos, s.get(got).end), (tail, 400 * MB));
+        assert_exact_cover(&s, 400 * MB);
+    }
+
+    #[test]
+    fn more_connections_help_while_the_data_is_waited_for() {
+        let mut s = Schedule::split(400 * MB, 4, MB);
+        for w in 0..4 {
+            s.claim(w, 0);
+        }
+        for t in 1..4 {
+            // The first has answered; so have those that came to help.
+            for g in s.segments.iter_mut().filter(|g| g.owner.is_some()) {
+                g.accepted = true;
+            }
+            s.fetch_first(0, f64::from(t));
+            let i = s
+                .segments
+                .iter()
+                .position(|g| g.owner.is_some() && g.remaining() == 0)
+                .expect("one stops");
+            let w = s.segments[i].owner.unwrap();
+            s.release(i);
+            s.claim_by(w, 0, |_| 0.0, None, f64::from(t)).unwrap();
+            assert_exact_cover(&s, 400 * MB);
+        }
+        let near = |g: &&Segment| g.owner.is_some() && g.pos <= 2 * MB;
+        assert_eq!(s.segments.iter().filter(near).count(), 4);
+        // All are there now: nobody is sent away.
+        for g in s.segments.iter_mut() {
+            g.accepted = true;
+        }
+        s.fetch_first(0, 9.0);
+        let stopped = |g: &&Segment| g.owner.is_some() && g.remaining() == 0;
+        assert_eq!(s.segments.iter().filter(stopped).count(), 0);
+        assert_no_overlap(&s);
+    }
+
+    #[test]
+    fn the_only_connection_goes_where_the_data_is_waited_for() {
+        let mut s = Schedule::split(100 * MB, 1, MB);
+        s.claim(0, 0);
+        s.get_mut(0).pos = MB;
+        s.fetch_first(50 * MB, 5.0);
+        assert_eq!(s.get(0).remaining(), 0);
+        s.release(0);
+        let got = s.claim_by(0, 0, |_| 0.0, None, 5.0).unwrap();
+        assert_eq!(s.get(got).pos, 50 * MB);
+        // What it left is still to be fetched.
+        assert_eq!(s.remaining_bytes(), 99 * MB);
+        assert_no_overlap(&s);
+    }
+
+    #[test]
+    fn a_connection_about_to_get_there_is_left_alone() {
+        let mut s = Schedule::split(100 * MB, 1, MB);
+        s.claim(0, 0);
+        s.segments[0].accepted = true;
+        s.segments[0].pace.rate = Some(10.0 * MB as f64);
+        s.fetch_first(2 * MB, 5.0);
+        // Not taken off its work, though someone may get what's further on.
+        assert_eq!(s.get(0).pos, 0);
+        assert!(s.get(0).end > 2 * MB);
+        assert_exact_cover(&s, 100 * MB);
     }
 }

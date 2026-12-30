@@ -476,3 +476,37 @@ async fn waits_for_a_seed_that_keeps_it_queued() {
     assert_eq!(sent.len(), 16);
     assert!(sent.values().all(|&n| n == 1), "asked again: {sent:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_torrents_file_can_be_read_while_it_downloads() {
+    let work = temp_dir("early");
+    let data = test_data(12 << 20, 81);
+    let src = work.join("source").join("film.mkv");
+    std::fs::create_dir_all(src.parent().unwrap()).unwrap();
+    std::fs::write(&src, &data).unwrap();
+    let seeder = seed(&src, &work).await;
+    let early = relay_engine::Early::new();
+    let opts = TorrentOptions {
+        early: Some(early.clone()),
+        download_limit: Some(3 << 20), // 4 s
+        ..leecher(work.join("out"), &seeder)
+    };
+    let torrent = seeder.torrent_file.to_str().unwrap().to_owned();
+    let all = tokio::spawn(async move { fetch(&torrent, &opts).await });
+    let mut r = loop {
+        if let Some(Ok(r)) = early.read_from(0, 9 << 20).await {
+            break r;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    let from = std::time::Instant::now();
+    let mut got = Vec::new();
+    while got.len() < 1 << 20 {
+        got.extend(r.next(1 << 18).await.unwrap());
+    }
+    assert_eq!(got, data[9 << 20..][..got.len()]);
+    let took = from.elapsed();
+    assert!(took < Duration::from_secs(2), "it took {took:?}");
+    assert!(!all.is_finished(), "it had finished already");
+    all.await.unwrap();
+}

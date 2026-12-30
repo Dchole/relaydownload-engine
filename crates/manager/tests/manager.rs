@@ -1634,3 +1634,152 @@ async fn downloads_from_a_strict_server_share_its_connections() {
     }
     assert_eq!(srv.stats.refused.load(Ordering::SeqCst), 0);
 }
+
+/// Ask for `path` of a playback server the way a player does: its answer's
+/// head, and the body up to `max` bytes.
+async fn ask(url: &str, method: &str, more: &str, max: usize) -> (String, Vec<u8>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let rest = url.strip_prefix("http://").unwrap();
+    let (host, path) = rest.split_once('/').unwrap();
+    let mut sock = tokio::net::TcpStream::connect(host).await.unwrap();
+    let host = if more.contains("Host:") {
+        String::new()
+    } else {
+        format!("Host: {host}\r\n")
+    };
+    let request = format!("{method} /{path} HTTP/1.1\r\n{host}{more}\r\n");
+    sock.write_all(request.as_bytes()).await.unwrap();
+    let mut got = Vec::new();
+    let mut buf = vec![0; 1 << 16];
+    let head_end = loop {
+        let n = sock.read(&mut buf).await.unwrap();
+        assert!(n > 0, "no answer: {:?}", String::from_utf8_lossy(&got));
+        got.extend_from_slice(&buf[..n]);
+        if let Some(i) = got.windows(4).position(|w| w == b"\r\n\r\n") {
+            break i + 4;
+        }
+    };
+    let head = String::from_utf8(got[..head_end].to_vec()).unwrap();
+    let mut body = got.split_off(head_end);
+    while body.len() < max {
+        let n = sock.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&buf[..n]);
+    }
+    body.truncate(max);
+    (head, body)
+}
+
+fn film_server_options(rate: u64) -> ServerOptions {
+    ServerOptions {
+        rate: Some(rate),
+        filename: Some("A film.mp4".into()),
+        ..Default::default()
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn plays_a_video_while_it_downloads() {
+    let work = temp_dir("play");
+    let mut data = test_data(16 << 20, 91);
+    data[4..12].copy_from_slice(b"ftypisom");
+    let data = Arc::new(data);
+    let server = serve(data.clone(), film_server_options(1 << 20)).await;
+    let m = open(&work);
+    m.set_settings(Settings {
+        connections: Some(4),
+        ..m.settings()
+    })
+    .unwrap();
+    let id = add(&m, &server.url);
+    wait_for(&m, id, 10, Job::can_play).await;
+    let p = m.play(id).await.unwrap().unwrap();
+    assert_eq!(p.name, "A film.mp4");
+    assert!(p.url.ends_with("/A%20film.mp4"), "{}", p.url);
+    assert_eq!(m.play(id).await.unwrap().unwrap(), p, "the same again");
+
+    let (head, body) = ask(&p.url, "HEAD", "", 1).await;
+    assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+    assert!(head.contains("Content-Length: 16777216\r\n"), "{head}");
+    assert!(head.contains("Content-Type: video/mp4\r\n"), "{head}");
+    assert!(body.is_empty());
+    // The end, then the middle, soon; the download takes 4 s in all.
+    let size = data.len();
+    let since = Instant::now();
+    let (head, body) = ask(&p.url, "GET", "Range: bytes=-1000\r\n", usize::MAX).await;
+    assert!(head.starts_with("HTTP/1.1 206"), "{head}");
+    assert!(
+        head.contains("Content-Range: bytes 16776216-16777215/16777216\r\n"),
+        "{head}"
+    );
+    assert_eq!(body, data[size - 1000..]);
+    let (_, body) = ask(&p.url, "GET", "Range: bytes=7000000-\r\n", 300_000).await;
+    assert_eq!(body, data[7_000_000..7_300_000]);
+    assert!(since.elapsed() < Duration::from_secs(2));
+    assert_eq!(m.job(id).unwrap().status, Status::Downloading);
+
+    // Others get nothing: a web page with its own name, or one that guesses.
+    let (head, _) = ask(&p.url, "GET", "Host: evil.example\r\n", 1).await;
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    let (origin, _) = p.page.trim_end_matches('/').rsplit_once('/').unwrap();
+    let (head, _) = ask(&format!("{origin}/0/A%20film.mp4"), "GET", "", 1).await;
+    assert!(head.starts_with("HTTP/1.1 404"), "{head}");
+    let (head, _) = ask(&p.url, "POST", "", 1).await;
+    assert!(head.starts_with("HTTP/1.1 405"), "{head}");
+    let (head, _) = ask(&p.url, "GET", "Range: bytes=16777216-\r\n", 1).await;
+    assert!(head.starts_with("HTTP/1.1 416"), "{head}");
+    let (head, body) = ask(&p.page, "GET", "", usize::MAX).await;
+    assert!(head.contains("text/html"), "{head}");
+    assert!(String::from_utf8(body).unwrap().contains("<video"));
+
+    // Someone who watches all of it gets all of it, also when it's paused
+    // meanwhile, and past the moment it's complete.
+    let url = p.url.clone();
+    let all = tokio::spawn(async move { ask(&url, "GET", "", usize::MAX).await });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    m.pause(id);
+    wait_for(&m, id, 5, |j| j.status == Status::Paused).await;
+    assert!(!m.job(id).unwrap().can_play());
+    m.resume(id);
+    wait_for(&m, id, 20, completed).await;
+    assert_eq!(all.await.unwrap().1, *data);
+    assert_eq!(
+        std::fs::read(m.job(id).unwrap().path.unwrap()).unwrap(),
+        *data
+    );
+    let (_, body) = ask(&p.url, "GET", "Range: bytes=5-9\r\n", 9).await;
+    assert_eq!(body, data[5..10]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_player_is_let_go_when_the_download_is_deleted() {
+    let work = temp_dir("play-deleted");
+    let data = Arc::new(test_data(8 << 20, 92));
+    let server = serve(data.clone(), film_server_options(200_000)).await;
+    let m = open(&work);
+    let id = add(&m, &server.url);
+    wait_for(&m, id, 10, Job::can_play).await;
+    let p = m.play(id).await.unwrap().unwrap();
+    let url = p.url.clone();
+    let all = tokio::spawn(async move { ask(&url, "GET", "", usize::MAX).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    m.remove(id, true);
+    let left = tokio::time::timeout(Duration::from_secs(5), all).await;
+    assert!(left.unwrap().unwrap().1.len() < data.len());
+    let (head, _) = ask(&p.url, "GET", "", 1).await;
+    assert!(head.starts_with("HTTP/1.1 410"), "{head}");
+    assert!(m.play(id).await.unwrap().is_none());
+    // Nothing of it stays behind.
+    let folder = work.join("downloads").join("Video");
+    let mut left = Vec::new();
+    for _ in 0..100 {
+        left = std::fs::read_dir(&folder).map_or(vec![], |d| d.flatten().collect());
+        if left.is_empty() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("left behind: {left:?}");
+}

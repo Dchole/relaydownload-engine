@@ -37,6 +37,7 @@ mod auth;
 mod browser;
 mod detect;
 mod download;
+mod early;
 mod error;
 mod fileio;
 pub mod grab;
@@ -63,6 +64,7 @@ pub use detect::is_torrent;
 pub use download::{
     download, ConnectionNews, Event, Options, Outcome, Progress, SourceStatus, Summary,
 };
+pub use early::{Early, EarlyFile, EarlyReader};
 pub use error::{io_in_words, Error, Result};
 pub use grab::{grab, Grabbed, GrabbedFile};
 pub use limit::SpeedLimit;

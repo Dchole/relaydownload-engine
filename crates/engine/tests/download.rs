@@ -2,7 +2,7 @@ mod common;
 
 use common::{serve, test_data, ServerOptions};
 use relay_engine::{
-    build_client, download, probe, ConnectionNews, Error, Event, Options, Outcome, Progress,
+    build_client, download, probe, ConnectionNews, Early, Error, Event, Options, Outcome, Progress,
     ServerLimits, Target,
 };
 use std::path::PathBuf;
@@ -734,4 +734,137 @@ async fn a_block_after_a_refusal_is_remembered() {
     });
     assert!(matches!(outcome, Outcome::Paused { .. }), "got {outcome:?}");
     assert_eq!(servers.get(&srv.url), Some(3));
+}
+
+/// Wait until the download shows its file, and read from `pos`.
+async fn read_early(early: &Early, pos: u64) -> relay_engine::EarlyReader {
+    for _ in 0..200 {
+        if let Some(Ok(r)) = early.read_from(0, pos).await {
+            return r;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("nothing to read");
+}
+
+async fn read_some(early: &Early, pos: u64, len: usize) -> Vec<u8> {
+    let mut r = read_early(early, pos).await;
+    let mut got = Vec::new();
+    while got.len() < len {
+        let more = r.next(len - got.len()).await.unwrap();
+        assert!(!more.is_empty(), "ended early");
+        got.extend(more);
+    }
+    got
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_can_be_read_while_it_downloads() {
+    // 24 MB at 1 MB/s for each of 4 connections: 6 s in all, and each
+    // connection's part takes that long from its beginning.
+    let data = Arc::new(test_data(24 << 20, 71));
+    let limits = ServerOptions {
+        rate: Some(1 << 20),
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), limits).await;
+    let dir = temp_dir("early");
+    let out = dir.join("film.mp4");
+    let early = Early::new();
+    let opts = Options {
+        early: Some(early.clone()),
+        ..options(4)
+    };
+    let (url, to) = (srv.url.clone(), out.clone());
+    let started = std::time::Instant::now();
+    let all = tokio::spawn(async move { fetch(&url, &to, &opts, CancellationToken::new()).await });
+
+    // A player looks at the end first, then plays from the beginning: 5 MB
+    // come sooner than one connection would bring them.
+    let size = data.len();
+    let tail = read_some(&early, size as u64 - 50_000, 50_000).await;
+    assert_eq!(tail, data[size - 50_000..]);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(2), "the end took {took:?}");
+    let from = std::time::Instant::now();
+    assert_eq!(read_some(&early, 0, 5 << 20).await, data[..5 << 20]);
+    let took = from.elapsed();
+    assert!(took < Duration::from_secs(4), "the beginning took {took:?}");
+    // Then skips ahead, and stays until the download is done.
+    let skip = 17 << 20;
+    let rest = read_some(&early, skip as u64, size - skip).await;
+    assert_eq!(rest, data[skip..]);
+
+    let Outcome::Completed(s) = all.await.unwrap() else {
+        panic!("not completed")
+    };
+    assert!(s.segmented);
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(9), "all of it took {took:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), *data);
+    // Nothing was fetched twice but what was on its way.
+    let sent = srv.stats.sent.load(Ordering::SeqCst);
+    assert!(sent < size + (6 << 20), "{sent} bytes sent");
+    // It can still be read.
+    assert_eq!(read_some(&early, 1000, 1000).await, data[1000..2000]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn one_connection_can_be_read_from_too() {
+    // With and without ranges.
+    for no_ranges in [false, true] {
+        let data = Arc::new(test_data(4 << 20, 72));
+        let limits = ServerOptions {
+            rate: Some(4 << 20),
+            no_ranges,
+            ..Default::default()
+        };
+        let srv = serve(data.clone(), limits).await;
+        let dir = temp_dir(&format!("early-one-{no_ranges}"));
+        let out = dir.join("film.mp4");
+        let early = Early::new();
+        let opts = Options {
+            early: Some(early.clone()),
+            ..options(1)
+        };
+        let (url, to) = (srv.url.clone(), out.clone());
+        let all =
+            tokio::spawn(async move { fetch(&url, &to, &opts, CancellationToken::new()).await });
+        let end = data.len() - 1000;
+        assert_eq!(read_some(&early, end as u64, 1000).await, data[end..]);
+        assert_eq!(read_some(&early, 0, data.len()).await, *data);
+        assert!(matches!(all.await.unwrap(), Outcome::Completed(_)));
+        assert_eq!(std::fs::read(&out).unwrap(), *data);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_paused_download_says_so_to_who_reads_it() {
+    let data = Arc::new(test_data(8 << 20, 73));
+    let limits = ServerOptions {
+        rate: Some(1 << 20),
+        ..Default::default()
+    };
+    let srv = serve(data.clone(), limits).await;
+    let out = temp_dir("early-pause").join("film.mp4");
+    let early = Early::new();
+    let opts = Options {
+        early: Some(early.clone()),
+        ..options(2)
+    };
+    let cancel = CancellationToken::new();
+    let (url, stop) = (srv.url.clone(), cancel.clone());
+    let all = tokio::spawn(async move { fetch(&url, &out, &opts, stop).await });
+    let mut r = read_early(&early, 7 << 20).await;
+    r.next(1000).await.unwrap();
+    cancel.cancel();
+    assert!(matches!(all.await.unwrap(), Outcome::Paused { .. }));
+    let e = loop {
+        match r.next(1 << 20).await {
+            Ok(more) => assert!(!more.is_empty()),
+            Err(e) => break e,
+        }
+    };
+    assert_eq!(e.kind(), std::io::ErrorKind::Interrupted);
+    assert!(early.file().is_none());
 }

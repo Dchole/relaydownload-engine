@@ -39,6 +39,8 @@ pub struct MediaOptions {
     pub proxy: Option<String>,
     /// Deno, for YouTube's videos ([`SiteOptions::deno`](super::SiteOptions)).
     pub deno: Option<PathBuf>,
+    /// Lets the video (or the sound alone) be read while it's downloaded.
+    pub early: Option<Arc<crate::Early>>,
 }
 
 impl Default for MediaOptions {
@@ -53,6 +55,7 @@ impl Default for MediaOptions {
             deno: None,
             browser: None,
             proxy: None,
+            early: None,
         }
     }
 }
@@ -332,8 +335,14 @@ pub async fn download_media(
             },
         );
         let done = state.tracks[i].clone();
+        // To watch meanwhile: the picture, which has the sound in it if that
+        // has no track of its own.
+        let early = opts.early.clone().filter(|_| i == 0);
+        if let Some(early) = &early {
+            early.set_silent(t.role == Role::Video && tracks.iter().any(|t| t.role == Role::Audio));
+        }
         async move {
-            let container = run_track(&sh, i, t, &path, done).await?;
+            let container = run_track(&sh, i, t, &path, done, early).await?;
             Ok::<_, Error>(Part {
                 role: t.role,
                 path,
@@ -382,9 +391,10 @@ async fn run_track(
     track: &TrackPlan,
     path: &Path,
     done: TrackState,
+    early: Option<Arc<crate::Early>>,
 ) -> Result<Container> {
     match &track.source {
-        Source::Whole(url) => run_whole(sh, index, url, path, track).await,
+        Source::Whole(url) => run_whole(sh, index, url, path, track, early).await,
         Source::Segments { init, segs, live } => {
             let file = tokio::fs::OpenOptions::new()
                 .create(true)
@@ -394,6 +404,7 @@ async fn run_track(
                 .await?;
             // Back to the end of the last whole segment.
             file.set_len(done.bytes).await?;
+            let shown = early.map(|e| e.show_growing(path.to_owned(), None));
             let mut file = tokio::io::BufWriter::new(file);
             tokio::io::AsyncSeekExt::seek(&mut file, std::io::SeekFrom::Start(done.bytes)).await?;
             let mut written = done.written;
@@ -438,6 +449,9 @@ async fn run_track(
                 }
             }
             file.flush().await?;
+            if let Some(shown) = shown.filter(|_| !sh.cancel.is_cancelled()) {
+                shown.complete(path);
+            }
             Ok(output::sniff(&head, track.mime.as_deref()))
         }
     }
@@ -667,12 +681,14 @@ async fn run_whole(
     url: &str,
     path: &Path,
     track: &TrackPlan,
+    early: Option<Arc<crate::Early>>,
 ) -> Result<Container> {
     let remote = probe(&sh.client, url).await?;
     let target = Target::new(remote);
     let opts = Options {
         read_timeout: sh.opts.read_timeout,
         limit: sh.opts.limit.clone(),
+        early,
         ..Options::default()
     };
     let (tx, mut rx) = watch::channel(Progress::default());

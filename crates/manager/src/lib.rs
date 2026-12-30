@@ -18,6 +18,7 @@ mod batch;
 mod job;
 mod meter;
 mod moving;
+mod playback;
 mod schedule;
 mod settings;
 mod sort;
@@ -29,6 +30,7 @@ pub use batch::{expand_batch, MAX_BATCH};
 pub use job::{
     AddRequest, Job, JobId, Kind, Live, MediaPick, Peer, Status, TorrentEntry, TorrentMeta,
 };
+pub use playback::Playback;
 /// A site grab's rules, progress and scope.
 pub use relay_engine::grab::{Progress as GrabProgress, Rules as GrabRules, Scope as GrabScope};
 pub use relay_engine::media::{find_ffmpeg, AudioTrack, StreamKind, Variant, DENO};
@@ -59,8 +61,8 @@ use meter::Meter;
 use percent_encoding::percent_decode_str;
 use relay_engine::reqwest::Client;
 use relay_engine::{
-    download, plan, with_login, Checksum, ClientOptions, Options, Outcome, Progress, Request,
-    ServerLimits, SpeedLimit,
+    download, plan, with_login, Checksum, ClientOptions, Early, Options, Outcome, Progress,
+    Request, ServerLimits, SpeedLimit,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -108,6 +110,8 @@ struct Inner {
     site_reads: Mutex<HashMap<String, SiteRead>>,
     /// At most this many pages read at once (each is a yt-dlp).
     site_readers: tokio::sync::Semaphore,
+    /// Plays files that are still being downloaded ([`Manager::play`]).
+    player: tokio::sync::OnceCell<playback::Server>,
 }
 
 /// When a page was read, and what yt-dlp made of it (once it has).
@@ -186,6 +190,8 @@ struct Running {
     after: After,
     /// A running torrent takes changes to its chosen files here.
     file_choice: Option<watch::Sender<Option<Vec<usize>>>>,
+    /// Its file, to play before it's complete.
+    early: Arc<Early>,
 }
 
 /// What to do once a running download has stopped.
@@ -347,6 +353,7 @@ impl Manager {
                 auto_helpers: std::sync::atomic::AtomicBool::new(false),
                 site_reads: Mutex::new(HashMap::new()),
                 site_readers: tokio::sync::Semaphore::new(2),
+                player: Default::default(),
                 state: Mutex::new(State {
                     jobs,
                     next_id,
@@ -1968,6 +1975,7 @@ impl Manager {
                     task: Some(task),
                     after: After::Pause,
                     file_choice: None,
+                    early: Early::new(),
                 },
             );
             st.dirty = true;
@@ -2631,6 +2639,7 @@ async fn run_http_once(m: &Manager, id: JobId, cancel: &CancellationToken) -> En
         read_timeout: timeout,
         limit: Some(m.limit_for(job.queue)),
         servers: Some(m.inner.servers.clone()),
+        early: m.early(id),
         ..Options::default()
     };
     let (tx, rx) = watch::channel(Progress::default());
@@ -2813,6 +2822,7 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
         browser: site_opts.as_ref().and_then(|o| o.browser.clone()),
         proxy: site_opts.as_ref().and_then(|o| o.proxy.clone()),
         deno: site_opts.as_ref().and_then(|o| o.deno.clone()),
+        early: m.early(id),
         ..MediaOptions::default()
     };
     let (tx, rx) = watch::channel(MediaProgress::default());
@@ -3097,6 +3107,7 @@ async fn run_torrent(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ende
     let mut opts = torrent_options(&settings);
     opts.out_dir = job.dir.clone();
     opts.only_files = job.torrent_files.clone();
+    opts.early = m.early(id);
     // Sorting by type: the folder is chosen once the file list is known.
     let sorted_into: Arc<Mutex<Option<PathBuf>>> = Arc::default();
     if job.sort && job.path.is_none() {

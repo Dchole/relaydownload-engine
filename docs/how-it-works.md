@@ -7,6 +7,7 @@ What the engine does between a link and a finished file. For using it, see the
 - [Connections](#connections)
 - [Mirrors](#mirrors)
 - [Checksums](#checksums)
+- [Playing while downloading](#playing-while-downloading)
 - [Pausing and resuming](#pausing-and-resuming)
 - [When the network fails](#when-the-network-fails)
 - [When a link expires](#when-a-link-expires)
@@ -100,6 +101,23 @@ work, or when three damaged pieces came from it. Its connections move to the oth
 - **Hashes of its pieces**, from a Metalink, are checked as each piece arrives. A damaged piece is
   fetched again on its own, from another source if there is one.
 - **Torrents** have a hash for every piece.
+
+## Playing while downloading
+
+A video or sound can be played before it's complete. The player opens an address on this computer,
+and Relay sends what has arrived and holds back the rest until it's there.
+
+What the player waits for is fetched before anything else: the connection working furthest from
+that place moves there, and more follow while the player still waits. This opens no extra
+connections, so the download as a whole takes as long as before. Skipping ahead works the same way.
+In a torrent, the pieces the player needs are asked for first.
+
+Three kinds of files can only be played from the beginning: those from a server that can't send
+parts, HLS and DASH streams, and videos from sites. Where the sound of such a video is a track of
+its own, only the picture plays.
+
+The address has a random part that nobody can guess, and only programs on this computer can reach
+it.
 
 ## Pausing and resuming
 

@@ -920,6 +920,14 @@ pub async fn download_site(
         s
     });
 
+    // To watch meanwhile: the first track, once yt-dlp has made its file.
+    let early = media.early.as_ref();
+    if let Some(early) = early {
+        early.set_silent(wanted.len() > 1);
+    }
+    let first = wanted[0].1.clone();
+    let mut shown = None;
+
     // Per format: bytes in, bytes expected, bytes there at the start.
     let mut seen: HashMap<String, (u64, Option<u64>, u64)> = HashMap::new();
     let mut files: HashMap<String, PathBuf> = HashMap::new();
@@ -967,6 +975,10 @@ pub async fn download_site(
                             let entry = seen.entry(id.to_owned()).or_insert((0, None, n(done).unwrap_or(0)));
                             entry.0 = n(done).unwrap_or(entry.0);
                             entry.1 = n(total).or(n(estimate)).or(entry.1);
+                            if let (Some(early), None, true) = (early, &shown, id == first) {
+                                shown = unfinished_part(&dir, &out_name, id)
+                                    .map(|path| early.show_growing(path, None));
+                            }
                             publish(&seen, MediaStage::Downloading);
                         }
                         Some("RELAYFILE") => {
@@ -981,6 +993,9 @@ pub async fn download_site(
                                     let entry = seen.entry(id.to_owned()).or_insert((0, None, meta.len()));
                                     entry.0 = meta.len();
                                     entry.1 = Some(meta.len());
+                                }
+                                if let Some(shown) = shown.take_if(|_| id == first) {
+                                    shown.complete(&path);
                                 }
                                 files.insert(id.to_owned(), path);
                                 publish(&seen, MediaStage::Downloading);
@@ -1050,6 +1065,16 @@ pub async fn download_site(
 /// download used ("{name}.part-{id}.{ext}"), for when yt-dlp's report of
 /// it didn't come through.
 fn saved_part(dir: &Path, name: &str, id: &str) -> Option<PathBuf> {
+    track_file(dir, name, id, "")
+}
+
+/// The one yt-dlp is still writing, from its beginning to its end.
+fn unfinished_part(dir: &Path, name: &str, id: &str) -> Option<PathBuf> {
+    track_file(dir, name, id, ".part")
+}
+
+/// "{name}.part-{id}.{ext}{end}".
+fn track_file(dir: &Path, name: &str, id: &str, end: &str) -> Option<PathBuf> {
     let start = format!("{name}.part-{id}.");
     let dir = if dir.as_os_str().is_empty() {
         Path::new(".")
@@ -1061,7 +1086,8 @@ fn saved_part(dir: &Path, name: &str, id: &str) -> Option<PathBuf> {
         .filter_map(|e| e.ok())
         .find(|e| {
             let n = e.file_name().to_string_lossy().into_owned();
-            n.strip_prefix(&start).is_some_and(|ext| {
+            let ext = n.strip_prefix(&start).and_then(|n| n.strip_suffix(end));
+            ext.is_some_and(|ext| {
                 !ext.is_empty() && !ext.contains('.') && !ext.contains("-Frag") && ext != "ytdl"
             }) && e.path().is_file()
         })
@@ -1376,6 +1402,10 @@ mod tests {
         assert_eq!(
             saved_part(&dir, name, "140-14"),
             Some(dir.join(format!("{name}.part-140-14.m4a")))
+        );
+        assert_eq!(
+            unfinished_part(&dir, name, "140-14"),
+            Some(dir.join(format!("{name}.part-140-14.m4a.part")))
         );
         let _ = std::fs::remove_dir_all(&dir);
     }

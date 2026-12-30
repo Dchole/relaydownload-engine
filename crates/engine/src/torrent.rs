@@ -65,6 +65,9 @@ pub struct TorrentOptions {
     /// place of `out_dir` (which is still where the session keeps its own
     /// things). Given the files that will be downloaded.
     pub choose_folder: Option<ChooseFolder>,
+    /// Lets its files be read while they're downloaded, by their indexes;
+    /// what is waited for there is fetched first.
+    pub early: Option<Arc<crate::Early>>,
 }
 
 /// Picks a folder from a torrent's files.
@@ -100,6 +103,7 @@ impl Default for TorrentOptions {
             proxy: None,
             file_choice: None,
             choose_folder: None,
+            early: None,
         }
     }
 }
@@ -1032,6 +1036,8 @@ async fn run(
         .map_err(torrent_error)?
         .into_handle()
         .ok_or_else(|| Error::Internal("torrent was not added".into()))?;
+
+    let _shown = opts.early.as_ref().map(|early| early.show_torrent(&handle));
 
     let mut speeds = PeerSpeeds::default();
     let mut publish = |s: &TorrentStats, seeding: bool| {

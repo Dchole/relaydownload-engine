@@ -9,6 +9,7 @@
 //! sending damaged pieces, is dropped and its connections move to the others.
 
 use crate::auth::redact;
+use crate::early::{Early, Parts};
 use crate::error::{Error, Result};
 use crate::fileio::write_at;
 use crate::limit::SpeedLimit;
@@ -27,7 +28,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinSet;
@@ -157,6 +158,9 @@ pub struct Options {
     /// date with what this download finds out. With `auto_connections` it
     /// stays within those limits from the start.
     pub servers: Option<Arc<ServerLimits>>,
+    /// Lets the file be read while it's downloaded; what is waited for there
+    /// is fetched first.
+    pub early: Option<Arc<Early>>,
 }
 
 impl Default for Options {
@@ -175,6 +179,7 @@ impl Default for Options {
             events: None,
             limit: None,
             servers: None,
+            early: None,
         }
     }
 }
@@ -1105,6 +1110,17 @@ struct Shared {
     last_error: Mutex<Option<String>>,
 }
 
+impl Parts for Shared {
+    fn ready(&self, pos: u64) -> u64 {
+        self.book.lock().unwrap().schedule.ready(pos, self.size)
+    }
+
+    fn want(&self, pos: u64) {
+        let now = self.now();
+        self.book.lock().unwrap().schedule.fetch_first(pos, now);
+    }
+}
+
 impl Shared {
     fn now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
@@ -1258,6 +1274,10 @@ async fn segmented(
         last_data: AtomicU64::new(0),
         last_error: Mutex::new(None),
     });
+    let shown = opts.early.as_ref().map(|early| {
+        let parts: Weak<Shared> = Arc::downgrade(&sh);
+        early.show_parts(parts, part.clone(), size)
+    });
     let save = |sh: &Shared| {
         let b = sh.book.lock().unwrap();
         let ranges = b.schedule.remaining_ranges();
@@ -1391,6 +1411,9 @@ async fn segmented(
         .iter()
         .map(Src::status)
         .collect();
+    if let Some(shown) = shown {
+        shown.complete(out);
+    }
     drop(sh); // close the file before renaming it (required on Windows)
     rename_into_place(&part, out).await?;
     let _ = fs::remove_file(&state_path);
@@ -2133,6 +2156,10 @@ async fn single_stream(
         .create(true)
         .truncate(true)
         .open(&part)?;
+    let shown = opts
+        .early
+        .as_ref()
+        .map(|early| early.show_growing(part.clone(), expected));
     let mut whole = checksums.whole.as_ref().map(|c| c.algorithm.hasher());
     let started = Instant::now();
     let mut done = 0u64;
@@ -2216,6 +2243,9 @@ async fn single_stream(
         return Err(Error::ChecksumMismatch(what));
     }
     file.sync_all()?;
+    if let Some(shown) = shown {
+        shown.complete(out);
+    }
     drop(file);
     rename_into_place(&part, out).await?;
     Ok(Outcome::Completed(Summary {
