@@ -131,6 +131,15 @@ pub(crate) async fn finish(
             }
         }
         let dest = final_path(out, extension(p.container, p.role), "");
+        if p.container == Container::Mp4 {
+            // In pieces, as streams come, it plays in fewer places.
+            let (from, to) = (p.path.clone(), dest.clone());
+            let made = tokio::task::spawn_blocking(move || mp4::plain(&from, &to)).await;
+            if matches!(made, Ok(Ok(()))) {
+                let _ = std::fs::remove_file(&p.path);
+                return Ok((dest, Joined::Single, Vec::new()));
+            }
+        }
         std::fs::rename(&p.path, &dest)?;
         return Ok((dest, Joined::Single, Vec::new()));
     }

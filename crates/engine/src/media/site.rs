@@ -619,6 +619,14 @@ impl Format {
         }
     }
 
+    /// Sound that many computers can't play: the video would be silent.
+    fn dolby(&self) -> bool {
+        let a = self.audio.as_deref().unwrap_or("").to_ascii_lowercase();
+        ["ac-3", "ec-3", "ac-4", "ac3", "eac3", "dts"]
+            .iter()
+            .any(|c| a.starts_with(c))
+    }
+
     fn mp4(&self) -> bool {
         matches!(self.ext.as_str(), "mp4" | "m4a" | "m4v")
     }
@@ -722,7 +730,17 @@ fn info_from_json(json: &Value, ffmpeg: bool) -> Result<MediaInfo> {
                 .rposition(|w| n.split(|c: char| !c.is_alphanumeric()).any(|x| x == *w))
                 .map_or(0, |i| i + 1)
         };
-        let rank = |f: &Format| (f.mp4(), !drc(f), f.tbr as u64, word(f));
+        let rank = |f: &Format| {
+            (
+                // Without ffmpeg, only this can be joined.
+                ffmpeg || f.mp4(),
+                !f.dolby(),
+                f.mp4(),
+                !drc(f),
+                f.tbr as u64,
+                word(f),
+            )
+        };
         match by_language.get(&key) {
             Some(b) if rank(b) >= rank(f) => {}
             _ => {
@@ -1254,6 +1272,25 @@ mod tests {
         let info = info_from_json(&page(), false).unwrap();
         let ids: Vec<&str> = info.variants.iter().map(|v| v.id.as_str()).collect();
         assert_eq!(ids, ["401", "137", "134"]);
+    }
+
+    #[test]
+    fn dolby_sound_only_when_theres_nothing_else() {
+        let picture = fmt("137", "mp4", "avc1", "none", Some(1080), 4000.0);
+        let dolby = fmt("328", "m4a", "none", "ec-3", None, 384.0);
+        let aac = fmt("140", "m4a", "none", "mp4a.40.2", None, 129.0);
+        let opus = fmt("251", "webm", "none", "opus", None, 130.0);
+        let sound = |formats: &[&Value], ffmpeg| {
+            let info = info_from_json(&json!({ "formats": formats }), ffmpeg).unwrap();
+            assert_eq!(info.audio.len(), 1);
+            info.audio[0].id.clone()
+        };
+        let all = [&picture, &dolby, &opus, &aac];
+        assert_eq!(sound(&all, true), "140");
+        assert_eq!(sound(&all, false), "140");
+        assert_eq!(sound(&[&picture, &dolby, &opus], true), "251");
+        // Opus can't be joined here without ffmpeg: it'd be a file apart.
+        assert_eq!(sound(&[&picture, &dolby, &opus], false), "328");
     }
 
     #[test]
