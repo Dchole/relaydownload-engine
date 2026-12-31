@@ -73,6 +73,20 @@ async fn fetch(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn damaged_pieces_are_fetched_again() {
+    // Usually 2 pieces. It can be fewer: a response carrying the bad byte may
+    // be cut short, its tail handed to another connection, before that byte
+    // is written. If that happens to both, there was nothing to repair.
+    for _ in 0..10 {
+        let repaired = damaged_pieces_repaired().await;
+        assert!(repaired <= 2, "{repaired} pieces repaired");
+        if repaired > 0 {
+            return;
+        }
+    }
+    panic!("no damage was ever repaired");
+}
+
+async fn damaged_pieces_repaired() -> usize {
     let data = Arc::new(test_data(4 << 20, 11));
     let bad_byte = 1_500_000;
     let srv = serve(
@@ -97,10 +111,7 @@ async fn damaged_pieces_are_fetched_again() {
         panic!("expected completion, got {outcome:?}")
     };
     assert!(summary.verified);
-    // Usually 2. It can be 1: a response carrying the bad byte may be cut
-    // short, its tail handed to another connection, before that byte is written.
     let repaired = summary.pieces_repaired;
-    assert!((1..=2).contains(&repaired), "{repaired} pieces repaired");
     // Only the damaged piece was fetched again, not the file.
     assert_eq!(
         summary.transferred,
@@ -108,6 +119,7 @@ async fn damaged_pieces_are_fetched_again() {
     );
     assert_eq!(std::fs::read(&out).unwrap(), *data);
     assert!(!dir.join("out.bin.dmstate").exists());
+    repaired
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
