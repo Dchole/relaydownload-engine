@@ -102,6 +102,8 @@ struct Inner {
     vault: Option<VaultWriter>,
     /// One fetch of yt-dlp and Deno at a time.
     helpers: tokio::sync::Mutex<()>,
+    /// One fetch of ffmpeg at a time.
+    ffmpeg: tokio::sync::Mutex<()>,
     /// Fetch them when a site's video needs them (see
     /// [`Manager::fetch_video_helpers_when_needed`]).
     auto_helpers: std::sync::atomic::AtomicBool,
@@ -350,6 +352,7 @@ impl Manager {
                 vault,
                 queue_done: watch::channel(0).0,
                 helpers: tokio::sync::Mutex::new(()),
+                ffmpeg: tokio::sync::Mutex::new(()),
                 auto_helpers: std::sync::atomic::AtomicBool::new(false),
                 site_reads: Mutex::new(HashMap::new()),
                 site_readers: tokio::sync::Semaphore::new(2),
@@ -560,6 +563,32 @@ impl Manager {
         relay_engine::media::find_deno(Some(&self.tools_dir()))
     }
 
+    /// ffmpeg: the one set in the settings, the copy Relay fetched, or one
+    /// beside the program or on the `PATH`.
+    pub fn ffmpeg(&self) -> Option<PathBuf> {
+        self.settings()
+            .ffmpeg
+            .filter(|p| p.is_file())
+            .or_else(|| relay_engine::media::find_ffmpeg_in(&self.tools_dir()))
+    }
+
+    /// Fetch ffmpeg for this computer into [`Self::tools_dir`], checked
+    /// against its published checksum, even if there's another copy
+    /// elsewhere. `progress` gets the bytes there, and all of them. Callers
+    /// at the same time share one fetch.
+    pub async fn get_ffmpeg(&self, progress: impl Fn(u64, Option<u64>)) -> Result<PathBuf, String> {
+        let _one_at_a_time = self.inner.ffmpeg.lock().await;
+        let dir = self.tools_dir();
+        if let Some(own) = relay_engine::media::find_ffmpeg_in(&dir).filter(|p| p.starts_with(&dir))
+        {
+            return Ok(own);
+        }
+        let client = self.lock().client.clone()?;
+        relay_engine::media::get_ffmpeg(&client, &dir, progress)
+            .await
+            .map_err(|e| format!("Couldn't get ffmpeg: {}", e.in_words(None)))
+    }
+
     /// Whether yt-dlp and Deno are both there.
     pub fn video_helpers_ready(&self) -> bool {
         self.ytdlp().is_some() && self.deno().is_some()
@@ -643,7 +672,7 @@ impl Manager {
         Ok(relay_engine::media::SiteOptions {
             ytdlp: self.ytdlp().ok_or(NEEDS_YTDLP)?,
             deno: Some(self.deno().ok_or(NEEDS_YTDLP)?),
-            ffmpeg: settings.ffmpeg.clone().or_else(find_ffmpeg),
+            ffmpeg: self.ffmpeg(),
             browser: browser.filter(|b| !b.is_empty()).cloned(),
             proxy: settings.proxy.clone().filter(|p| !p.trim().is_empty()),
         })
@@ -2817,7 +2846,7 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
             .clamp(1, settings.max_connections.max(1)),
         read_timeout: timeout,
         limit: Some(m.limit_for(job.queue)),
-        ffmpeg: settings.ffmpeg.clone(),
+        ffmpeg: m.ffmpeg(),
         ytdlp: site_opts.as_ref().map(|o| o.ytdlp.clone()),
         browser: site_opts.as_ref().and_then(|o| o.browser.clone()),
         proxy: site_opts.as_ref().and_then(|o| o.proxy.clone()),
@@ -2870,7 +2899,12 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
     };
     apply(&mut meter);
     match result {
-        Ok(Ok(MediaOutcome::Completed(s))) => {
+        Ok(Ok(MediaOutcome::Completed(mut s))) => {
+            if let Some(joined) = join_with_ffmpeg(m, id, &s, cancel).await {
+                s.size = std::fs::metadata(&joined).map_or(s.size, |f| f.len());
+                s.path = joined;
+                s.other_files.clear();
+            }
             m.edit(id, |j| {
                 // Pieces of a quality it was begun in and then not finished.
                 for f in relay_engine::media::site_pieces(&out, &std::mem::take(&mut j.begun)) {
@@ -2893,6 +2927,43 @@ async fn run_media(m: &Manager, id: JobId, cancel: &CancellationToken) -> Ended 
         Ok(Err(e)) => e.into(),
         Err(e) => Ended::Failed(format!("internal error: {e}")),
     }
+}
+
+/// A video and its sound that couldn't be joined without ffmpeg: fetch it
+/// (once), and join them. `None` if there's nothing to join, or it can't be
+/// done: then they stay two files.
+async fn join_with_ffmpeg(
+    m: &Manager,
+    id: u64,
+    s: &relay_engine::media::MediaSummary,
+    cancel: &CancellationToken,
+) -> Option<PathBuf> {
+    let [sound] = &s.other_files[..] else {
+        return None;
+    };
+    let allowed = &m.inner.auto_helpers;
+    if m.ffmpeg().is_some() || !allowed.load(std::sync::atomic::Ordering::Relaxed) {
+        return None;
+    }
+    let say = |detail: String| m.edit(id, |j| j.live.detail = detail.clone());
+    say("Getting ffmpeg, to join the sound (once)".into());
+    let said = std::sync::atomic::AtomicU64::new(0);
+    let get = m.get_ffmpeg(|done, all| {
+        let percent = done * 100 / all.unwrap_or(0).max(1);
+        if all.is_some() && said.swap(percent, std::sync::atomic::Ordering::Relaxed) != percent {
+            say(format!(
+                "Getting ffmpeg, to join the sound (once): {percent}%"
+            ));
+        }
+    });
+    let ffmpeg = tokio::select! {
+        r = get => r.ok()?,
+        _ = cancel.cancelled() => return None,
+    };
+    say("Joining video and sound".into());
+    relay_engine::media::join_separate(&s.path, sound, &ffmpeg)
+        .await
+        .ok()
 }
 
 /// The quality and sound to download: the ones picked, if the stream still

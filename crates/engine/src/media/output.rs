@@ -143,6 +143,26 @@ pub(crate) async fn finish(
         std::fs::rename(&p.path, &dest)?;
         return Ok((dest, Joined::Single, Vec::new()));
     }
+    if let Some((dest, joined)) = join(&parts, out, ffmpeg).await? {
+        remove_parts(&parts);
+        return Ok((dest, joined, Vec::new()));
+    }
+    let (v, a) = (&parts[0], &parts[1]);
+    // Keep both, named so they're found together.
+    let video = final_path(out, extension(v.container, v.role), "");
+    std::fs::rename(&v.path, &video)?;
+    let audio = final_path(out, extension(a.container, a.role), ".audio");
+    std::fs::rename(&a.path, &audio)?;
+    Ok((video, Joined::Separate, vec![audio]))
+}
+
+/// Join a video (first) and its sound into a new file; `None` if there's no
+/// way to.
+async fn join(
+    parts: &[Part],
+    out: &Path,
+    ffmpeg: Option<&Path>,
+) -> Result<Option<(PathBuf, Joined)>> {
     let (v, a) = (&parts[0], &parts[1]);
     if v.container == Container::Mp4 && a.container == Container::Mp4 {
         let dest = final_path(out, "mp4", "");
@@ -151,8 +171,7 @@ pub(crate) async fn finish(
             .await
             .map_err(|e| Error::Internal(e.to_string()))?;
         if merged.is_ok() {
-            remove_parts(&parts);
-            return Ok((dest, Joined::Native, Vec::new()));
+            return Ok(Some((dest, Joined::Native)));
         }
     }
     if let Some(ff) = ffmpeg {
@@ -170,8 +189,7 @@ pub(crate) async fn finish(
             .await
             .is_ok()
         {
-            remove_parts(&parts);
-            return Ok((dest, Joined::Ffmpeg, Vec::new()));
+            return Ok(Some((dest, Joined::Ffmpeg)));
         }
         // An MP4 can't hold every codec; Matroska can.
         if ext == "mp4" {
@@ -180,17 +198,11 @@ pub(crate) async fn finish(
                 .await
                 .is_ok()
             {
-                remove_parts(&parts);
-                return Ok((mkv, Joined::Ffmpeg, Vec::new()));
+                return Ok(Some((mkv, Joined::Ffmpeg)));
             }
         }
     }
-    // Keep both, named so they're found together.
-    let video = final_path(out, extension(v.container, v.role), "");
-    std::fs::rename(&v.path, &video)?;
-    let audio = final_path(out, extension(a.container, a.role), ".audio");
-    std::fs::rename(&a.path, &audio)?;
-    Ok((video, Joined::Separate, vec![audio]))
+    Ok(None)
 }
 
 fn remove_parts(parts: &[Part]) {
@@ -247,28 +259,28 @@ async fn run_ffmpeg(ffmpeg: &Path, inputs: &[&Path], dest: &Path, adts: bool) ->
     }
 }
 
-/// ffmpeg next to this program, or on the `PATH`.
-pub fn find_ffmpeg() -> Option<PathBuf> {
-    let name = if cfg!(windows) {
-        "ffmpeg.exe"
-    } else {
-        "ffmpeg"
+/// Join a video and its sound that were left as separate files
+/// ([`Joined::Separate`]), and take those away. Returns the joined file.
+pub async fn join_separate(video: &Path, audio: &Path, ffmpeg: &Path) -> Result<PathBuf> {
+    let part = |role, path: &Path| -> Result<Part> {
+        use std::io::Read;
+        let mut head = Vec::new();
+        std::fs::File::open(path)?
+            .take(512)
+            .read_to_end(&mut head)?;
+        Ok(Part {
+            role,
+            path: path.to_path_buf(),
+            container: sniff(&head, None),
+        })
     };
-    let beside = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join(name)));
-    beside
-        .into_iter()
-        .chain(
-            std::env::var_os("PATH")
-                .map(|p| {
-                    std::env::split_paths(&p)
-                        .map(|d| d.join(name))
-                        .collect::<Vec<_>>()
-                })
-                .unwrap_or_default(),
-        )
-        .find(|p| p.is_file())
+    let parts = vec![part(Role::Video, video)?, part(Role::Audio, audio)?];
+    // Kept as they are if it doesn't work.
+    let (joined, _) = join(&parts, video, Some(ffmpeg))
+        .await?
+        .ok_or_else(|| Error::Media("the video and sound couldn't be joined".into()))?;
+    remove_parts(&parts);
+    Ok(joined)
 }
 
 #[cfg(test)]

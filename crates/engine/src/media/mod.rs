@@ -9,6 +9,7 @@
 
 mod dash;
 mod fetch;
+mod ffmpeg;
 mod hls;
 mod mp4;
 mod output;
@@ -17,8 +18,8 @@ mod site;
 pub use fetch::{
     download_media, MediaOptions, MediaOutcome, MediaProgress, MediaStage, MediaSummary,
 };
-pub use output::find_ffmpeg;
-pub use output::Joined;
+pub use ffmpeg::{find_ffmpeg, find_ffmpeg_in, get_ffmpeg};
+pub use output::{join_separate, Joined};
 pub use site::{
     download_site, find_deno, find_ytdlp, get_deno, get_ytdlp, is_current_ytdlp, site_info,
     site_pieces, update_ytdlp, ytdlp_version, SiteOptions, DENO, YTDLP,

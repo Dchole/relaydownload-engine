@@ -187,7 +187,7 @@ pub async fn download_media(
                 .ytdlp
                 .clone()
                 .ok_or_else(|| Error::Media("yt-dlp is needed for this site's videos".into()))?,
-            ffmpeg: opts.ffmpeg.clone().or_else(output::find_ffmpeg),
+            ffmpeg: opts.ffmpeg.clone().or_else(super::find_ffmpeg),
             browser: opts.browser.clone(),
             proxy: opts.proxy.clone(),
             deno: opts.deno.clone(),
@@ -368,7 +368,7 @@ pub async fn download_media(
         p.stage = MediaStage::Joining;
         p.downloaded = sh.downloaded.load(Ordering::Relaxed);
     });
-    let ffmpeg = opts.ffmpeg.clone().or_else(output::find_ffmpeg);
+    let ffmpeg = opts.ffmpeg.clone().or_else(super::find_ffmpeg);
     let (path, joined, other_files) = output::finish(parts, out, ffmpeg.as_deref()).await?;
     let _ = std::fs::remove_file(&state_path);
     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);

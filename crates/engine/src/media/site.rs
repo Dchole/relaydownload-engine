@@ -66,7 +66,7 @@ pub fn find_deno(dir: Option<&Path>) -> Option<PathBuf> {
     find_program(DENO, dir)
 }
 
-fn find_program(name: &str, dir: Option<&Path>) -> Option<PathBuf> {
+pub(super) fn find_program(name: &str, dir: Option<&Path>) -> Option<PathBuf> {
     let beside = std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(|d| d.join(name)));
@@ -209,7 +209,7 @@ pub async fn get_deno(client: &Client, dir: &Path) -> Result<PathBuf> {
 
 /// The first SHA-256 sum (64 hex digits) in a checksum file, whatever its
 /// layout ("<sum>  <name>", or PowerShell's "Hash : <SUM>").
-fn sha256_in(text: &str) -> Option<String> {
+pub(super) fn sha256_in(text: &str) -> Option<String> {
     text.split(|c: char| !c.is_ascii_hexdigit())
         .find(|w| w.len() == 64)
         .map(str::to_ascii_lowercase)
@@ -233,7 +233,7 @@ fn unzip_one(archive: &[u8], name: &str) -> Result<Vec<u8>> {
     Err(Error::Media(format!("the download has no {name}")))
 }
 
-async fn fetch_bytes(client: &Client, url: &str) -> Result<Vec<u8>> {
+pub(super) async fn fetch_bytes(client: &Client, url: &str) -> Result<Vec<u8>> {
     let resp = client.get(url).send().await?;
     if !resp.status().is_success() {
         return Err(Error::Status(resp.status().as_u16()));
@@ -250,10 +250,18 @@ fn sha256(body: &[u8]) -> String {
 
 /// Put a program in place: written beside, made runnable, then moved over
 /// any older copy.
-fn install(dir: &Path, name: &str, body: &[u8]) -> Result<PathBuf> {
+fn install(dir: &Path, name: &str, mut body: &[u8]) -> Result<PathBuf> {
+    install_file(dir, name, &mut body)
+}
+
+pub(super) fn install_file(
+    dir: &Path,
+    name: &str,
+    body: &mut impl std::io::Read,
+) -> Result<PathBuf> {
     let dest = dir.join(name);
     let tmp = dir.join(format!("{name}.download"));
-    std::fs::write(&tmp, body)?;
+    std::io::copy(body, &mut std::fs::File::create(&tmp)?)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -263,7 +271,7 @@ fn install(dir: &Path, name: &str, body: &[u8]) -> Result<PathBuf> {
     Ok(dest)
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(super) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
