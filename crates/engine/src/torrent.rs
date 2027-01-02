@@ -563,6 +563,8 @@ pub struct TorrentGlance {
     pub size: Option<u64>,
     /// How many files; `None` when not known yet (a magnet link).
     pub files: Option<usize>,
+    /// Their paths and sizes, when known.
+    pub list: Vec<(String, u64)>,
 }
 
 /// What a magnet link says about its torrent (`dn`, `xl`), without asking
@@ -577,31 +579,34 @@ pub fn magnet_glance(link: &str) -> TorrentGlance {
             .iter()
             .find_map(|v| v.trim().parse().ok()),
         files: None,
+        list: Vec::new(),
     }
 }
 
-/// A `.torrent` file's name, size and file count.
+/// A `.torrent` file's name, size and files.
 pub fn torrent_glance(bytes: &[u8]) -> Result<TorrentGlance> {
     let t = librqbit::torrent_from_bytes(bytes)
         .map_err(|e| Error::Torrent(format!("not a torrent file: {e}")))?;
     let info = &t.info.data;
     let padding =
         |attr: Option<&librqbit::ByteBuf<'_>>| attr.is_some_and(|a| a.as_ref().contains(&b'p'));
-    let (size, files) = match &info.files {
-        Some(files) => {
-            let real: Vec<u64> = files
-                .iter()
-                .filter(|f| !padding(f.attr.as_ref()))
-                .map(|f| f.length)
-                .collect();
-            (real.iter().sum(), real.len())
-        }
-        None => (info.length.unwrap_or(0), 1),
+    let name = text_field(info.name.as_ref());
+    let list: Vec<(String, u64)> = match &info.files {
+        Some(files) => files
+            .iter()
+            .filter(|f| !padding(f.attr.as_ref()))
+            .map(|f| {
+                let parts = f.path.iter().map(|p| String::from_utf8_lossy(p.as_ref()));
+                (parts.collect::<Vec<_>>().join("/"), f.length)
+            })
+            .collect(),
+        None => vec![(name.clone().unwrap_or_default(), info.length.unwrap_or(0))],
     };
     Ok(TorrentGlance {
-        name: text_field(info.name.as_ref()),
-        size: Some(size),
-        files: Some(files),
+        name,
+        size: Some(list.iter().map(|(_, size)| size).sum()),
+        files: Some(list.len()),
+        list,
     })
 }
 
@@ -1178,6 +1183,9 @@ mod tests {
         let g = torrent_glance(&t).unwrap();
         assert_eq!(g.name.as_deref(), Some("Photos"));
         assert_eq!((g.size, g.files), (Some(8), Some(2)));
+        assert_eq!(g.list.len(), g.files.unwrap());
+        assert_eq!(g.list.iter().map(|(_, n)| n).sum::<u64>(), g.size.unwrap());
+        assert!(g.list.iter().all(|(path, _)| !path.is_empty()));
         assert!(torrent_glance(b"not a torrent").is_err());
     }
 

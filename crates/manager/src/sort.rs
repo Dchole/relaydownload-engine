@@ -3,6 +3,7 @@
 //! elsewhere in the settings); anything else stays in the download folder.
 
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// What kind of file a download is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -55,7 +56,9 @@ impl Category {
             | "txt" | "rtf" | "epub" | "mobi" | "azw3" | "djvu" | "md" | "csv" | "html" | "htm"
             | "xps" | "pages" | "numbers" | "key" => Category::Documents,
             "zip" | "rar" | "7z" | "tar" | "gz" | "tgz" | "bz2" | "tbz2" | "xz" | "txz" | "zst"
-            | "lz" | "lzma" | "cab" | "iso" | "img" | "dmg" => Category::Archives,
+            | "lz" | "lzma" | "cab" | "iso" | "img" | "dmg" | "001" | "r00" | "z01" => {
+                Category::Archives
+            }
             "exe" | "msi" | "msix" | "msixbundle" | "appx" | "appxbundle" | "apk" | "xapk"
             | "deb" | "rpm" | "pkg" | "appimage" | "flatpak" | "snap" | "bat" | "cmd" | "sh"
             | "run" | "jar" => Category::Programs,
@@ -119,11 +122,31 @@ impl Category {
     }
 
     /// A torrent's (or any set of files') type: that of the largest file.
+    /// When that one's is unknown, it's likely data of a program beside it
+    /// (a game's `.bin` and its `setup.exe`), else the type most of the
+    /// rest is.
     pub fn of_files<'a>(files: impl IntoIterator<Item = (&'a str, u64)>) -> Category {
-        files
+        let mut largest = (Category::Other, 0);
+        let mut sizes: BTreeMap<Category, u64> = BTreeMap::new();
+        for (name, size) in files {
+            let category = Category::of_name(name);
+            if size >= largest.1 {
+                largest = (category, size);
+            }
+            if category != Category::Other {
+                *sizes.entry(category).or_default() += size;
+            }
+        }
+        if largest.0 != Category::Other {
+            return largest.0;
+        }
+        if sizes.contains_key(&Category::Programs) {
+            return Category::Programs;
+        }
+        sizes
             .into_iter()
             .max_by_key(|&(_, size)| size)
-            .map_or(Category::Other, |(name, _)| Category::of_name(name))
+            .map_or(Category::Other, |(category, _)| category)
     }
 }
 
@@ -172,6 +195,16 @@ mod tests {
             ("Film/info.txt", 1),
         ];
         assert_eq!(Category::of_files(files), Category::Video);
+        let game = [("G/fg-01.bin", 900), ("G/setup.exe", 5), ("G/a.pdf", 9)];
+        assert_eq!(Category::of_files(game), Category::Programs);
+        let odd = [
+            ("A/disc.xyz", 900),
+            ("A/1.mp3", 5),
+            ("A/2.mp3", 5),
+            ("A/c.pdf", 7),
+        ];
+        assert_eq!(Category::of_files(odd), Category::Music);
+        assert_eq!(Category::of_files([("A/disc.xyz", 9)]), Category::Other);
         assert_eq!(Category::of_files([]), Category::Other);
     }
 }
